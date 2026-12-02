@@ -528,7 +528,7 @@ class BridgeTaskContinueRequest(BaseModel):
     deadline: Annotated[
         Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
         Field(
-            description="Requested absolute deadline for the continuation Task, as a date-time with an offset (`Z` or `±hh:mm`). Near this time, the Task stops new work, such as Tool Calls, and answers from the work done so far. The deadline is best effort: the Task Outcome can arrive a few minutes after it.",
+            description="Requested absolute deadline for the continuation Task, as a date-time with an offset (`Z` or `±hh:mm`). The Task answers by this deadline. When the deadline is less than three minutes after Duale AI accepts the Task, or already past, the deadline becomes three minutes after acceptance. Shortly before the deadline, the Task stops starting new work, such as Tool Calls, and answers from the work done so far. The Task Outcome can arrive up to one minute after the deadline.",
             examples=["2025-08-30T15:00:00Z", "2025-08-30T15:00:00.000Z"],
         ),
     ]
@@ -583,7 +583,7 @@ class BridgeTaskCreateRequest(BaseModel):
     deadline: Annotated[
         Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
         Field(
-            description="Requested absolute deadline for the Task, as a date-time with an offset (`Z` or `±hh:mm`). Near this time, the Task stops new work, such as Tool Calls, and answers from the work done so far. The deadline is best effort: the Task Outcome can arrive a few minutes after it.",
+            description="Requested absolute deadline for the Task, as a date-time with an offset (`Z` or `±hh:mm`). The Task answers by this deadline. When the deadline is less than three minutes after Duale AI accepts the Task, or already past, the deadline becomes three minutes after acceptance. Shortly before the deadline, the Task stops starting new work, such as Tool Calls, and answers from the work done so far. The Task Outcome can arrive up to one minute after the deadline.",
             examples=["2025-08-30T15:00:00Z", "2025-08-30T15:00:00.000Z"],
         ),
     ]
@@ -600,7 +600,9 @@ class BridgeToolResultError(BaseModel):
     ]
     message: Annotated[
         Annotated[StrictStr, Field(max_length=2048)],
-        Field(description="Description of why customer-hosted Tool execution failed."),
+        Field(
+            description="What failed, and what the model can do next, such as change an argument, call again later, or stop. The model reads it as the Tool Result."
+        ),
     ]
 
 
