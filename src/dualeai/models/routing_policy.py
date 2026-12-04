@@ -19,7 +19,7 @@ def _reject_explicit_null(value: object) -> object:
 
 
 class RoutingPolicy(BaseModel):
-    """Task-scoped soft preferences used to rank eligible Model Routes. They do not make a route eligible or exclude an otherwise eligible route."""
+    """Task-scoped preferences that guide the choice among eligible Model Routes. They never make a route eligible or ineligible."""
 
     model_config = ConfigDict(
         extra="forbid",
@@ -52,7 +52,7 @@ class RoutingPolicy(BaseModel):
             None,
         ],
         Field(
-            description="Desired emphasis on differences in model capability. 0.0 and null apply no extra emphasis, while values toward 1.0 increasingly favor the highest available capability. Use higher values when mistakes carry greater business cost.",
+            description="Desired emphasis on differences in model capability. Values toward 1.0 increasingly favor the most capable models and 0.0 lowers the emphasis that Duale AI applies on its own. Use higher values when mistakes carry greater business cost. Omitted or null: Duale AI's own emphasis. On a continuation, omitting it keeps the parent's value and null clears it.",
             examples=[0.7, 0.85, 0.95, 1.0, None],
             json_schema_extra={"default": None},
         ),
@@ -67,7 +67,7 @@ class RoutingPolicy(BaseModel):
             None,
         ],
         Field(
-            description="Desired willingness to answer sensitive but allowed requests. 0.0 favors models that more often withhold or qualify answers, 0.5 balances withholding and directness, and 1.0 favors direct engagement. This preference does not measure protection against harmful requests and is not a safety guardrail. null applies no specific permissiveness preference.",
+            description="Desired willingness to answer sensitive but allowed requests. 0.0 favors models that more often withhold or qualify answers, 0.5 balances withholding and directness, and 1.0 favors direct engagement. Omitted or null: no permissiveness preference. On a continuation, omitting it keeps the parent's value and null clears it.",
             examples=[0.2, 0.5, 0.8, None],
             json_schema_extra={"default": None},
         ),
@@ -82,7 +82,7 @@ class RoutingPolicy(BaseModel):
             None,
         ],
         Field(
-            description="Importance of lower estimated request cost. 0.0 and null add no general preference between base model tariffs, while values toward 1.0 increasingly favor cheaper routes and may trade model capability for a large price reduction. The router still accounts for known provider prompt-cache savings and exact response-cache hits at every value. This is a soft routing preference, not a spending limit.",
+            description="Importance of lower estimated request cost. 0.0 and null add no preference between model prices, while values toward 1.0 increasingly favor cheaper routes and can trade model capability for a large price reduction. Omitted on a new Task: a light preference for lower model prices. On a continuation, omitting it keeps the parent's value and null clears it.",
             examples=[0.0, 0.2, 0.5, 0.8, 1.0, None],
             json_schema_extra={"default": None},
         ),
@@ -97,7 +97,7 @@ class RoutingPolicy(BaseModel):
             None,
         ],
         Field(
-            description="Desired emphasis on faster responses. 0.0 gives measured latency no preference, 0.5 applies the normal balance, and 1.0 gives it the strongest preference. null applies the normal balance.",
+            description="Desired emphasis on faster responses. Values toward 1.0 increasingly favor faster routes and 0.0 lowers the emphasis on speed that Duale AI applies on its own. Omitted or null: Duale AI's own balance. On a continuation, omitting it keeps the parent's value and null clears it.",
             examples=[0.2, 0.5, 0.7, 0.9, None],
             json_schema_extra={"default": None},
         ),
@@ -106,7 +106,7 @@ class RoutingPolicy(BaseModel):
         Union[Annotated[list[capability_module.Capability], Field(strict=True)], SkipJsonSchema[None]],
         BeforeValidator(_reject_explicit_null),
         Field(
-            description="Work capacities the task requires of whoever executes it. A route has a capability when its benchmark evidence places it among the stronger of the enabled routes that can take the request. Routing prefers routes that have every listed capability and falls back to the closest available route when no route whose context window fits the request has all of them.",
+            description="Work capacities the Task requires of whoever executes it. Routing prefers routes that have every listed capability. When no route that can take the request has all of them, the Task runs on the closest match. Omitted: no capability is required. On a continuation, omitting it keeps the parent's list and an empty list clears it.",
             json_schema_extra={"default": []},
         ),
     ] = Field(default_factory=lambda: None, validate_default=False, exclude_if=lambda value: value is None)
@@ -114,7 +114,7 @@ class RoutingPolicy(BaseModel):
         Union[Annotated[list[capability_module.Capability], Field(strict=True)], SkipJsonSchema[None]],
         BeforeValidator(_reject_explicit_null),
         Field(
-            description="Work capacities that would help. The stronger a route is for one, compared with the other routes that can take the request, the more it is preferred; no route is excluded.",
+            description="Work capacities that would help. The stronger a route is for one, compared with the other routes that can take the request, the more it is preferred; no route is excluded. Omitted: no capability is preferred. On a continuation, omitting it keeps the parent's list and an empty list clears it.",
             json_schema_extra={"default": []},
         ),
     ] = Field(default_factory=lambda: None, validate_default=False, exclude_if=lambda value: value is None)
