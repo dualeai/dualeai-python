@@ -82,7 +82,7 @@ class Capability(str, Enum):
             Capability.finance: "Financial analysis, modeling, and banking workflows.",
             Capability.cyber_defensive: "Reproducing and remediating software vulnerabilities.",
             Capability.cyber_offensive: "Assessing whether a vulnerability can be exploited within an authorized scope.",
-            Capability.medical: "Medical work; task-performance evidence focuses on clinical documentation.",
+            Capability.medical: "Medical work, such as clinical documentation.",
             Capability.legal: "Legal analysis and reviewable legal documents.",
         }[self]
 
@@ -110,7 +110,7 @@ class Capability(str, Enum):
                     "Offensive security",
                     "Assessing whether a vulnerability can be exploited within an authorized scope.",
                 ),
-                ("medical", "Medical", "Medical work; task-performance evidence focuses on clinical documentation."),
+                ("medical", "Medical", "Medical work, such as clinical documentation."),
                 ("legal", "Legal", "Legal analysis and reviewable legal documents."),
             )
         ).__get_pydantic_json_schema__(core_schema, handler)

@@ -469,7 +469,7 @@ TaskInstruction = TypeAliasType(
 
 
 class BridgeTaskContinueRequest(BaseModel):
-    """Creates a new Task that continues the task history of `parent_task_id`, a Task of the same Agent Identity. The new Task runs under that Agent Identity and inherits that task history. A setting this request omits takes the parent Task's value; the deadline and the priority are always the new Task's own. The parent can have completed, failed, or stopped, or can still be running."""
+    """Creates a new Task that continues the task history of `parent_task_id`, a Task of the same Agent Identity. A routing preference, response format, or streaming choice that this request omits takes the parent Task's value; the deadline and the priority are always the new Task's own. The Agent harness documentation lists every inherited part under What a continuation Task inherits."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     type: Annotated[Literal["continue"], Field(description="Identifies this request as Task continuation.")]
@@ -490,7 +490,7 @@ class BridgeTaskContinueRequest(BaseModel):
     parent_task_id: Annotated[
         task_id_module.TaskId,
         Field(
-            description="Task of the same Agent Identity whose task history this continuation Task continues. The parent can have completed, failed, or stopped, or can still be running; a running parent is continued from its last completed step. A continuation must name an immediate parent Task submitted less than 30 days ago. Task history leaves the inherited context 30 days after the request that supplied it; the continuation uses the history that remains."
+            description="Task of the same Agent Identity whose task history this continuation Task continues. The parent can have completed, failed, or stopped, or can still be running; a running parent is continued from its last completed step. A continuation must name an immediate parent Task submitted less than 30 days ago. The Agent harness limits (section Continue a Task or recall earlier work) state how long the history stays usable."
         ),
     ]
     instruction: Annotated[
@@ -522,13 +522,13 @@ class BridgeTaskContinueRequest(BaseModel):
         Union[StrictBool, SkipJsonSchema[None]],
         BeforeValidator(_reject_explicit_null),
         Field(
-            description="Stream the answer text while it is written. When omitted, the continuation Task streams if the parent Task did. Only free-text answers stream: no response format, or the `text` or `markdown` format. Streamed fragments can arrive out of order and can be replaced, so use them only for display and use the completed Task Result for processing."
+            description="Stream the answer text while it is written, when the response format and your Model Routes allow it. When omitted, the continuation Task streams if the parent Task did. Streamed fragments can arrive out of order and can be replaced, so use them only for display and use the completed Task Result for processing."
         ),
     ] = Field(default_factory=lambda: None, validate_default=False, exclude_if=lambda value: value is None)
     deadline: Annotated[
         Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
         Field(
-            description="Requested absolute deadline for the continuation Task, as a date-time with an offset (`Z` or `±hh:mm`). The Task answers by this deadline. When the deadline is less than three minutes after Duale AI accepts the Task, or already past, the deadline becomes three minutes after acceptance. Shortly before the deadline, the Task stops starting new work, such as Tool Calls, and answers from the work done so far. The Task Outcome can arrive up to one minute after the deadline.",
+            description="Requested absolute deadline for the continuation Task, as a date-time with an offset (`Z` or `±hh:mm`). The Task answers by this deadline, and the parent Task's deadline does not bound it. The Agent harness limits (section Plan around the deadline) give the shortest deadline, when the Task stops starting new work, and when the result can arrive.",
             examples=["2025-08-30T15:00:00Z", "2025-08-30T15:00:00.000Z"],
         ),
     ]
@@ -576,14 +576,14 @@ class BridgeTaskCreateRequest(BaseModel):
         Union[StrictBool, SkipJsonSchema[None]],
         BeforeValidator(_reject_explicit_null),
         Field(
-            description="Stream the answer text while it is written. Only free-text answers stream: no response format, or the `text` or `markdown` format. Streamed fragments can arrive out of order and can be replaced, so use them only for display and use the completed Task Result for processing.",
+            description="Stream the answer text while it is written, when the response format and your Model Routes allow it. Streamed fragments can arrive out of order and can be replaced, so use them only for display and use the completed Task Result for processing.",
             json_schema_extra={"default": False},
         ),
     ] = Field(default_factory=lambda: None, validate_default=False, exclude_if=lambda value: value is None)
     deadline: Annotated[
         Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
         Field(
-            description="Requested absolute deadline for the Task, as a date-time with an offset (`Z` or `±hh:mm`). The Task answers by this deadline. When the deadline is less than three minutes after Duale AI accepts the Task, or already past, the deadline becomes three minutes after acceptance. Shortly before the deadline, the Task stops starting new work, such as Tool Calls, and answers from the work done so far. The Task Outcome can arrive up to one minute after the deadline.",
+            description="Requested absolute deadline for the Task, as a date-time with an offset (`Z` or `±hh:mm`). The Task answers by this deadline. The Agent harness limits (section Plan around the deadline) give the shortest deadline, when the Task stops starting new work, and when the result can arrive.",
             examples=["2025-08-30T15:00:00Z", "2025-08-30T15:00:00.000Z"],
         ),
     ]
