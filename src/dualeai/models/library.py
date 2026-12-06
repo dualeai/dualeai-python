@@ -132,7 +132,7 @@ Libraries = TypeAliasType(
 
 
 class Library(BaseModel):
-    """Library identity and current metadata."""
+    """Identity and current metadata of a Library. A Library is a collection of documents."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     id: Annotated[
@@ -173,7 +173,7 @@ class Library(BaseModel):
 
 
 class LibraryCreateRequest(BaseModel):
-    """Creates a Library at the requested path, or returns an active Library already using it, when the caller holds `library:write` on that path. Paths are not unique: Libraries at the same path share that path's permissions."""
+    """Creates a Library at the requested path, or returns an active Library that already uses that path. The caller needs `library:write` on that path. Paths are not unique: Libraries at the same path share that path's permissions."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     path: Annotated[
@@ -253,7 +253,7 @@ class LibraryDocumentCreateRequest(BaseModel):
     ]
     parts: Annotated[
         Annotated[list[LibraryDocumentCreatePartRef], Field(strict=True, min_length=1)],
-        Field(description="Uploaded part references in order."),
+        Field(description="References to the uploaded parts, in order."),
     ]
 
 
@@ -276,8 +276,7 @@ class LibraryDocumentCreateResponse(BaseModel):
         library_id_module.LibraryId, Field(description="Identifier of the Library that contains the document.")
     ]
     status: Annotated[
-        Literal["queued"],
-        Field(description="Initial ingestion status. It is always queued for a newly added document."),
+        Literal["queued"], Field(description="Initial ingestion status: always `queued` for a newly added document.")
     ]
     location: Annotated[
         Annotated[StrictStr, Field(min_length=1)],
@@ -288,7 +287,7 @@ class LibraryDocumentCreateResponse(BaseModel):
 
 
 class LibraryDocumentDeleteRequest(BaseModel):
-    """Request deletion of one document by its Library and document identifiers."""
+    """Requests the deletion of one document by its Library and document identifiers."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     library_id: Annotated[
@@ -338,8 +337,8 @@ class LibraryErrorCode(str, Enum):
     def description(self) -> Union[str, None]:
         return {
             LibraryErrorCode.expired_upload: "The upload expired before the document was added. Upload it again.",
-            LibraryErrorCode.hash_mismatch: "A new or corrected upload is required.",
-            LibraryErrorCode.size_mismatch: "A new or corrected upload is required.",
+            LibraryErrorCode.hash_mismatch: "Upload the file again, or upload a corrected file.",
+            LibraryErrorCode.size_mismatch: "Upload the file again, or upload a corrected file.",
             LibraryErrorCode.format_unsupported: None,
             LibraryErrorCode.corrupt_document: None,
             LibraryErrorCode.document_too_large: None,
@@ -361,8 +360,8 @@ class LibraryErrorCode(str, Enum):
                     "Upload Expired",
                     "The upload expired before the document was added. Upload it again.",
                 ),
-                ("HASH_MISMATCH", None, "A new or corrected upload is required."),
-                ("SIZE_MISMATCH", None, "A new or corrected upload is required."),
+                ("HASH_MISMATCH", None, "Upload the file again, or upload a corrected file."),
+                ("SIZE_MISMATCH", None, "Upload the file again, or upload a corrected file."),
                 ("FORMAT_UNSUPPORTED", None, None),
                 ("CORRUPT_DOCUMENT", None, None),
                 ("DOCUMENT_TOO_LARGE", None, None),
@@ -424,7 +423,7 @@ class LibraryDocumentFailure(BaseModel):
 
 
 class LibraryDocumentGetRequest(BaseModel):
-    """Request one document by its Library and document identifiers."""
+    """Requests one document by its Library and document identifiers."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     library_id: Annotated[
@@ -436,7 +435,7 @@ class LibraryDocumentGetRequest(BaseModel):
 
 
 class LibraryDocumentListRequest(BaseModel):
-    """Request one page of documents from a Library."""
+    """Requests one page of documents from a Library."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     library_id: Annotated[
@@ -453,7 +452,7 @@ class LibraryDocumentListRequest(BaseModel):
 
 
 class LibraryResponseDocumentStatus(str, Enum):
-    """Document ingestion status. Inspect failure for details when available."""
+    """Document ingestion status. When details are available, `failure` gives them."""
 
     queued = "queued"
     processing = "processing"
@@ -472,7 +471,7 @@ class LibraryResponseDocumentStatus(str, Enum):
     @property
     def description(self) -> str:
         return {
-            LibraryResponseDocumentStatus.queued: "The document was accepted and is waiting to start.",
+            LibraryResponseDocumentStatus.queued: "The document was accepted, and its ingestion is waiting to start.",
             LibraryResponseDocumentStatus.processing: "Document ingestion has started.",
             LibraryResponseDocumentStatus.ready: "Document ingestion completed.",
             LibraryResponseDocumentStatus.failed: "Document ingestion ended unsuccessfully.",
@@ -482,24 +481,28 @@ class LibraryResponseDocumentStatus(str, Enum):
     def __get_pydantic_json_schema__(core_schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
         json_schema = _EnumSchemaMetadata(
             (
-                ("queued", "Queued", "The document was accepted and is waiting to start."),
+                ("queued", "Queued", "The document was accepted, and its ingestion is waiting to start."),
                 ("processing", "Processing", "Document ingestion has started."),
                 ("ready", "Ready", "Document ingestion completed."),
                 ("failed", "Failed", "Document ingestion ended unsuccessfully."),
             )
         ).__get_pydantic_json_schema__(core_schema, handler)
-        json_schema.update({"description": "Document ingestion status. Inspect failure for details when available."})
+        json_schema.update(
+            {"description": "Document ingestion status. When details are available, `failure` gives them."}
+        )
         return json_schema
 
 
 class PublicIndexedDocument(BaseModel):
-    """Document metadata returned by Library document operations. It reports ingestion through status, progress_pct, and failure without returning source or extracted content."""
+    """Document metadata returned by Library document operations. It reports ingestion in `status`, `progress_pct`, and `failure`. It returns neither the source nor the extracted content."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     document_id: Annotated[
         document_id_module.DocumentId, Field(description="Stable document identifier, unique within its Library.")
     ]
-    library_id: Annotated[library_id_module.LibraryId, Field(description="Library identifier that owns this document.")]
+    library_id: Annotated[
+        library_id_module.LibraryId, Field(description="Identifier of the Library that owns this document.")
+    ]
     filename: Annotated[
         Annotated[StrictStr, Field(min_length=1, max_length=500)], Field(description="Name of the uploaded file.")
     ]
@@ -533,7 +536,7 @@ class PublicIndexedDocument(BaseModel):
     progress_pct: Annotated[
         Union[Annotated[StrictInt, Field(ge=-9007199254740991, le=9007199254740991), Field(ge=0, le=100)], None],
         Field(
-            description="Processing progress from 0 to 100. queued reports null, ready reports 100, and processing or failed reports the latest available value."
+            description="Processing progress, from 0 to 100. It is null while the status is `queued`, and 100 when it is `ready`. When the status is `processing` or `failed`, it reports the latest available value."
         ),
     ]
     failure: Annotated[
@@ -560,7 +563,7 @@ class PublicIndexedDocument(BaseModel):
 
 
 class LibraryDocumentPage(BaseModel):
-    """One page of Library documents. Pass next_cursor unchanged to continue."""
+    """One page of Library documents. To get the next page, pass `next_cursor` unchanged."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     documents: Annotated[
@@ -626,7 +629,7 @@ class LibraryDocumentUploadPart(BaseModel):
 
 
 class LibraryDocumentUploadRequest(BaseModel):
-    """Starts an upload for a document file. The returned upload must be completed before adding the document to a Library."""
+    """Starts an upload for a document file. Complete the returned upload before you add the document to a Library."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     size_bytes: Annotated[
@@ -767,14 +770,14 @@ LibraryPolicy = TypeAliasType(
     Annotated[
         authz_module.AuthzGrantInput,
         Field(
-            description="Access grant on a Library's current path, shared by every Library at that path. Use library:read to read the Library, its revisions, its documents, and their previews; library:write to add documents, change metadata and tags, and restore trashed documents; library:delete to delete documents or the Library; and library:admin to manage its grants. library:* covers these operations but not tenant-scoped library:upload."
+            description="Access grant on a Library's current path. Every Library at that path shares it. Use `library:read` to read the Library, its revisions, its documents, and their previews. Use `library:write` to add documents, change metadata and tags, and restore trashed documents. Use `library:delete` to delete documents or the Library, and `library:admin` to manage its grants. `library:*` covers these operations, but not `library:upload`, which is scoped to the tenant."
         ),
     ],
 )
 
 
 class LibraryRevision(BaseModel):
-    """A recorded version of a Library path and tags."""
+    """Recorded version of a Library's path and tags."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     library_id: Annotated[
@@ -812,10 +815,10 @@ class Formats(BaseModel):
     model_config = ConfigDict(extra="forbid", title="Formats", json_schema_extra=None)
     extensions: Annotated[
         Annotated[list[StrictStr], Field(strict=True)],
-        Field(description="File extensions (with leading dot), canonical first."),
+        Field(description="File extensions, each with its leading dot, the canonical one first."),
     ]
     mimes: Annotated[
-        Annotated[list[StrictStr], Field(strict=True)], Field(description="MIME types mapping to this category.")
+        Annotated[list[StrictStr], Field(strict=True)], Field(description="MIME types that map to this category.")
     ]
 
 

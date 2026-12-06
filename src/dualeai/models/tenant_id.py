@@ -12,6 +12,10 @@ TenantId = TypeAliasType(
     "TenantId",
     Annotated[
         Annotated[StrictStr, Field(min_length=3, max_length=50, pattern="^[a-zA-Z][a-zA-Z0-9_-]*$")],
-        Field(title="TenantId", description="Unique tenant identifier", examples=["company-a", "company-b"]),
+        Field(
+            title="TenantId",
+            description="Unique identifier of a tenant. A Tenant separates access, configuration, usage, cost, Tasks, and records inside one deployment.",
+            examples=["company-a", "company-b"],
+        ),
     ],
 )

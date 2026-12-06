@@ -14,7 +14,7 @@ AgentId = TypeAliasType(
         Annotated[StrictStr, Field(min_length=3, max_length=50, pattern="^[a-zA-Z][a-zA-Z0-9_-]*$")],
         Field(
             title="AgentId",
-            description="Tenant-local public identifier of an Agent Identity. Unique within one Tenant.",
+            description="Public identifier of an Agent Identity, unique within one Tenant. An Agent Identity is the identity your application runs as.",
             examples=["agent-a", "agent-b"],
         ),
     ],

@@ -47,12 +47,12 @@ def _validate_string_constraints_2(value: object) -> object:
 
 
 TaskStop = TypeAliasType(
-    "TaskStop", Annotated[_PortableJsonValue, Field(title="TaskStop", description="Request that a Task stops.")]
+    "TaskStop", Annotated[_PortableJsonValue, Field(title="TaskStop", description="Request to stop a Task.")]
 )
 
 
 class TaskStopAccepted(BaseModel):
-    """The caller may stop this Task. Acceptance does not confirm that the Task exists or still runs; if the Stop takes effect, the Task event stream ends with `task.stopped`."""
+    """Confirms that the caller is allowed to stop this Task. Acceptance does not confirm that the Task exists or still runs. If the Stop takes effect, the Task event stream ends with `task.stopped`."""
 
     model_config = ConfigDict(
         extra="forbid",
@@ -69,7 +69,7 @@ class TaskStopAccepted(BaseModel):
 
 
 class TaskStopRequest(BaseModel):
-    """Request a Stop of the Task named by the request path."""
+    """Requests a Stop of the Task named in the request path."""
 
     model_config = ConfigDict(
         extra="forbid", title="TaskStopRequest", json_schema_extra={"examples": [{"reason": "Wrong document supplied"}]}

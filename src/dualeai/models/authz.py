@@ -102,7 +102,7 @@ Authz = TypeAliasType(
     "Authz",
     Annotated[
         _PortableJsonValue,
-        Field(title="Authz", description="Authorization grants and identifiers for describing access to resources."),
+        Field(title="Authz", description="Authorization grants and the identifiers that describe access to resources."),
     ],
 )
 AuthzBindingSubject = TypeAliasType(
@@ -112,7 +112,7 @@ AuthzBindingSubject = TypeAliasType(
             StrictStr, Field(min_length=3, max_length=300, pattern="^(group|user|agent):[A-Za-z0-9][A-Za-z0-9_-]*$")
         ],
         Field(
-            description="Identity or group that receives a policy binding. Use a group, user, or agent prefix followed by one identifier. This value names one subject; wildcard patterns are not accepted.",
+            description="Group, user, or Agent Identity that a policy is bound to. Use a group, user, or agent prefix followed by one identifier. The value names one subject and accepts no wildcard pattern.",
             examples=[
                 "group:019f521c-f000-7000-8000-000000000101",
                 "user:019f521c-f000-7000-8000-000000000201",
@@ -177,7 +177,7 @@ AuthzGrantTargetSubject = TypeAliasType(
             ),
         ],
         Field(
-            description="Identity or identity pattern that can receive a grant. It accepts every AuthzGrantSubject form. A grant to one user can also name that user by an identity-provider alias, `user:` followed by the alias; a wildcard pattern cannot use an alias."
+            description="Identity or identity pattern that can receive a grant. It accepts every AuthzGrantSubject form. A grant to one user can also name that user by an identity-provider alias: `user:` followed by the alias. A wildcard pattern cannot use an alias."
         ),
     ],
 )
@@ -190,7 +190,7 @@ class AuthzGrantInput(BaseModel):
     subject: Annotated[
         AuthzGrantTargetSubject,
         Field(
-            description="Identity or identity pattern that receives the grant. A concrete user may use an identity-provider alias."
+            description="Identity or identity pattern that receives the grant. To name one user, you can also use that user's identity-provider alias."
         ),
     ]
     action: Annotated[AuthzGrantAction, Field(description="Action or action prefix covered by the grant.")]
@@ -208,14 +208,14 @@ AuthzGrantSubject = TypeAliasType(
             Field(min_length=1, max_length=300, pattern="^(\\*|(user|agent):([A-Za-z0-9][A-Za-z0-9_-]*\\*?|\\*))$"),
         ],
         Field(
-            description="Canonical identity or identity pattern named by a grant. Use `*` for all identities, `{kind}:*` for every identity of one kind, `{kind}:{identifier}` for one user or agent, or a single trailing `*` to match an identifier prefix. Group subjects and identity-provider aliases are not accepted."
+            description="Identity or identity pattern that a grant names, in canonical form. Use `*` for all identities, `{kind}:*` for every identity of one kind, or `{kind}:{identifier}` for one user or Agent Identity. To match an identifier prefix, end the identifier with a single trailing `*`. The value accepts no group subject and no identity-provider alias."
         ),
     ],
 )
 
 
 class AuthzGrantWarning(str, Enum):
-    """Non-blocking condition reported after a grant is created. The grant succeeded; use the warning to review its effect."""
+    """Warning reported after a grant is created. The grant succeeded, and the warning blocks nothing: use it to review the grant's effect."""
 
     deny_covers_the_writer = "deny_covers_the_writer"
 
@@ -224,7 +224,7 @@ class AuthzGrantWarning(str, Enum):
         json_schema = handler.resolve_ref_schema(handler(core_schema))
         json_schema.update(
             {
-                "description": "Non-blocking condition reported after a grant is created. The grant succeeded; use the warning to review its effect."
+                "description": "Warning reported after a grant is created. The grant succeeded, and the warning blocks nothing: use it to review the grant's effect."
             }
         )
         return json_schema
@@ -245,7 +245,7 @@ class AuthzGrantWriteResponse(BaseModel):
     warnings: Annotated[
         Annotated[list[AuthzGrantWarning], Field(strict=True)],
         Field(
-            description="Non-blocking conditions to review after the grant is created. The list is empty when no warning applies."
+            description="Non-blocking warnings to review after the grant is created. The list is empty when no warning applies."
         ),
     ]
 
@@ -329,7 +329,7 @@ class AuthzPermissionAction(str, Enum):
             AuthzPermissionAction.agent_deregister_process: "Deregister an SDK process",
             AuthzPermissionAction.agent_heartbeat: "Send an SDK heartbeat",
             AuthzPermissionAction.agent_manage_tools: "Assign Tool Sources to an Agent Identity",
-            AuthzPermissionAction.agent_mint_token: "Obtain a platform token",
+            AuthzPermissionAction.agent_mint_token: "Get a platform token",
             AuthzPermissionAction.agent_read: "Read an Agent Identity",
             AuthzPermissionAction.agent_read_task: "Read a Task",
             AuthzPermissionAction.agent_read_token: "List agent API tokens",
@@ -355,7 +355,7 @@ class AuthzPermissionAction(str, Enum):
             AuthzPermissionAction.library_admin: "Manage Library grants",
             AuthzPermissionAction.library_delete: "Delete Library content",
             AuthzPermissionAction.library_read: "Read a Library",
-            AuthzPermissionAction.library_upload: "Stage a document upload",
+            AuthzPermissionAction.library_upload: "Start a document upload",
             AuthzPermissionAction.library_write: "Write to a Library",
             AuthzPermissionAction.profile_delete_group: "Delete a group",
             AuthzPermissionAction.profile_delete_policy: "Delete a policy",
@@ -378,23 +378,23 @@ class AuthzPermissionAction(str, Enum):
     @property
     def description(self) -> str:
         return {
-            AuthzPermissionAction.agent_continue_task: "Posts Tool results into a running Task, or starts a continuation Task that inherits its parent Task's history and runs under the parent's Agent Identity. Posting Tool results answers with the running Task's event stream; starting a continuation answers with the new Task's event stream. Each stream needs `agent:read_task` on its Task, and starting a continuation also needs `agent:read_task` on its parent.",
-            AuthzPermissionAction.agent_create: "Creates one Agent Identity in the tenant.",
-            AuthzPermissionAction.agent_create_task: "Starts a task on an Agent Identity. The request answers with the new task's event stream, so it also needs `agent:read_task` on that task.",
+            AuthzPermissionAction.agent_continue_task: "Posts Tool Results into a running Task, or starts a continuation Task. A continuation Task inherits its parent Task's history and runs under the parent's Agent Identity. Each request answers with an event stream: posting Tool Results answers with the running Task's stream, and starting a continuation answers with the new Task's stream. Each stream needs `agent:read_task` on its Task. Starting a continuation also needs `agent:read_task` on its parent.",
+            AuthzPermissionAction.agent_create: "Creates one Agent Identity in the tenant. An Agent Identity is the identity your application runs as.",
+            AuthzPermissionAction.agent_create_task: "Starts a Task on an Agent Identity. The request answers with the new Task's event stream, so it also needs `agent:read_task` on that Task.",
             AuthzPermissionAction.agent_create_token: "Creates one API token for an Agent Identity.",
             AuthzPermissionAction.agent_delete: "Deletes an Agent Identity, and recovers a deleted one.",
             AuthzPermissionAction.agent_deregister_process: "Reports that one SDK process is shutting down.",
             AuthzPermissionAction.agent_heartbeat: "Lets an SDK process keep its registered Tools available.",
             AuthzPermissionAction.agent_manage_tools: "Assigns and withdraws the Tool Sources that one Agent Identity can call.",
             AuthzPermissionAction.agent_mint_token: "Exchanges an Agent Identity's API token for a platform token.",
-            AuthzPermissionAction.agent_read: "Reads one Agent Identity, the Tools assigned to it, its model cost, and the outcomes of the Tool Calls counted under it: its Tasks' calls, and the calls to the SDK Tools it hosts. Its memory needs `agent:view_memory`.",
-            AuthzPermissionAction.agent_read_task: "Reads a task: its event stream, its result, and its Analytics records. The memory that an Executor of the task started with also needs `agent:view_memory`.",
+            AuthzPermissionAction.agent_read: "Reads one Agent Identity, with the Tools assigned to it, its model cost, and the outcomes of the Tool Calls counted under it. Those Tool Calls are its Tasks' calls and the calls to the SDK Tools it hosts. SDK Tools are Tools that your application runs. Reading its memory needs `agent:view_memory`.",
+            AuthzPermissionAction.agent_read_task: "Reads a Task: its event stream, its result, and its Analytics records. An Executor is one part of a Task's work. Reading the memory that an Executor of the Task started with also needs `agent:view_memory`.",
             AuthzPermissionAction.agent_read_token: "Lists an Agent Identity's API tokens without their values.",
             AuthzPermissionAction.agent_register_tools: "Registers the complete Tool catalog an SDK process offers for an Agent Identity.",
             AuthzPermissionAction.agent_revoke_token: "Revokes one API token of an Agent Identity.",
             AuthzPermissionAction.agent_stop_task: "Requests a Stop of a Task and of the work started under it.",
             AuthzPermissionAction.agent_update: "Changes an Agent Identity's name or description.",
-            AuthzPermissionAction.agent_view_memory: "Reads what an Agent Identity learned from its Tasks: its current memory, and the memory each Executor of its Tasks started with, which also needs `agent:read_task` on that Task. Memory can hold personal data.",
+            AuthzPermissionAction.agent_view_memory: "Reads what an Agent Identity learned from its Tasks: its current memory, and the memory that each Executor of its Tasks started with. Reading an Executor's starting memory also needs `agent:read_task` on that Task. Memory can hold personal data.",
             AuthzPermissionAction.audit_export_events: "Streams the tenant's audit log as a JSONL or CSV attachment.",
             AuthzPermissionAction.audit_read_events: "Queries the tenant's audit log with filters and pagination.",
             AuthzPermissionAction.audit_read_proof: "Verifies one audit record's integrity and returns its proof.",
@@ -409,7 +409,7 @@ class AuthzPermissionAction(str, Enum):
             AuthzPermissionAction.config_delete_config: "Deletes one configuration item.",
             AuthzPermissionAction.config_read_config: "Reads configuration items, the preset catalog, and the LLM performance and model comparison of those configurations.",
             AuthzPermissionAction.config_update_config: "Changes one configuration item's values and preset ownership.",
-            AuthzPermissionAction.library_admin: "Reads, writes and revokes the access grants on a Library's path, which every Library at that path shares.",
+            AuthzPermissionAction.library_admin: "Reads, writes, and revokes the access grants on a Library's path. Every Library at that path shares these grants.",
             AuthzPermissionAction.library_delete: "Deletes one document or one whole Library.",
             AuthzPermissionAction.library_read: "Reads a Library, its revisions, its documents and their previews.",
             AuthzPermissionAction.library_upload: "Starts a document upload in a tenant and lists the supported upload formats.",
@@ -417,12 +417,12 @@ class AuthzPermissionAction(str, Enum):
             AuthzPermissionAction.profile_delete_group: "Deletes one tenant group.",
             AuthzPermissionAction.profile_delete_policy: "Deletes one tenant policy.",
             AuthzPermissionAction.profile_delete_tenant: "Deletes the tenant.",
-            AuthzPermissionAction.profile_manage_binding: "Binds and unbinds a policy on one subject: a group, a Human Identity, or an Agent Identity. A grant on one subject delegates the bindings of that subject alone, whatever its kind.",
+            AuthzPermissionAction.profile_manage_binding: "Binds and unbinds a policy on one subject: a group, a Human Identity, or an Agent Identity. Granted on one subject, this action delegates the bindings of that subject alone, whatever its kind.",
             AuthzPermissionAction.profile_manage_group: "Creates and renames groups, and adds and removes their members.",
             AuthzPermissionAction.profile_manage_member: "Invites people into the tenant, removes members, and recovers a removed membership.",
             AuthzPermissionAction.profile_manage_policy: "Creates policies and replaces their action list.",
             AuthzPermissionAction.profile_manage_tenant: "Changes the tenant's own fields, and recovers a deleted tenant.",
-            AuthzPermissionAction.profile_manage_tier: "Adds and removes tenant members from platform-supplied capability tiers.",
+            AuthzPermissionAction.profile_manage_tier: "Adds tenant members to, and removes them from, the capability tiers that Duale AI supplies.",
             AuthzPermissionAction.profile_read_agent: "Lists the Agent Identities in the tenant directory.",
             AuthzPermissionAction.profile_read_group: "Reads one group and lists groups in the tenant directory.",
             AuthzPermissionAction.profile_read_member: "Reads one member's profile and lists members in the tenant directory.",
@@ -439,13 +439,17 @@ class AuthzPermissionAction(str, Enum):
                 (
                     "agent:continue_task",
                     "Continue a Task",
-                    "Posts Tool results into a running Task, or starts a continuation Task that inherits its parent Task's history and runs under the parent's Agent Identity. Posting Tool results answers with the running Task's event stream; starting a continuation answers with the new Task's event stream. Each stream needs `agent:read_task` on its Task, and starting a continuation also needs `agent:read_task` on its parent.",
+                    "Posts Tool Results into a running Task, or starts a continuation Task. A continuation Task inherits its parent Task's history and runs under the parent's Agent Identity. Each request answers with an event stream: posting Tool Results answers with the running Task's stream, and starting a continuation answers with the new Task's stream. Each stream needs `agent:read_task` on its Task. Starting a continuation also needs `agent:read_task` on its parent.",
                 ),
-                ("agent:create", "Create an Agent Identity", "Creates one Agent Identity in the tenant."),
+                (
+                    "agent:create",
+                    "Create an Agent Identity",
+                    "Creates one Agent Identity in the tenant. An Agent Identity is the identity your application runs as.",
+                ),
                 (
                     "agent:create_task",
                     "Create a Task",
-                    "Starts a task on an Agent Identity. The request answers with the new task's event stream, so it also needs `agent:read_task` on that task.",
+                    "Starts a Task on an Agent Identity. The request answers with the new Task's event stream, so it also needs `agent:read_task` on that Task.",
                 ),
                 ("agent:create_token", "Create an agent API token", "Creates one API token for an Agent Identity."),
                 ("agent:delete", "Delete an Agent Identity", "Deletes an Agent Identity, and recovers a deleted one."),
@@ -466,18 +470,18 @@ class AuthzPermissionAction(str, Enum):
                 ),
                 (
                     "agent:mint_token",
-                    "Obtain a platform token",
+                    "Get a platform token",
                     "Exchanges an Agent Identity's API token for a platform token.",
                 ),
                 (
                     "agent:read",
                     "Read an Agent Identity",
-                    "Reads one Agent Identity, the Tools assigned to it, its model cost, and the outcomes of the Tool Calls counted under it: its Tasks' calls, and the calls to the SDK Tools it hosts. Its memory needs `agent:view_memory`.",
+                    "Reads one Agent Identity, with the Tools assigned to it, its model cost, and the outcomes of the Tool Calls counted under it. Those Tool Calls are its Tasks' calls and the calls to the SDK Tools it hosts. SDK Tools are Tools that your application runs. Reading its memory needs `agent:view_memory`.",
                 ),
                 (
                     "agent:read_task",
                     "Read a Task",
-                    "Reads a task: its event stream, its result, and its Analytics records. The memory that an Executor of the task started with also needs `agent:view_memory`.",
+                    "Reads a Task: its event stream, its result, and its Analytics records. An Executor is one part of a Task's work. Reading the memory that an Executor of the Task started with also needs `agent:view_memory`.",
                 ),
                 (
                     "agent:read_token",
@@ -495,7 +499,7 @@ class AuthzPermissionAction(str, Enum):
                 (
                     "agent:view_memory",
                     "Read an Agent Identity's memory",
-                    "Reads what an Agent Identity learned from its Tasks: its current memory, and the memory each Executor of its Tasks started with, which also needs `agent:read_task` on that Task. Memory can hold personal data.",
+                    "Reads what an Agent Identity learned from its Tasks: its current memory, and the memory that each Executor of its Tasks started with. Reading an Executor's starting memory also needs `agent:read_task` on that Task. Memory can hold personal data.",
                 ),
                 (
                     "audit:export_events",
@@ -562,13 +566,13 @@ class AuthzPermissionAction(str, Enum):
                 (
                     "library:admin",
                     "Manage Library grants",
-                    "Reads, writes and revokes the access grants on a Library's path, which every Library at that path shares.",
+                    "Reads, writes, and revokes the access grants on a Library's path. Every Library at that path shares these grants.",
                 ),
                 ("library:delete", "Delete Library content", "Deletes one document or one whole Library."),
                 ("library:read", "Read a Library", "Reads a Library, its revisions, its documents and their previews."),
                 (
                     "library:upload",
-                    "Stage a document upload",
+                    "Start a document upload",
                     "Starts a document upload in a tenant and lists the supported upload formats.",
                 ),
                 (
@@ -582,7 +586,7 @@ class AuthzPermissionAction(str, Enum):
                 (
                     "profile:manage_binding",
                     "Bind policies to subjects",
-                    "Binds and unbinds a policy on one subject: a group, a Human Identity, or an Agent Identity. A grant on one subject delegates the bindings of that subject alone, whatever its kind.",
+                    "Binds and unbinds a policy on one subject: a group, a Human Identity, or an Agent Identity. Granted on one subject, this action delegates the bindings of that subject alone, whatever its kind.",
                 ),
                 (
                     "profile:manage_group",
@@ -603,7 +607,7 @@ class AuthzPermissionAction(str, Enum):
                 (
                     "profile:manage_tier",
                     "Manage supplied tiers",
-                    "Adds and removes tenant members from platform-supplied capability tiers.",
+                    "Adds tenant members to, and removes them from, the capability tiers that Duale AI supplies.",
                 ),
                 (
                     "profile:read_agent",

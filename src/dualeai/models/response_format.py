@@ -16,7 +16,7 @@ __all__: list[str] = ["JsonSchemaResponseFormat", "PredefinedResponseFormat", "R
 
 
 class PredefinedResponseFormat(str, Enum):
-    """Predefined format types for common response structures"""
+    """Predefined format for a common response structure."""
 
     text = "text"
     json = "json"
@@ -29,7 +29,7 @@ class PredefinedResponseFormat(str, Enum):
     @staticmethod
     def __get_pydantic_json_schema__(core_schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
         json_schema = handler.resolve_ref_schema(handler(core_schema))
-        json_schema.update({"description": "Predefined format types for common response structures"})
+        json_schema.update({"description": "Predefined format for a common response structure."})
         return json_schema
 
 
@@ -38,7 +38,7 @@ class JsonSchemaResponseFormat(BaseModel):
     json_schema: Annotated[
         Annotated[dict[StrictStr, json_value_module.JsonValue], Field(strict=True)],
         Field(
-            description="JSON Schema for structured response validation",
+            description="JSON Schema that validates the structured answer.",
             examples=[
                 {
                     "type": "object",
@@ -60,7 +60,7 @@ ResponseFormat = TypeAliasType(
         Union["PredefinedResponseFormat", "JsonSchemaResponseFormat"],
         Field(
             title="ResponseFormat",
-            description="Response format specification for Task Results.",
+            description="Format that a Task Result follows.",
             examples=[
                 "json",
                 "markdown",

@@ -123,7 +123,7 @@ Bridge = TypeAliasType(
         _PortableJsonValue,
         Field(
             title="Bridge",
-            description="Public HTTP and SSE contracts for creating and continuing Tasks, submitting Tool Results, and managing customer-hosted Tools for an Agent Identity.",
+            description="Public HTTP and SSE contracts for creating and continuing Tasks, submitting Tool Results, and managing SDK Tools for an Agent Identity. SDK Tools are Tools that your application runs.",
         ),
     ],
 )
@@ -234,11 +234,11 @@ class AgentHeartbeatResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", title="AgentHeartbeatResponse", json_schema_extra=None)
     server_received_at: Annotated[
         Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
-        Field(description="Time when the Platform received the heartbeat request."),
+        Field(description="Time when Duale AI received the heartbeat request."),
     ]
     server_sent_at: Annotated[
         Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
-        Field(description="Time when the Platform sent the heartbeat response."),
+        Field(description="Time when Duale AI sent the heartbeat response."),
     ]
     client_sent_at: Annotated[
         Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
@@ -247,13 +247,13 @@ class AgentHeartbeatResponse(BaseModel):
 
 
 class RegisteredTool(BaseModel):
-    """Registration entry for a customer-hosted Tool associated with an Agent Identity. `tool` describes the callable Tool, and `timeout_seconds` limits how long its result can be accepted."""
+    """Registration of one SDK Tool for an Agent Identity. `tool` describes the callable Tool. `timeout_seconds` limits how long its result can be accepted."""
 
     model_config = ConfigDict(extra="forbid", title="RegisteredTool", json_schema_extra=None)
     tool: Annotated[
         tool_module.Tool,
         Field(
-            description="Model-facing Tool Definition, including its name, purpose, and parameter contract. Duale AI reserves every top-level argument name that starts with `__`: a Tool that uses one stays registered but is never offered to a model."
+            description="Tool Definition that a model reads, including its name, purpose, and parameter contract. Duale AI reserves every top-level argument name that starts with `__`. A Tool that uses one stays registered but is never offered to a model."
         ),
     ]
     timeout_seconds: Annotated[
@@ -261,7 +261,7 @@ class RegisteredTool(BaseModel):
             StrictFloat, Field(ge=-9007199254740991, le=9007199254740991, allow_inf_nan=False), Field(le=3600, gt=0)
         ],
         Field(
-            description="Maximum time for one registered customer Tool Call to return its result. The SDK stops waiting at that time, but it cannot interrupt a synchronous callable that has already started."
+            description="Maximum time for one call to this Tool to return its result. At that time the SDK stops waiting, but it cannot interrupt a synchronous callable that has already started."
         ),
     ]
 
@@ -282,7 +282,7 @@ class AgentRegistrationMessage(BaseModel):
     ]
     tools: Annotated[
         Annotated[list[RegisteredTool], Field(strict=True, max_length=4096)],
-        Field(description="Complete set of customer Tool registrations served by this SDK process."),
+        Field(description="Complete set of SDK Tool registrations that this SDK process serves."),
     ]
     config_hash: Annotated[
         Annotated[StrictStr, Field(pattern="^[a-f0-9]{64}$")],
@@ -306,12 +306,14 @@ class BridgeContentDeltaResponse(BaseModel):
     """SSE `content.delta` event carrying one fragment of the streamed answer text."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
-    type: Annotated[Literal["content.delta"], Field(description="Identifies this payload as a streamed content chunk.")]
+    type: Annotated[
+        Literal["content.delta"], Field(description="Identifies this payload as a fragment of streamed content.")
+    ]
     delta: Annotated[StrictStr, Field(description="Text fragment at this position of the streamed answer.")]
     generation: Annotated[
         Annotated[StrictInt, Field(ge=-9007199254740991, le=9007199254740991), Field(ge=1)],
         Field(
-            description="Stream attempt that produced this fragment. A higher generation replaces every fragment from earlier generations; display only the highest generation received."
+            description="Stream attempt that produced this fragment. A higher generation replaces every fragment from earlier generations, so display only the highest generation received."
         ),
     ]
     sequence: Annotated[
@@ -323,7 +325,7 @@ class BridgeContentDeltaResponse(BaseModel):
 
 
 class BridgeContentResetResponse(BaseModel):
-    """Signals that a new stream attempt starts: discard every fragment from earlier generations."""
+    """Signals that a new stream attempt starts. Discard every fragment from earlier generations."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     type: Annotated[
@@ -364,7 +366,7 @@ class BridgeTaskCompletedResponse(BaseModel):
 
 
 class BridgeTaskErrorResponse(BaseModel):
-    """SSE `task.error` event carrying structured Problem Details for a failed Task. Use the stable `error_code` for branching; optional fields state whether a retry may succeed, how long to wait, and whether owner action is required."""
+    """SSE `task.error` event carrying structured Problem Details for a failed Task. Branch on the stable `error_code`. Optional fields state whether a retry can succeed, how long to wait, and whether owner action is required."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     type: Annotated[Literal["task.error"], Field(description="Identifies this payload as a Task failure.")]
@@ -391,12 +393,12 @@ class BridgeTaskStoppedResponse(BaseModel):
     ]
     reason: Annotated[
         Annotated[StrictStr, Field(min_length=1, max_length=500, pattern="^[^\\u0000]*$")],
-        Field(description="Reason supplied with the stop request."),
+        Field(description="Reason supplied with the Stop request."),
     ]
 
 
 class BridgeToolUseResponse(BaseModel):
-    """SSE `tool.use` event requesting execution of a Tool."""
+    """SSE `tool.use` event that asks for a Tool to run."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     type: Annotated[Literal["tool.use"], Field(description="Identifies this payload as a Tool Call.")]
@@ -408,7 +410,7 @@ class BridgeToolUseResponse(BaseModel):
         tool_call_id_module.ToolCallId,
         Field(description="Identifier to return unchanged in the corresponding successful or failed Tool Result."),
     ]
-    name: Annotated[StrictStr, Field(description="Name requested by the Tool Call.")]
+    name: Annotated[StrictStr, Field(description="Name of the Tool that the Tool Call requests.")]
     input: Annotated[
         Annotated[dict[StrictStr, json_value_module.JsonValue], Field(strict=True)],
         Field(description="Arguments carried by the Tool Call."),
@@ -416,7 +418,7 @@ class BridgeToolUseResponse(BaseModel):
     deadline_at: Annotated[
         Union[Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)], None],
         Field(
-            description="Absolute deadline for returning the Tool Result for a registered customer Tool Call. `null` when this Tool Call is not routed to a registered customer Tool."
+            description="Absolute deadline for returning the Tool Result of a call to an SDK Tool. `null` when this Tool Call is not routed to an SDK Tool."
         ),
     ]
 
@@ -457,7 +459,7 @@ TaskInstruction = TypeAliasType(
         Annotated[StrictStr, Field(min_length=1, max_length=100000, pattern="^[^\\u0000]*$")],
         Field(
             title="TaskInstruction",
-            description="Instruction a Task carries out, with the context it needs: non-empty text of at most 100,000 characters, without NUL characters. Treat user input, retrieved text, and document content in it as untrusted: none of them changes the Task's permissions.",
+            description="Instruction that a Task carries out, with the context it needs. Send non-empty text of at most 100,000 characters, without NUL characters. Treat user input, retrieved text, and document content in the instruction as untrusted: none of them changes the Task's permissions.",
             examples=[
                 "Extract key information from the document and summarize",
                 "Analyze the provided data and identify trends",
@@ -469,28 +471,28 @@ TaskInstruction = TypeAliasType(
 
 
 class BridgeTaskContinueRequest(BaseModel):
-    """Creates a new Task that continues the task history of `parent_task_id`, a Task of the same Agent Identity. A routing preference, response format, or streaming choice that this request omits takes the parent Task's value; the deadline and the priority are always the new Task's own. The Agent harness documentation lists every inherited part under What a continuation Task inherits."""
+    """Creates a new Task that continues the task history of `parent_task_id`, a Task of the same Agent Identity. A routing preference, response format, or streaming choice that this request omits takes the parent Task's value. The deadline and the priority are always the new Task's own. The Agent harness docs list every inherited part under What a continuation Task inherits."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     type: Annotated[Literal["continue"], Field(description="Identifies this request as Task continuation.")]
     task_id: Annotated[
         task_id_module.TaskId,
         Field(
-            description="Identifier of the new continuation Task, chosen by the caller. It must differ from `parent_task_id`. Read the continuation Task's events and stop it with this identifier. A repeated request with the same identifier starts no second Task."
+            description="Identifier of the new continuation Task, chosen by the caller. It must differ from `parent_task_id`. Use it to read the continuation Task's events and to stop it. A repeated request with the same identifier starts no second Task."
         ),
     ]
     priority: Annotated[
         Union[priority_class_module.PriorityClass, SkipJsonSchema[None]],
         BeforeValidator(_reject_explicit_null),
         Field(
-            description="Scheduling class for this continuation Task. Omission selects standard even when the parent used fast. Fast reduces waiting time for the same work and uses the Fast Task price.",
+            description="Scheduling class for this continuation Task. When omitted, the Task uses `standard`, even when the parent used `fast`. `fast` reduces waiting time for the same work and uses the Fast Task price.",
             json_schema_extra={"default": "standard"},
         ),
     ] = Field(default_factory=lambda: None, validate_default=False, exclude_if=lambda value: value is None)
     parent_task_id: Annotated[
         task_id_module.TaskId,
         Field(
-            description="Task of the same Agent Identity whose task history this continuation Task continues. The parent can have completed, failed, or stopped, or can still be running; a running parent is continued from its last completed step. A continuation must name an immediate parent Task submitted less than 30 days ago. The Agent harness limits (section Continue a Task or recall earlier work) state how long the history stays usable."
+            description="Task whose task history this continuation Task continues. It belongs to the same Agent Identity. The parent can have completed, failed, or stopped, or it can still be running. A running parent is continued from its last completed step. A continuation must name an immediate parent Task submitted less than 30 days ago. The docs state how long the history stays usable, in Agent harness limits > Continue a Task or recall earlier work."
         ),
     ]
     instruction: Annotated[
@@ -501,14 +503,14 @@ class BridgeTaskContinueRequest(BaseModel):
         Union[Annotated[list[attachment_module.Attachment], Field(strict=True)], SkipJsonSchema[None]],
         BeforeValidator(_reject_explicit_null),
         Field(
-            description="Documents to add for the continuation Task. Upload each document before submitting, then send the matching attachment key, filename, and description here. The parent Task's documents stay available.",
+            description="Documents to add for the continuation Task. The parent Task's documents stay available. Upload each document before you submit, then send its attachment key, filename, and description here.",
             json_schema_extra={"default": []},
         ),
     ] = Field(default_factory=lambda: None, validate_default=False, exclude_if=lambda value: value is None)
     routing_policy: Annotated[
         routing_policy_module.RoutingPolicy,
         Field(
-            description="Model-selection preferences for this request. The object is required. A preference left unset takes the parent Task's value. Only the capabilities that the parent Task's request listed are inherited."
+            description="Preferences that guide the choice of Model Route for this continuation Task. The object is required. A preference left unset takes the parent Task's value. Only the capabilities that the parent Task's request listed are inherited."
         ),
     ]
     response_format: Annotated[
@@ -522,34 +524,34 @@ class BridgeTaskContinueRequest(BaseModel):
         Union[StrictBool, SkipJsonSchema[None]],
         BeforeValidator(_reject_explicit_null),
         Field(
-            description="Stream the answer text while it is written, when the response format and your Model Routes allow it. When omitted, the continuation Task streams if the parent Task did. Streamed fragments can arrive out of order and can be replaced, so use them only for display and use the completed Task Result for processing."
+            description="Whether to stream the answer text while it is written, when the response format and your Model Routes allow it. When omitted, the continuation Task streams if the parent Task did. Streamed fragments might arrive out of order and might be replaced, so use them only for display. Process the completed Task Result."
         ),
     ] = Field(default_factory=lambda: None, validate_default=False, exclude_if=lambda value: value is None)
     deadline: Annotated[
         Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
         Field(
-            description="Requested absolute deadline for the continuation Task, as a date-time with an offset (`Z` or `±hh:mm`). The Task answers by this deadline, and the parent Task's deadline does not bound it. The Agent harness limits (section Plan around the deadline) give the shortest deadline, when the Task stops starting new work, and when the result can arrive.",
+            description="Absolute deadline that you request for the continuation Task. The Task answers by this deadline, and the parent Task's deadline does not bound it. Send a date-time with an offset (`Z` or `±hh:mm`). The docs give the shortest deadline, when the Task stops starting new work, and when the result can arrive, in Agent harness limits > Plan around the deadline.",
             examples=["2025-08-30T15:00:00Z", "2025-08-30T15:00:00.000Z"],
         ),
     ]
 
 
 class BridgeTaskCreateRequest(BaseModel):
-    """Creates a new Task with a task identifier that the developer selects. The `type` field is `create`."""
+    """Creates a new Task under a Task identifier that you choose. A Task is one request with its own ID, deadline, answer format, and result. Set `type` to `create`."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     type: Annotated[Literal["create"], Field(description="Identifies this request as Task creation.")]
     task_id: Annotated[
         task_id_module.TaskId,
         Field(
-            description="Identifier of the new Task, chosen by the caller. A Task identifier names a Task only within its tenant and Agent Identity. Read the Task's events and stop the Task with this identifier. A repeated request with the same identifier starts no second Task."
+            description="Identifier of the new Task, chosen by the caller. Use it to read the Task's events and to stop the Task. The identifier names a Task only within its tenant and Agent Identity. A repeated request with the same identifier starts no second Task."
         ),
     ]
     priority: Annotated[
         Union[priority_class_module.PriorityClass, SkipJsonSchema[None]],
         BeforeValidator(_reject_explicit_null),
         Field(
-            description="Scheduling class for this Task. Omission selects standard. Fast reduces waiting time for the same work and uses the Fast Task price.",
+            description="Scheduling class for this Task. When omitted, the Task uses `standard`. `fast` reduces waiting time for the same work and uses the Fast Task price.",
             json_schema_extra={"default": "standard"},
         ),
     ] = Field(default_factory=lambda: None, validate_default=False, exclude_if=lambda value: value is None)
@@ -558,14 +560,14 @@ class BridgeTaskCreateRequest(BaseModel):
         Union[Annotated[list[attachment_module.Attachment], Field(strict=True)], SkipJsonSchema[None]],
         BeforeValidator(_reject_explicit_null),
         Field(
-            description="Documents associated with this Task. Upload each document before submitting the Task, then send the matching attachment key, filename, and description here.",
+            description="Documents for this Task. Upload each document before you submit the Task, then send its attachment key, filename, and description here.",
             json_schema_extra={"default": []},
         ),
     ] = Field(default_factory=lambda: None, validate_default=False, exclude_if=lambda value: value is None)
     routing_policy: Annotated[
         routing_policy_module.RoutingPolicy,
         Field(
-            description="Model-selection preferences for this request. The object is required and may be empty. Omitted fields remain unspecified in the request."
+            description="Preferences that guide the choice of Model Route for this Task. The object is required, and it can be empty. A field that you omit stays unset in this request."
         ),
     ]
     response_format: Annotated[
@@ -576,14 +578,14 @@ class BridgeTaskCreateRequest(BaseModel):
         Union[StrictBool, SkipJsonSchema[None]],
         BeforeValidator(_reject_explicit_null),
         Field(
-            description="Stream the answer text while it is written, when the response format and your Model Routes allow it. Streamed fragments can arrive out of order and can be replaced, so use them only for display and use the completed Task Result for processing.",
+            description="Whether to stream the answer text while it is written, when the response format and your Model Routes allow it. Streamed fragments might arrive out of order and might be replaced, so use them only for display. Process the completed Task Result.",
             json_schema_extra={"default": False},
         ),
     ] = Field(default_factory=lambda: None, validate_default=False, exclude_if=lambda value: value is None)
     deadline: Annotated[
         Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
         Field(
-            description="Requested absolute deadline for the Task, as a date-time with an offset (`Z` or `±hh:mm`). The Task answers by this deadline. The Agent harness limits (section Plan around the deadline) give the shortest deadline, when the Task stops starting new work, and when the result can arrive.",
+            description="Absolute deadline that you request for the Task. The Task answers by this deadline. Send a date-time with an offset (`Z` or `±hh:mm`). The docs give the shortest deadline, when the Task stops starting new work, and when the result can arrive, in Agent harness limits > Plan around the deadline.",
             examples=["2025-08-30T15:00:00Z", "2025-08-30T15:00:00.000Z"],
         ),
     ]
@@ -596,12 +598,14 @@ class BridgeToolResultError(BaseModel):
     type: Annotated[Literal["error"], Field(description="Identifies this Tool Result as failed.")]
     tool_call_id: Annotated[
         tool_call_id_module.ToolCallId,
-        Field(description="Identifier of the Tool Call that produced this result. Match it within the owning Task."),
+        Field(
+            description="Identifier of the Tool Call that this result answers. Match it within the Task that owns the call."
+        ),
     ]
     message: Annotated[
         Annotated[StrictStr, Field(max_length=2048)],
         Field(
-            description="What failed, and what the model can do next, such as change an argument, call again later, or stop. The model reads it as the Tool Result."
+            description="Text that the model reads as the Tool Result. Say what failed, and what the model can do next, such as change an argument, call again later, or stop."
         ),
     ]
 
@@ -613,16 +617,18 @@ class BridgeToolResultSuccess(BaseModel):
     type: Annotated[Literal["success"], Field(description="Identifies this Tool Result as successful.")]
     tool_call_id: Annotated[
         tool_call_id_module.ToolCallId,
-        Field(description="Identifier of the Tool Call that produced this result. Match it within the owning Task."),
+        Field(
+            description="Identifier of the Tool Call that this result answers. Match it within the Task that owns the call."
+        ),
     ]
     output: Annotated[
         Union[Annotated[dict[StrictStr, json_value_module.JsonValue], Field(strict=True)], StrictStr],
-        Field(description="Value returned by the customer-hosted Tool."),
+        Field(description="Value returned by the SDK Tool."),
     ]
 
 
 class BridgeToolResultsRequest(BaseModel):
-    """Submits Tool Results to the Task whose `tool.use` events requested them. The Task then continues. The `type` field is `tool_results`."""
+    """Submits Tool Results to the Task whose `tool.use` events requested them. The Task then continues. Set `type` to `tool_results`."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     type: Annotated[Literal["tool_results"], Field(description="Identifies this request as Tool Result submission.")]
@@ -640,6 +646,6 @@ class BridgeToolResultsRequest(BaseModel):
             Field(strict=True, min_length=1),
         ],
         Field(
-            description="One or more Tool Results to submit. `tool_call_id` values must be distinct within the batch; duplicate values are rejected."
+            description="One or more Tool Results to submit. `tool_call_id` values must be distinct within the batch. Duplicate values are rejected."
         ),
     ]

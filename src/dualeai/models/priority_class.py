@@ -12,7 +12,7 @@ __all__: list[str] = ["PriorityClass"]
 
 
 class PriorityClass(str, Enum):
-    """Task scheduling class. Standard favors throughput; fast favors lower waiting time for the same work."""
+    """Scheduling class of a Task. `fast` waits less than `standard` for the same work."""
 
     standard = "standard"
     fast = "fast"
@@ -23,7 +23,7 @@ class PriorityClass(str, Enum):
         json_schema.update(
             {
                 "title": "PriorityClass",
-                "description": "Task scheduling class. Standard favors throughput; fast favors lower waiting time for the same work.",
+                "description": "Scheduling class of a Task. `fast` waits less than `standard` for the same work.",
             }
         )
         return json_schema

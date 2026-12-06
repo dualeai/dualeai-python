@@ -14,7 +14,7 @@ TaskId = TypeAliasType(
         Annotated[StrictStr, Field(min_length=10, max_length=128, pattern="^[a-zA-Z0-9_-]+$")],
         Field(
             title="TaskId",
-            description="Task identifier chosen by the caller or the SDK.",
+            description="Identifier of a Task, chosen by the caller or the SDK. A Task is one request with its own ID, deadline, answer format, and result.",
             examples=["task-12345678901234567890", "req-abcdef123456"],
         ),
     ],
