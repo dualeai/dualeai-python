@@ -1,6 +1,10 @@
 # SDK Test Suite
 
-## Test Types
+Run static, unit, and integration checks with `make test`.
+
+## Run one test type
+
+Each test type has its own command:
 
 | Type | Command | Purpose |
 |------|---------|---------|
@@ -9,9 +13,7 @@
 | Integration | `make test-int` | Signed uploads against local S3 and protected HTTP against local TLS |
 | Bench | `make test-bench` | CodSpeed performance benchmarks |
 
-Run static, unit, and integration checks with `make test`.
-
-## Structure
+## Directory layout
 
 ```text
 tests/
@@ -23,12 +25,14 @@ tests/
   benchmarks/              # CodSpeed benchmarks (@pytest.mark.benchmark)
 ```
 
-## Unit Tests
+## Unit tests
 
 All unit tests use `@pytest.mark.unit`. SDK-facing tests normally use the
 `minimal_mock_sdk` fixture, which keeps the real SDK and mocks only the HTTP
 transport. Pure contract tests exercise schema and validation transforms
 without SDK state or transport.
+
+This unit test uses the `minimal_mock_sdk` fixture:
 
 ```python
 import pytest
@@ -48,31 +52,27 @@ async def test_instruction_reaches_the_task_request(minimal_mock_sdk: DualeAISDK
     assert request.instruction == "Test"
 ```
 
-## Benchmarks
+## Integration tests
 
-CodSpeed benchmarks cover Pydantic validation, SSE parsing, cache-key generation,
-JSON serialization, and string truncation.
+The integration tests do not contact external services. The integration suite checks:
 
-```bash
-make test-bench  # Runs via --codspeed, serial execution, no coverage
-```
-
-## Integration Tests
-
-The integration suite checks signed uploads against local S3, bounded part
-scheduling against a loopback object store, and protected Task and Library
-calls against a local TLS endpoint. These tests do not contact external
-services.
+- Signed uploads against local S3
+- Bounded part scheduling against a loopback object store
+- Protected Task and Library calls against a local TLS endpoint
 
 ## Verify Task stream integrity
 
 `HTTPTransport` passes authenticated `hpke-http` SSE blocks to the event parser.
 The [protected response contract](https://github.com/dualeai/hpke-http/blob/v4.0.1/PROTOCOL.md#protected-response)
 authenticates each complete block, including its cursor, event type, and data,
-before delivery. The SDK neither requires nor validates application CRC32
-comments: they add no required protection inside this authenticated transport
-and provide no keyed authentication. The parser still validates JSON, event
-schemas, matching event types, and size limits.
+before delivery.
+
+The SDK neither requires nor validates application CRC32 comments. They add no
+required protection inside this authenticated transport, and they provide no
+keyed authentication. The parser still validates JSON, event schemas, matching
+event types, and size limits.
+
+The suite verifies these stream behaviors:
 
 - The parser accepts a CRC-free typed event, and rejects malformed payloads and
   oversized events while handling cursors and ordinary SSE comments.
@@ -84,3 +84,12 @@ schemas, matching event types, and size limits.
   which requires END and outer EOF.
 - The SDK returns at an application terminal without reading or retrying past
   the result, so it does not drain the transport.
+
+## Benchmarks
+
+CodSpeed benchmarks cover Pydantic validation, SSE parsing, cache-key generation,
+JSON serialization, and string truncation. Run the benchmarks:
+
+```bash
+make test-bench  # Runs via --codspeed, serial execution, no coverage
+```

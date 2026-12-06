@@ -5,6 +5,20 @@ Duale AI runs the Tasks; your async Python application runs its registered Tools
 
 **Status:** Public preview. Interfaces can change before a stable release.
 
+## Before you begin
+
+Ask your administrator for each of these before your first live Task:
+
+- A provisioned Tenant: a Tenant separates access, configuration, usage, cost, Tasks, and records inside one deployment
+- An Agent Identity API token: an Agent Identity is the identity your application runs as
+- A model pool with at least one configured model: the models and providers in your Tenant's pool
+
+[Task actions](https://duale.ai/en/docs/sdk/reference#task-actions) and
+[Library actions](https://duale.ai/en/docs/sdk/reference#library-actions) list the permission each operation needs.
+
+For application tests without a live connection, use the
+[MockSDK reference](https://duale.ai/en/docs/sdk/reference#mocksdk).
+
 ## Install
 
 Use CPython 3.10 through 3.14 on Linux or macOS:
@@ -15,8 +29,6 @@ python -m pip install dualeai
 
 ## Run the first live Task
 
-Ask your administrator for a provisioned Tenant, an Agent Identity API token, and a model pool with at least one
-configured model.
 Set your provisioned token in the current shell:
 
 ```bash
@@ -57,11 +69,12 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Run `python quickstart.py`. A successful run prints the Task ID, then the validated `next_action`; values depend on the model.
+Run `python quickstart.py`. A successful run prints the Task ID, then the validated `next_action`. The `next_action` value depends on the model.
+
 `ask()` returns a response handle. `await response.model()` waits until the Task ends and validates its result
 against `SupportDecision`.
 
-Before retrying a failure, use [Errors and reliability](https://duale.ai/en/docs/sdk/errors) to identify its cause.
+Before you retry a failure, use [Errors and reliability](https://duale.ai/en/docs/sdk/errors) to identify its cause.
 
 ## Configuration
 
@@ -70,7 +83,12 @@ Before retrying a failure, use [Errors and reliability](https://duale.ai/en/docs
 default, and the workflow that needs it. The
 [configuration example](https://github.com/dualeai/dualeai-python/blob/main/.env.example) has every setting in one file.
 
+Constructing the SDK replaces your process's root logging handlers. See the logging section of
+[SDK configuration](https://duale.ai/en/docs/sdk/configuration#logging).
+
 ## Integrate into an application
+
+This diagram shows how one Task flows between your app, the `dualeai` SDK, and Duale AI:
 
 ```mermaid
 sequenceDiagram
@@ -106,25 +124,19 @@ sequenceDiagram
     SDK-->>App: The validated result, or an exception
 ```
 
-- **Results:** streamed text is a live view; take the result from `await response.model()`. See
-  [Stream an answer](https://duale.ai/en/docs/sdk/streaming).
-- **Stopping:** `await response.stop(reason)` asks Duale AI to stop the Task; cancelling `response.task` stops only
-  your own code. See
-  [Observe the Task outcome](https://duale.ai/en/docs/sdk/concepts#observe-the-task-outcome).
-- **Tools:** the same Tool Call can arrive more than once, so make each Tool safe to call twice. See
-  [Handle delivery and retries](https://duale.ai/en/docs/sdk/tools#handle-delivery-and-retries).
-- **Permissions:** [Task actions](https://duale.ai/en/docs/sdk/reference#task-actions) and
-  [Library actions](https://duale.ai/en/docs/sdk/reference#library-actions) list the permission each operation needs.
-- **Logging:** constructing the SDK replaces your process's root logging handlers. See
-  [SDK configuration](https://duale.ai/en/docs/sdk/configuration#logging).
+Your application handles these parts of the flow:
 
-## Examples and next steps
+- Results: take the result from `await response.model()`, because streamed text is a live view. See
+  [Stream an answer](https://duale.ai/en/docs/sdk/streaming).
+- Tools: the same Tool Call can arrive more than once, so make each Tool safe to call twice. See
+  [Handle delivery and retries](https://duale.ai/en/docs/sdk/tools#handle-delivery-and-retries).
+- Stopping: `await response.stop(reason)` asks Duale AI to stop the Task. Cancelling `response.task` stops only your
+  own code. See [Observe the Task outcome](https://duale.ai/en/docs/sdk/concepts#observe-the-task-outcome).
+
+## Examples
 
 The [examples guide](https://github.com/dualeai/dualeai-python/tree/main/examples) lists setup, permissions, and the
 cleanup that document examples need.
-
-For application tests without a live connection, use the
-[MockSDK reference](https://duale.ai/en/docs/sdk/reference#mocksdk).
 
 ## Project links
 
@@ -132,6 +144,7 @@ For application tests without a live connection, use the
 - [Release notes](https://github.com/dualeai/dualeai-python/releases)
 - [Issues](https://github.com/dualeai/dualeai-python/issues)
 - [Contributing](https://github.com/dualeai/dualeai-python/blob/main/CONTRIBUTING.md)
-- [Security policy](https://github.com/dualeai/dualeai-python/security/policy) — report suspected vulnerabilities through
-  the private routes there, not through a public issue
+- [Security policy](https://github.com/dualeai/dualeai-python/security/policy)
 - [Apache-2.0 license](https://github.com/dualeai/dualeai-python/blob/main/LICENSE)
+
+Report suspected vulnerabilities through the private routes in the security policy, not through a public issue.
