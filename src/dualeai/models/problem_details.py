@@ -24,7 +24,7 @@ from typing_extensions import TypeAliasType
 
 from dualeai.models import problem_error as problem_error_module
 
-__all__: list[str] = ["ErrorCategory", "ProblemDetails"]
+__all__: list[str] = ["ErrorCategory", "ProblemDetails", "TraceId"]
 
 
 def _validate_forbidden_string_pattern_1(value: str) -> str:
@@ -170,22 +170,23 @@ ProblemDetailsTitle = TypeAliasType(
         Field(description="Stable human-readable summary of the error type."),
     ],
 )
+TraceId = TypeAliasType(
+    "TraceId",
+    Annotated[
+        Annotated[
+            StrictStr,
+            Field(
+                min_length=32, max_length=32, pattern="^[0-9a-f]{32}$", json_schema_extra={"not": {"pattern": "^0+$"}}
+            ),
+            AfterValidator(_validate_forbidden_string_pattern_1),
+        ],
+        Field(description="Trace ID of a request or an operation. Quote it when you contact support."),
+    ],
+)
 ProblemDetailsTraceId = TypeAliasType(
     "ProblemDetailsTraceId",
     Annotated[
-        Union[
-            Annotated[
-                StrictStr,
-                Field(
-                    min_length=32,
-                    max_length=32,
-                    pattern="^[0-9a-f]{32}$",
-                    json_schema_extra={"not": {"pattern": "^0+$"}},
-                ),
-                AfterValidator(_validate_forbidden_string_pattern_1),
-            ],
-            None,
-        ],
+        Union["TraceId", None],
         Field(description="Identifier of the failed request.", json_schema_extra={"default": None}),
     ],
 )
