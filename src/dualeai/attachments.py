@@ -105,9 +105,14 @@ class PreparedAttachment(BaseModel):
 def prepare_attachments(files: list[tuple[Path, str]]) -> list[PreparedAttachment]:
     """Prepare attachment metadata for upload and task submission.
 
-    This performs filesystem existence, file-type, and size checks. It does not
-    open or read file contents; upload repeats the checks to detect stale
-    metadata.
+    Each path must exist and be a regular, non-empty file, and its name and
+    description must fit the ``PreparedAttachment`` bounds. These checks read
+    file metadata only, never file contents. Upload repeats the file checks to
+    detect stale metadata.
+
+    The SDK does not check the file format. Duale AI decides whether it can
+    read a file only after upload: a file that it cannot read becomes a
+    ``failed`` document whose ``failure`` says why.
 
     Args:
         files: List of ``(path, description)`` tuples.

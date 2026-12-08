@@ -3,7 +3,8 @@
 Task submissions return :class:`dualeai.response.AgentResponse` objects backed
 by protected Bridge HTTP/SSE calls. Registered Tools execute in the caller's
 process when they are delivered on a Task stream. Library metadata uses
-HPKE requests; presigned S3 parts use their signed HTTPS URLs.
+HPKE requests. The SDK uploads each file part to the upload URL that the
+upload session returns.
 
 Cached activities use a process-local scheduler and a Redis backend when it is
 available, otherwise SQLite. Invalidation is TTL-, backend-, or caller-driven;
@@ -1039,7 +1040,9 @@ class DualeAISDK:
     def prepare_attachments(files: list[tuple[Path, str]]) -> list[PreparedAttachment]:
         """Prepare attachment metadata for upload and task submission.
 
-        Reads file sizes with ``stat()`` and does not load file contents.
+        Reads file sizes with ``stat()`` and does not load file contents. The
+        SDK does not check the file format. Duale AI decides whether it can
+        read a file only after upload.
 
         Args:
             files: List of (path, description) tuples.
@@ -1064,10 +1067,11 @@ class DualeAISDK:
     ) -> dict[str, LibraryDocumentCreateResponse]:
         """Upload prepared attachments to a Task-scoped Library.
 
-        Resolve the call-scoped Library once, then create an upload session,
-        upload presigned S3 parts, and create a queued Library document for
-        each attachment. At most eight file pipelines and eight presigned-part
-        requests are active at once. The batch is not transactional.
+        Resolve the call-scoped Library once. Then, for each attachment, create
+        an upload session, upload each file part to the upload URL that the
+        session returns, and create a queued Library document. At most eight
+        attachments and eight part uploads are in progress at once. The batch
+        is not transactional.
 
         Args:
             task_id: The Task identifier that the developer or the SDK selects.
@@ -1086,7 +1090,7 @@ class DualeAISDK:
                 an attachment key is duplicated, or a prepared file is no longer
                 a regular non-empty file of the recorded size.
             FileNotFoundError: If a prepared file no longer exists.
-            LibraryUploadError: If a local read or object-store upload fails.
+            LibraryUploadError: If a local read or a part upload fails.
                 ``completed_receipts`` contains documents already queued by the
                 non-transactional batch.
             DualeAIAuthError: If the Library request is unauthorized.
