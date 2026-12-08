@@ -15,6 +15,7 @@ Nothing runs this example automatically.
 
 import asyncio
 import contextlib
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -23,7 +24,6 @@ from dualeai import (
     LibraryCreateRequest,
     LibraryDocumentGetRequest,
     LibraryGetRequest,
-    LibraryResponseDocumentStatus,
     create_sdk,
     prepare_attachments,
 )
@@ -54,8 +54,16 @@ async def main() -> None:
                     document_id=receipt.document_id,
                 )
                 document = await sdk.libraries.wait_for_document(request, timeout=360)
-                if document.status is LibraryResponseDocumentStatus.failed:
-                    raise RuntimeError(f"Document ingestion failed: {document.failure}")
+                # `failure` is present only when ingestion failed. Its `detail` says
+                # what to do next; quote its trace ID when you contact support.
+                failure = document.failure
+                if failure is not None:
+                    print(f"Document failed: {failure.title}")  # noqa: T201
+                    print(failure.detail)  # noqa: T201
+                    print(f"Trace ID: {failure.trace_id}")  # noqa: T201
+                    sys.exit(1)
+                if document.truncated:
+                    print("Some content inside the document was not read. The rest is searchable.")  # noqa: T201
 
                 current = await sdk.libraries.get_document(request)
                 print(f"Document {current.document_id} is {current.status.value}")  # noqa: T201

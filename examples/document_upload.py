@@ -24,7 +24,6 @@ from uuid import uuid4
 
 from dualeai import (
     LibraryDocumentGetRequest,
-    LibraryResponseDocumentStatus,
     RoutingPolicy,
     ask,
     create_sdk,
@@ -65,7 +64,7 @@ async def main() -> None:
         print(f"Prepared: key={attachments[0].key}, task_id={task_id}")  # noqa: T201
 
         # Step 2: Resolve the call-scope Library, create an upload session, then
-        # stream file parts to the presigned S3 URLs.
+        # upload each file part to the upload URL that the session returns.
         start = time.monotonic()
         receipts = await sdk.upload_attachments(
             task_id=task_id,
@@ -84,8 +83,16 @@ async def main() -> None:
                 document_id=receipt.document_id,
             )
         )
-        if document.status is LibraryResponseDocumentStatus.failed:
-            raise RuntimeError(f"Document ingestion failed: {document.failure}")
+        # `failure` is present only when ingestion failed. Its `detail` says
+        # what to do next; quote its trace ID when you contact support.
+        failure = document.failure
+        if failure is not None:
+            print(f"Document failed: {failure.title}")  # noqa: T201
+            print(failure.detail)  # noqa: T201
+            print(f"Trace ID: {failure.trace_id}")  # noqa: T201
+            sys.exit(1)
+        if document.truncated:
+            print("Some content inside the document was not read. The rest is searchable.")  # noqa: T201
 
         # Step 3: Ask only after the document is readable. This example proves
         # upload and Task-reference wiring; interpretation depends on the
