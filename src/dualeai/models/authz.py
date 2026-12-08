@@ -387,7 +387,7 @@ class AuthzPermissionAction(str, Enum):
             AuthzPermissionAction.agent_heartbeat: "Lets an SDK process keep its registered Tools available.",
             AuthzPermissionAction.agent_manage_tools: "Assigns and withdraws the Tool Sources that one Agent Identity can call.",
             AuthzPermissionAction.agent_mint_token: "Exchanges an Agent Identity's API token for a platform token.",
-            AuthzPermissionAction.agent_read: "Reads one Agent Identity, with the Tools assigned to it, its model cost, and the outcomes of the Tool Calls counted under it. Those Tool Calls are its Tasks' calls and the calls to the SDK Tools it hosts. SDK Tools are Tools that your application runs. Reading its memory needs `agent:view_memory`.",
+            AuthzPermissionAction.agent_read: "Reads one Agent Identity, with the Tools assigned to it and its model cost. It also reads the outcomes and Effects of the Tool Calls that the Agent Identity's Tasks made, including calls to SDK Tools that another Agent Identity hosts. SDK Tools are Tools that your application runs. Each Effect count leads to the Tasks behind it: a Task appears only when you can also read it with `agent:read_task`, and the others appear only as a number. Reading its memory needs `agent:view_memory`.",
             AuthzPermissionAction.agent_read_task: "Reads a Task: its event stream, its result, and its Analytics records. An Executor is one part of a Task's work. Reading the memory that an Executor of the Task started with also needs `agent:view_memory`.",
             AuthzPermissionAction.agent_read_token: "Lists an Agent Identity's API tokens without their values.",
             AuthzPermissionAction.agent_register_tools: "Registers the complete Tool catalog an SDK process offers for an Agent Identity.",
@@ -408,7 +408,7 @@ class AuthzPermissionAction(str, Enum):
             AuthzPermissionAction.config_create_config: "Creates one configuration item from data or a preset.",
             AuthzPermissionAction.config_delete_config: "Deletes one configuration item.",
             AuthzPermissionAction.config_read_config: "Reads configuration items, the preset catalog, and the LLM performance and model comparison of those configurations.",
-            AuthzPermissionAction.config_update_config: "Changes one configuration item's values and preset ownership.",
+            AuthzPermissionAction.config_update_config: "Changes one configuration item's values and preset ownership. When you hold it on every configuration item, it also reads the outcomes and Effects of each MCP Connection's Tool Calls. It reads them as totals by Tool and for the Connection, for any period you choose and over time within that period. These totals count the calls of every Agent Identity, those that you cannot read included. They name no Agent Identity and lead to no Task.",
             AuthzPermissionAction.library_admin: "Reads, writes, and revokes the access grants on a Library's path. Every Library at that path shares these grants.",
             AuthzPermissionAction.library_delete: "Deletes one document or one whole Library.",
             AuthzPermissionAction.library_read: "Reads a Library, its revisions, its documents and their previews.",
@@ -476,7 +476,7 @@ class AuthzPermissionAction(str, Enum):
                 (
                     "agent:read",
                     "Read an Agent Identity",
-                    "Reads one Agent Identity, with the Tools assigned to it, its model cost, and the outcomes of the Tool Calls counted under it. Those Tool Calls are its Tasks' calls and the calls to the SDK Tools it hosts. SDK Tools are Tools that your application runs. Reading its memory needs `agent:view_memory`.",
+                    "Reads one Agent Identity, with the Tools assigned to it and its model cost. It also reads the outcomes and Effects of the Tool Calls that the Agent Identity's Tasks made, including calls to SDK Tools that another Agent Identity hosts. SDK Tools are Tools that your application runs. Each Effect count leads to the Tasks behind it: a Task appears only when you can also read it with `agent:read_task`, and the others appear only as a number. Reading its memory needs `agent:view_memory`.",
                 ),
                 (
                     "agent:read_task",
@@ -561,7 +561,7 @@ class AuthzPermissionAction(str, Enum):
                 (
                     "config:update_config",
                     "Update a configuration",
-                    "Changes one configuration item's values and preset ownership.",
+                    "Changes one configuration item's values and preset ownership. When you hold it on every configuration item, it also reads the outcomes and Effects of each MCP Connection's Tool Calls. It reads them as totals by Tool and for the Connection, for any period you choose and over time within that period. These totals count the calls of every Agent Identity, those that you cannot read included. They name no Agent Identity and lead to no Task.",
                 ),
                 (
                     "library:admin",
