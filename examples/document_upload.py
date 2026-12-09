@@ -84,15 +84,14 @@ async def main() -> None:
             )
         )
         # `failure` is present only when ingestion failed. Its `detail` says
-        # what to do next; quote its trace ID when you contact support.
+        # what to do next; quote its trace ID, when it has one, to support.
         failure = document.failure
         if failure is not None:
             print(f"Document failed: {failure.title}")  # noqa: T201
             print(failure.detail)  # noqa: T201
-            print(f"Trace ID: {failure.trace_id}")  # noqa: T201
+            if failure.trace_id is not None:
+                print(f"Trace ID: {failure.trace_id}")  # noqa: T201
             sys.exit(1)
-        if document.truncated:
-            print("Some content inside the document was not read. The rest is searchable.")  # noqa: T201
 
         # Step 3: Ask only after the document is readable. This example proves
         # upload and Task-reference wiring; interpretation depends on the

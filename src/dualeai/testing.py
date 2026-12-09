@@ -170,7 +170,6 @@ class MockLibrariesClient(LibrariesClient):
                 status=LibraryResponseDocumentStatus.queued,
                 progress_pct=None,
                 failure=None,
-                truncated=False,
                 tags={},
             )
             self._documents[(str(library.id), str(document_id))] = document

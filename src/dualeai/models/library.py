@@ -350,8 +350,8 @@ class LibraryErrorCode(str, Enum):
             LibraryErrorCode.encrypted_document: "The file is protected by a password, so Duale AI cannot read it. Remove the protection, then upload the file again.",
             LibraryErrorCode.extraction_failed: "Duale AI failed to read any content in this file. Check that the file opens in the application that created it, then fix or convert the file and upload the result.",
             LibraryErrorCode.no_readable_content: "Duale AI found no text or picture to read in this file, for example because its pages are blank. Upload a version of the file that holds text or pictures.",
-            LibraryErrorCode.processing_timeout: "Duale AI ran out of time while it read the requested data or the uploaded file. For requested data, select a smaller time window or content range, then send the request again. For an uploaded file, nothing was read in time. Upload the file again. If it fails again, contact support and quote the trace ID.",
-            LibraryErrorCode.document_processing_failed: "Duale AI failed to finish processing the document. Upload the file again. If it fails again, contact support and quote the trace ID.",
+            LibraryErrorCode.processing_timeout: "Duale AI ran out of time while it read the requested data or the file. For requested data, select a smaller time window or content range, then send the request again. For a file, upload a smaller or simpler version.",
+            LibraryErrorCode.document_processing_failed: "Duale AI failed to finish processing the document. Upload the file again. If it fails again, contact support.",
             LibraryErrorCode.malware_detected: "Duale AI found malware in this file, so it will not read it. Check the file at its source, then upload a clean copy.",
             LibraryErrorCode.library_deleted: "The Library was deleted. Choose an active Library, then send the request again. A document that was still being added when the Library was deleted is not added. Upload its file to an active Library.",
             LibraryErrorCode.library_access_revoked: "The identity that uploaded the file lost write access to the Library while the document was being added. Ask an administrator to restore that access, then upload the file again.",
@@ -414,12 +414,12 @@ class LibraryErrorCode(str, Enum):
                 (
                     "PROCESSING_TIMEOUT",
                     "Processing Timeout",
-                    "Duale AI ran out of time while it read the requested data or the uploaded file. For requested data, select a smaller time window or content range, then send the request again. For an uploaded file, nothing was read in time. Upload the file again. If it fails again, contact support and quote the trace ID.",
+                    "Duale AI ran out of time while it read the requested data or the file. For requested data, select a smaller time window or content range, then send the request again. For a file, upload a smaller or simpler version.",
                 ),
                 (
                     "DOCUMENT_PROCESSING_FAILED",
                     "Document Processing Failed",
-                    "Duale AI failed to finish processing the document. Upload the file again. If it fails again, contact support and quote the trace ID.",
+                    "Duale AI failed to finish processing the document. Upload the file again. If it fails again, contact support.",
                 ),
                 (
                     "MALWARE_DETECTED",
@@ -480,13 +480,16 @@ class LibraryDocumentFailure(BaseModel):
     error_code: LibraryErrorCode
     retryable: Annotated[StrictBool, Field(description="True when uploading the file again has a chance to succeed.")]
     request_id: Annotated[
-        Annotated[StrictStr, Field(min_length=1)],
+        Union[Annotated[StrictStr, Field(min_length=1)], None],
         Field(
-            description="ID of the request or the operation that carried the failed work. Quote it with the trace ID when you contact support."
+            description="ID of the request or the operation that carried the failed work. Quote it with the trace ID when you contact support. Null when no request ID was recorded for the failure."
         ),
     ]
     trace_id: Annotated[
-        problem_details_module.TraceId, Field(description="Trace ID of the failure. Quote it when you contact support.")
+        Union[problem_details_module.TraceId, None],
+        Field(
+            description="Trace ID of the failure. Quote it when you contact support. Null when no trace ID was recorded for the failure."
+        ),
     ]
 
 
@@ -560,7 +563,7 @@ class LibraryResponseDocumentStatus(str, Enum):
 
 
 class PublicIndexedDocument(BaseModel):
-    """Document metadata returned by Library document operations. It reports ingestion in `status`, `progress_pct`, `failure`, and `truncated`. It returns neither the source nor the extracted content."""
+    """Document metadata returned by Library document operations. It reports ingestion in `status`, `progress_pct`, and `failure`. It returns neither the source nor the extracted content."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     document_id: Annotated[
@@ -612,13 +615,7 @@ class PublicIndexedDocument(BaseModel):
     failure: Annotated[
         Union[LibraryDocumentFailure, None],
         Field(
-            description="Why the document failed: its code, what to do next, and a trace ID to quote to support. Present when `status` is `failed`, and null otherwise."
-        ),
-    ]
-    truncated: Annotated[
-        StrictBool,
-        Field(
-            description="True when reading skipped part of the file, or stopped before its end and kept what it had read. A ready document is searchable for what was read. A failed document keeps the value, also when reading skipped every part of the file. False when reading covered every part, and while the document is queued or processing. It is also false when the document failed before reading, or because the file as a whole could not be read."
+            description="Why the document failed: its code, what to do next, and the request and trace IDs to quote to support when they were recorded. Present when `status` is `failed`, and null otherwise."
         ),
     ]
     tags: Annotated[

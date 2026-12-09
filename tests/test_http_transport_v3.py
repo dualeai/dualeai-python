@@ -107,7 +107,6 @@ def _document() -> dict[str, object]:
         "status": "queued",
         "progress_pct": None,
         "failure": None,
-        "truncated": False,
         "tags": {},
     }
 

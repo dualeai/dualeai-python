@@ -131,7 +131,6 @@ class MockHTTPTransport(HTTPTransportProtocol):
             status=LibraryResponseDocumentStatus.queued,
             progress_pct=None,
             failure=None,
-            truncated=False,
             tags={},
         )
 
