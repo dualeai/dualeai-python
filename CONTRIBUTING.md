@@ -39,8 +39,8 @@ account, live credentials, or external network access. `pytest-socket` enforces 
 network boundary while allowing loopback fixtures.
 
 **Use synthetic data.** Never put a real API token, Tenant or Agent identifier,
-customer record, prompt, Tool argument, signed upload URL, or captured response in a
-test, issue, log, or fixture.
+customer record, Task objective, Tool argument, signed upload URL, or captured response
+in a test, issue, log, or fixture.
 
 **Do not hand-edit `src/dualeai/models/`.** Those modules are generated from the public
 API contract. Open an issue that describes the contract change; maintainers update the

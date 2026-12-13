@@ -5,8 +5,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Remove tokens, customer data, prompts, Tool arguments, and signed upload URLs
-        before posting. Report a suspected vulnerability through SECURITY.md.
+        Replace tokens, customer data, Task objectives, Tool arguments, and signed upload
+        URLs with fake values before posting. Report a suspected vulnerability through
+        SECURITY.md.
 
   - type: input
     id: versions
