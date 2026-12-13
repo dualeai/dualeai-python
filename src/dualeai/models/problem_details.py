@@ -87,16 +87,6 @@ ProblemDetailsErrorCategory = TypeAliasType(
         ),
     ],
 )
-ProblemDetailsErrors = TypeAliasType(
-    "ProblemDetailsErrors",
-    Annotated[
-        Annotated[list[problem_error_module.ProblemError], Field(strict=True)],
-        Field(
-            description="Breakdown of the error. Each entry adds context: a field path and `ai_hints`.",
-            json_schema_extra={"default": []},
-        ),
-    ],
-)
 ProblemDetailsInstance = TypeAliasType(
     "ProblemDetailsInstance",
     Annotated[
@@ -242,7 +232,7 @@ class ProblemDetails(BaseModel):
         ),
     ]
     errors: Annotated[
-        Union[ProblemDetailsErrors, SkipJsonSchema[None]],
+        Union[Annotated[list[problem_error_module.ProblemError], Field(strict=True)], SkipJsonSchema[None]],
         BeforeValidator(_reject_explicit_null),
         Field(
             description="Breakdown of the error. Each entry adds context: a field path and `ai_hints`.",
