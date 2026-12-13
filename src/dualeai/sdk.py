@@ -1249,16 +1249,16 @@ class DualeAISDK:
         self,
         parent_task_id: str,
         instruction: str,
-        deadline: datetime | None = None,
-        response_type: type[T] | None = None,
-        response_format: ResponseFormat | None = None,
+        deadline: datetime | None,
+        response_type: type[T] | None,
+        response_format: ResponseFormat | None,
         *,
         priority: PriorityClass,
-        streaming: bool | None = None,
+        streaming: bool | None,
         local_streaming: bool,
-        routing_policy: RoutingPolicy | None = None,
-        attachments: list[PreparedAttachment] | None = None,
-        task_id: str | None = None,
+        routing_policy: RoutingPolicy | None,
+        attachments: list[PreparedAttachment] | None,
+        task_id: str | None,
     ) -> "AgentResponse[T]":
         """Submit a continuation Task of ``parent_task_id``, running or ended.
 
@@ -1273,7 +1273,7 @@ class DualeAISDK:
         Nothing in this SDK enforces the Platform's inheritance of an omitted
         field.
         """
-        if deadline is not None and (deadline.tzinfo is None or deadline.utcoffset() is None):
+        if deadline is not None and deadline.utcoffset() is None:
             raise ValueError("Continuation deadline must be timezone-aware")
 
         return await self._execute_task_operation(
@@ -1585,16 +1585,16 @@ class DualeAISDK:
         self,
         parent_task_id: str,
         instruction: str,
-        deadline: datetime | None = None,
-        response_type: type[T] | None = None,
-        response_format: ResponseFormat | None = None,
+        deadline: datetime | None,
+        response_type: type[T] | None,
+        response_format: ResponseFormat | None,
         *,
         priority: PriorityClass,
-        streaming: bool | None = None,
+        streaming: bool | None,
         local_streaming: bool,
-        routing_policy: RoutingPolicy | None = None,
-        attachments: list[PreparedAttachment] | None = None,
-        task_id: str | None = None,
+        routing_policy: RoutingPolicy | None,
+        attachments: list[PreparedAttachment] | None,
+        task_id: str | None,
     ) -> "AgentResponse[T]":
         """Internal task continuation: spawn task, return AgentResponse.
 
