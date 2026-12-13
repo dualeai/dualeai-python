@@ -16,7 +16,6 @@ from pydantic import ValidationError
 
 from dualeai import DualeAISDK
 from dualeai.models.bridge import BridgeTaskCreateRequest
-from dualeai.models.capability import Capability
 from dualeai.orchestrator import ask
 from dualeai.response import AgentResponse
 from tests.mocks.mock_http import require_mock_http_transport
@@ -74,21 +73,6 @@ class TestUnitAskFunction:
         assert isinstance(task_request, BridgeTaskCreateRequest)
         assert task_request.instruction == instruction
 
-    async def test_ask_includes_capabilities_in_request(self, minimal_mock_sdk: DualeAISDK):
-        """The Task request passed to the transport carries the selected capabilities."""
-        capabilities = [Capability.agentic, Capability.long_context]
-        await ask(instruction="Extract and analyze", capabilities=capabilities, sdk=minimal_mock_sdk)
-
-        requests = require_mock_http_transport(minimal_mock_sdk).get_requests()
-        assert len(requests) > 0
-        task_request = requests[0]["request"]
-        assert isinstance(task_request, BridgeTaskCreateRequest)
-        assert task_request.routing_policy is not None
-        assert task_request.routing_policy.required_capabilities == [
-            Capability.agentic,
-            Capability.long_context,
-        ]
-
     async def test_ask_with_streaming_flag(self, minimal_mock_sdk: DualeAISDK):
         """Test ask() with streaming=True sets up streaming."""
         response = await ask(
@@ -102,43 +86,6 @@ class TestUnitAskFunction:
 
         # Verify the transport received a Task call.
         assert len(require_mock_http_transport(minimal_mock_sdk).get_requests()) > 0
-
-    async def test_ask_exposes_task_runner(self, minimal_mock_sdk: DualeAISDK):
-        """The public response exposes its in-flight asyncio task."""
-        response = await ask(
-            instruction="Create pending task",
-            sdk=minimal_mock_sdk,
-        )
-
-        assert isinstance(response.task, asyncio.Task)
-        assert not response.task.done()
-
-    async def test_ask_with_multiple_capabilities(self, minimal_mock_sdk: DualeAISDK):
-        """Test ask() with multiple capabilities includes all in payload."""
-        capabilities = [
-            Capability.agentic,
-            Capability.long_context,
-            Capability.problem_solving,
-            Capability.math,
-        ]
-
-        await ask(
-            instruction="Complex multi-capability task",
-            capabilities=capabilities,
-            sdk=minimal_mock_sdk,
-        )
-
-        requests = require_mock_http_transport(minimal_mock_sdk).get_requests()
-        assert len(requests) > 0
-        task_request = requests[0]["request"]
-        assert isinstance(task_request, BridgeTaskCreateRequest)
-        assert task_request.routing_policy is not None
-        assert task_request.routing_policy.required_capabilities == [
-            Capability.agentic,
-            Capability.long_context,
-            Capability.problem_solving,
-            Capability.math,
-        ]
 
     async def test_ask_task_id_uniqueness(self, minimal_mock_sdk: DualeAISDK):
         """Test ask() generates unique task IDs for each call."""

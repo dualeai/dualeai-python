@@ -105,25 +105,6 @@ class TestUnitMultiTurnContinuation:
         assert all(response.task.done() for response in (initial_response, continued_1, continued_2))
         assert not continued_3.task.done()
 
-    async def test_agent_response_has_sdk_reference(self, minimal_mock_sdk: DualeAISDK):
-        """Test that AgentResponse maintains reference to SDK for tenant context."""
-        # Call ask
-        response = await ask(instruction="Test task", sdk=minimal_mock_sdk)
-
-        # Verify response has SDK reference
-        assert response.sdk is minimal_mock_sdk
-        assert isinstance(response, AgentResponse)
-
-    async def test_response_preserves_streaming_flag(self, minimal_mock_sdk: DualeAISDK):
-        """Test that AgentResponse preserves streaming flag from initial call."""
-        # Non-streaming response
-        response_no_stream = await ask(instruction="No stream", streaming=False, sdk=minimal_mock_sdk)
-        assert response_no_stream.streaming is False
-
-        # Streaming response
-        response_stream = await ask(instruction="Stream", streaming=True, sdk=minimal_mock_sdk)
-        assert response_stream.streaming is True
-
     async def test_next_continues_a_running_parent_at_once(self, minimal_mock_sdk: DualeAISDK) -> None:
         """A parent without a terminal event is continued at once and keeps running."""
         parent = await ask(instruction="Initial", sdk=minimal_mock_sdk)

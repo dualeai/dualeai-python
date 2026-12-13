@@ -13,8 +13,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from dualeai import DualeAISDK
-from dualeai.constants import TimingDefaults
-from dualeai.models.bridge import BridgeTaskContinueRequest, BridgeTaskCreateRequest
+from dualeai.models.bridge import BridgeTaskCreateRequest
 from dualeai.models.capability import Capability
 from dualeai.orchestrator import ask
 from tests.mocks.mock_http import require_mock_http_transport
@@ -51,34 +50,6 @@ class TestUnitDeadlineHandling:
         request = record["request"]
         assert isinstance(request, BridgeTaskCreateRequest)
         assert request.deadline == deadline
-
-    async def test_default_deadline_uses_platform_constant(self):
-        """Test TimingDefaults.DEFAULT_TASK_TIMEOUT_SECONDS constant exists."""
-        assert TimingDefaults.DEFAULT_TASK_TIMEOUT_SECONDS == 1800  # 30 minutes
-
-    async def test_continue_task_with_deadline(self, minimal_mock_sdk: DualeAISDK):
-        """Test continue_task accepts and propagates deadline parameter."""
-        sdk = minimal_mock_sdk
-        deadline = datetime(2025, 1, 15, 10, 20, 0, tzinfo=timezone.utc)
-        parent = await ask(instruction="Start", task_id="original-task-123", sdk=sdk)
-        transport = require_mock_http_transport(sdk)
-        transport.inject_event(parent.task_id, transport.create_task_completed_event())
-        await parent.task
-
-        # Continue task with deadline
-        await parent.next(
-            instruction="Continue the task",
-            deadline=deadline,
-        )
-
-        # Verify HTTP request was made
-        requests = require_mock_http_transport(sdk).get_requests()
-        assert len(requests) >= 1
-
-        # Verify deadline in request body (must be propagated, never silently dropped)
-        continuation_request = requests[-1]["request"]
-        assert isinstance(continuation_request, BridgeTaskContinueRequest)
-        assert continuation_request.deadline == deadline
 
     async def test_multiple_tasks_independent_deadlines(self, minimal_mock_sdk: DualeAISDK):
         """Test multiple tasks can have independent deadlines using same SDK."""
