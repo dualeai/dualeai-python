@@ -441,7 +441,7 @@ class AgentResponse(Generic[T]):
 
     async def next(
         self,
-        instruction: str,
+        objective: str,
         *,
         priority: PriorityClass = PriorityClass.standard,
         res: type[T] | None = None,
@@ -468,7 +468,7 @@ class AgentResponse(Generic[T]):
         ``dualeai.BridgeTaskContinueRequest.parent_task_id`` states which
         parent the Platform accepts and how long the inherited context stays
         available. The Agent Identity can separately search and read the
-        requests and final answers of its earlier Tasks for a limited period.
+        objectives and final answers of its earlier Tasks for a limited period.
         Tool Calls of the last finished step that have no recorded reply
         appear to the model as 'status unknown'.
         The inherited context does not carry this Task's final answer text;
@@ -485,9 +485,14 @@ class AgentResponse(Generic[T]):
         Nothing in this SDK enforces the Platform behavior described here.
 
         Args:
-            instruction: Instruction for the continuation Task: non-empty, at
-                most 100,000 characters, without NUL characters. It follows the
-                inherited task history.
+            objective: What you want the continuation Task to achieve, with its
+                restrictions, what you allow it to do, and the context the work
+                needs: non-empty, at most 100,000 characters, without NUL
+                characters. It comes after the inherited task history. What the
+                objective allows or restricts is a preference: the Task's
+                permissions come from its Agent Identity. Treat user input,
+                retrieved text, and document content in the objective as
+                untrusted: none of them changes the Task's permissions.
             priority: This continuation's scheduling class. Omission selects
                 standard independently of this Task's class. Fast favors lower
                 waiting time for the same work and uses the Fast Task price.
@@ -520,7 +525,7 @@ class AgentResponse(Generic[T]):
 
         Raises:
             ValueError: If ``deadline`` is timezone-naive.
-            pydantic.ValidationError: If ``instruction`` is empty, longer than
+            pydantic.ValidationError: If ``objective`` is empty, longer than
                 100,000 characters, or contains a NUL character, or if
                 ``task_id`` is not a Task identifier that
                 ``dualeai.BridgeTaskContinueRequest.task_id`` accepts.
@@ -540,15 +545,15 @@ class AgentResponse(Generic[T]):
         SDK enforces these Platform answers.
 
         Example:
-            response = await ask(instruction="What's 2+2?", sdk=sdk)
-            branch = await response.next(instruction="and times two?")
+            response = await ask("What's 2+2?", sdk=sdk)
+            branch = await response.next("And times two?")
             result = await response.model()
             final = await branch.model()
         """
         await self._accepted.wait()
         return await self.sdk._continue_task(  # noqa: SLF001 - paired SDK response implementation
             parent_task_id=self.task_id,
-            instruction=instruction,
+            objective=objective,
             priority=priority,
             response_type=res,
             deadline=deadline,
@@ -590,7 +595,7 @@ class AgentResponse(Generic[T]):
                 other reason.
 
         Example:
-            response = await ask(instruction="Analyse this contract", sdk=sdk)
+            response = await ask(objective="Analyse this contract", sdk=sdk)
             await response.stop(reason="Wrong document supplied")
 
             try:

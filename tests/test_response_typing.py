@@ -44,7 +44,7 @@ class TestAgentResponseTyping:
         )
 
         response = await ask(
-            instruction="Get invoice",
+            objective="Get invoice",
             res=Invoice,
             task_id=task_id,
             sdk=minimal_mock_sdk,
@@ -65,7 +65,7 @@ class TestAgentResponseTyping:
         inject_llm_completion(mock_transport, task_id, completion="hello world")
 
         response = await ask(
-            instruction="Get string",
+            objective="Get string",
             res=str,
             task_id=task_id,
             sdk=minimal_mock_sdk,
@@ -83,7 +83,7 @@ class TestAgentResponseTyping:
         inject_llm_completion(mock_transport, task_id, completion="42")
 
         response = await ask(
-            instruction="Get int",
+            objective="Get int",
             res=int,
             task_id=task_id,
             sdk=minimal_mock_sdk,
@@ -107,13 +107,13 @@ class TestAgentResponseTyping:
         inject_llm_completion(mock_transport, result_task_id, validated_data={"value": 100})
 
         response_invoice = await ask(
-            instruction="Get invoice",
+            objective="Get invoice",
             res=Invoice,
             task_id=invoice_task_id,
             sdk=minimal_mock_sdk,
         )
         response_result = await ask(
-            instruction="Get result",
+            objective="Get result",
             res=Result,
             task_id=result_task_id,
             sdk=minimal_mock_sdk,

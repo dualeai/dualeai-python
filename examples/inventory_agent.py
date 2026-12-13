@@ -183,15 +183,15 @@ async def _run_demo(sdk: DualeAISDK) -> None:
     the ``tool.use`` is dispatched to the matching callable above, its result is
     submitted back, and the stream continues to a terminal answer.
     """
-    prompts = [
+    objectives = [
         "How many units of sku-widget do we have on hand?",
         "Reserve 5 units of sku-widget for order 42, then tell me the remaining stock.",
         "Reprice sku-gadget to 90000 cents.",  # Trips the guardrail; error_transform redacts the secret.
     ]
-    for prompt in prompts:
-        response = await ask(prompt, sdk=sdk, priority=PriorityClass.fast)
+    for objective in objectives:
+        response = await ask(objective, sdk=sdk, priority=PriorityClass.fast)
         answer = await response.model()
-        print(f"\n> {prompt}\n{answer}")  # noqa: T201
+        print(f"\n> {objective}\n{answer}")  # noqa: T201
 
 
 def _redact_pricing_error(exc: Exception) -> str:

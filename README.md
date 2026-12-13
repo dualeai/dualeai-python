@@ -53,7 +53,7 @@ class SupportDecision(BaseModel):
 async def main() -> None:
     async with create_sdk() as sdk:
         response = await ask(
-            instruction=(
+            objective=(
                 "Synthetic support case: A customer asks to reset an account password, "
                 "but identity verification has not been completed. Recommend the next "
                 "safe step and explain why; do not change the account."
@@ -70,6 +70,9 @@ asyncio.run(main())
 ```
 
 Run `python quickstart.py`. A successful run prints the Task ID, then the validated `next_action`. The `next_action` value depends on the model.
+
+The `objective` says what you want the Task to achieve, with its restrictions, what you allow the Task to do, and the
+context the work needs.
 
 `ask()` returns a response handle. `await response.model()` waits until the Task ends and validates its result
 against `SupportDecision`.
@@ -106,7 +109,7 @@ sequenceDiagram
     participant App as Your app
     participant SDK as dualeai SDK
     participant D as Duale AI
-    App->>SDK: ask(instruction, ...)
+    App->>SDK: ask(objective, ...)
     SDK-->>App: AgentResponse with its task_id
     SDK->>D: Submit the Task
     opt Free-text answer, and you passed streaming=True

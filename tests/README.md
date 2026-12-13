@@ -43,13 +43,13 @@ from tests.mocks.mock_http import require_mock_http_transport
 
 
 @pytest.mark.unit
-async def test_instruction_reaches_the_task_request(minimal_mock_sdk: DualeAISDK) -> None:
-    await ask(instruction="Test", sdk=minimal_mock_sdk)
+async def test_objective_reaches_the_task_request(minimal_mock_sdk: DualeAISDK) -> None:
+    await ask(objective="Test", sdk=minimal_mock_sdk)
 
     [call] = require_mock_http_transport(minimal_mock_sdk).get_requests()
     request = call["request"]
     assert isinstance(request, BridgeTaskCreateRequest)
-    assert request.instruction == "Test"
+    assert request.objective == "Test"
 ```
 
 ## Integration tests

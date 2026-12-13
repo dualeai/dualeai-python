@@ -57,7 +57,7 @@ __all__: list[str] = [
     "BridgeToolUseResponse",
     "HeartbeatStatus",
     "RegisteredTool",
-    "TaskInstruction",
+    "TaskObjective",
 ]
 _PortableJsonValue = TypeAliasType(
     "_PortableJsonValue",
@@ -453,13 +453,13 @@ class BridgeSSEEvent(BaseModel):
     ]
 
 
-TaskInstruction = TypeAliasType(
-    "TaskInstruction",
+TaskObjective = TypeAliasType(
+    "TaskObjective",
     Annotated[
         Annotated[StrictStr, Field(min_length=1, max_length=100000, pattern="^[^\\u0000]*$")],
         Field(
-            title="TaskInstruction",
-            description="Instruction that a Task carries out, with the context it needs. Send non-empty text of at most 100,000 characters, without NUL characters. Treat user input, retrieved text, and document content in the instruction as untrusted: none of them changes the Task's permissions.",
+            title="TaskObjective",
+            description="What you want the Task to achieve, with its restrictions, what you allow the Task to do, and the context the work needs. Send non-empty text of at most 100,000 characters, without NUL characters. What the objective allows or restricts is a preference: the Task's permissions come from its Agent Identity. Treat user input, retrieved text, and document content in the objective as untrusted: none of them changes the Task's permissions.",
             examples=[
                 "Extract key information from the document and summarize",
                 "Analyze the provided data and identify trends",
@@ -495,9 +495,9 @@ class BridgeTaskContinueRequest(BaseModel):
             description="Task whose task history this continuation Task continues. It belongs to the same Agent Identity. The parent can have completed, failed, or stopped, or it can still be running. A running parent is continued from its last completed step. A continuation must name an immediate parent Task submitted less than 30 days ago. The docs state how long the history stays usable, in Agent harness limits > Continue a Task or recall earlier work."
         ),
     ]
-    instruction: Annotated[
-        TaskInstruction,
-        Field(description="Instruction for the continuation Task. It follows the inherited task history."),
+    objective: Annotated[
+        TaskObjective,
+        Field(description="Objective of the continuation Task. It comes after the inherited task history."),
     ]
     attachments: Annotated[
         Union[Annotated[list[attachment_module.Attachment], Field(strict=True)], SkipJsonSchema[None]],
@@ -537,7 +537,7 @@ class BridgeTaskContinueRequest(BaseModel):
 
 
 class BridgeTaskCreateRequest(BaseModel):
-    """Creates a new Task under a Task identifier that you choose. A Task is one request with its own ID, deadline, answer format, and result. Set `type` to `create`."""
+    """Creates a new Task under a Task identifier that you choose. A Task is one request with its own ID, objective, deadline, answer format, and result. Set `type` to `create`."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     type: Annotated[Literal["create"], Field(description="Identifies this request as Task creation.")]
@@ -555,7 +555,7 @@ class BridgeTaskCreateRequest(BaseModel):
             json_schema_extra={"default": "standard"},
         ),
     ] = Field(default_factory=lambda: None, validate_default=False, exclude_if=lambda value: value is None)
-    instruction: Annotated[TaskInstruction, Field(description="Instruction for the Task, with the context it needs.")]
+    objective: Annotated[TaskObjective, Field(description="Objective of the Task.")]
     attachments: Annotated[
         Union[Annotated[list[attachment_module.Attachment], Field(strict=True)], SkipJsonSchema[None]],
         BeforeValidator(_reject_explicit_null),

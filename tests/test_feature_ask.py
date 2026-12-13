@@ -28,7 +28,7 @@ class TestUnitAskFunction:
     async def test_ask_returns_agent_response(self, minimal_mock_sdk: DualeAISDK):
         """Test ask() returns AgentResponse with valid task_id."""
         response = await ask(
-            instruction="Extract invoice data",
+            objective="Extract invoice data",
             sdk=minimal_mock_sdk,
         )
 
@@ -43,40 +43,51 @@ class TestUnitAskFunction:
         # Verify the transport received a Task call.
         assert len(require_mock_http_transport(minimal_mock_sdk).get_requests()) > 0
 
-    async def test_ask_refuses_an_empty_instruction_unsent_and_sends_a_whitespace_one_unchanged(
-        self, minimal_mock_sdk: DualeAISDK
+    # The published TaskObjective schema sets these bounds: non-empty, at most 100,000 characters, no NUL.
+    @pytest.mark.parametrize(
+        "objective",
+        [
+            pytest.param("", id="empty"),
+            pytest.param("a" * 100_001, id="100001-characters"),
+            pytest.param("before\x00after", id="nul"),
+        ],
+    )
+    async def test_ask_refuses_an_objective_outside_the_public_rule_before_sending(
+        self, minimal_mock_sdk: DualeAISDK, objective: str
     ):
-        """ask() applies the public Task instruction rule and no stricter one.
-
-        An empty instruction is refused before anything is sent; a whitespace-only instruction is non-empty text,
-        which the rule admits.
-        """
+        """ask() refuses an objective that breaks the public Task objective rule, and sends nothing."""
         transport = require_mock_http_transport(minimal_mock_sdk)
         with pytest.raises(ValidationError) as error:
-            await ask(instruction="", sdk=minimal_mock_sdk)
-        assert [item["loc"] for item in error.value.errors()] == [("instruction",)]
+            await ask(objective=objective, sdk=minimal_mock_sdk)
+        assert [item["loc"] for item in error.value.errors()] == [("objective",)]
         assert transport.get_requests() == []
 
-        await ask(instruction="   ", sdk=minimal_mock_sdk)
+    @pytest.mark.parametrize(
+        "objective",
+        [
+            pytest.param("Process document with OCR", id="text"),
+            pytest.param("   ", id="whitespace"),
+            pytest.param("a" * 100_000, id="100000-characters"),
+        ],
+    )
+    async def test_ask_sends_an_objective_inside_the_public_rule_unchanged(
+        self, minimal_mock_sdk: DualeAISDK, objective: str
+    ):
+        """ask() sends an objective inside the public Task objective rule unchanged, and applies no stricter rule.
 
-        task_request = transport.get_requests()[-1]["request"]
-        assert isinstance(task_request, BridgeTaskCreateRequest)
-        assert task_request.instruction == "   "
-
-    async def test_ask_passes_the_instruction_to_the_task_transport_unchanged(self, minimal_mock_sdk: DualeAISDK):
-        """The Task request passed to the transport carries the instruction unchanged."""
-        instruction = "Process document with OCR"
-        await ask(instruction=instruction, sdk=minimal_mock_sdk)
+        Whitespace-only text is non-empty, and 100,000 characters is the largest objective the rule admits.
+        """
+        await ask(objective=objective, sdk=minimal_mock_sdk)
 
         [record] = require_mock_http_transport(minimal_mock_sdk).get_requests()
         task_request = record["request"]
         assert isinstance(task_request, BridgeTaskCreateRequest)
-        assert task_request.instruction == instruction
+        assert task_request.objective == objective
 
     async def test_ask_with_streaming_flag(self, minimal_mock_sdk: DualeAISDK):
         """Test ask() with streaming=True sets up streaming."""
         response = await ask(
-            instruction="Generate report",
+            objective="Generate report",
             streaming=True,
             sdk=minimal_mock_sdk,
         )
@@ -90,9 +101,9 @@ class TestUnitAskFunction:
     async def test_ask_task_id_uniqueness(self, minimal_mock_sdk: DualeAISDK):
         """Test ask() generates unique task IDs for each call."""
         # Create multiple tasks with the same SDK
-        response1 = await ask(instruction="Task 1", sdk=minimal_mock_sdk)
-        response2 = await ask(instruction="Task 2", sdk=minimal_mock_sdk)
-        response3 = await ask(instruction="Task 3", sdk=minimal_mock_sdk)
+        response1 = await ask(objective="Task 1", sdk=minimal_mock_sdk)
+        response2 = await ask(objective="Task 2", sdk=minimal_mock_sdk)
+        response3 = await ask(objective="Task 3", sdk=minimal_mock_sdk)
 
         # Verify all task IDs are unique client-generated UUIDs.
         task_ids = {response1.task_id, response2.task_id, response3.task_id}
@@ -100,7 +111,7 @@ class TestUnitAskFunction:
 
     async def test_ask_task_id_names_the_submitted_task(self, minimal_mock_sdk: DualeAISDK):
         """A caller-selected ``task_id`` names the root Task on the response and in the submitted body."""
-        response = await ask(instruction="Summarize the report", task_id="task-root-0001", sdk=minimal_mock_sdk)
+        response = await ask(objective="Summarize the report", task_id="task-root-0001", sdk=minimal_mock_sdk)
 
         record = require_mock_http_transport(minimal_mock_sdk).get_requests()[-1]
         assert isinstance(record["request"], BridgeTaskCreateRequest)
@@ -109,7 +120,7 @@ class TestUnitAskFunction:
 
     async def test_ask_without_task_id_names_the_task_by_a_new_uuid4(self, minimal_mock_sdk: DualeAISDK):
         """An omitted ``task_id`` names the root Task by a UUID4 that the SDK generates before submission."""
-        response = await ask(instruction="Summarize the report", sdk=minimal_mock_sdk)
+        response = await ask(objective="Summarize the report", sdk=minimal_mock_sdk)
 
         task_request = require_mock_http_transport(minimal_mock_sdk).get_requests()[-1]["request"]
         assert isinstance(task_request, BridgeTaskCreateRequest)
@@ -119,7 +130,7 @@ class TestUnitAskFunction:
     async def test_ask_streaming_false_by_default(self, minimal_mock_sdk: DualeAISDK):
         """Test ask() defaults to streaming=False."""
         response = await ask(
-            instruction="Non-streaming task",
+            objective="Non-streaming task",
             sdk=minimal_mock_sdk,
         )
 

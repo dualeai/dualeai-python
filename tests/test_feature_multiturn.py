@@ -67,16 +67,16 @@ class TestUnitMultiTurnContinuation:
     async def test_chained_continuations_link_each_child_to_previous_task(self, minimal_mock_sdk: DualeAISDK):
         """Each child names the preceding public task as its parent."""
         # Create initial response
-        initial_response = await ask(instruction="Start chain", sdk=minimal_mock_sdk)
+        initial_response = await ask(objective="Start chain", sdk=minimal_mock_sdk)
         requests_after_initial = len(require_mock_http_transport(minimal_mock_sdk).get_requests())
 
         # Chain continuations - REAL SDK handles each
         await _complete_response(initial_response, minimal_mock_sdk)
-        continued_1 = await initial_response.next(instruction="first step")
+        continued_1 = await initial_response.next(objective="first step")
         await _complete_response(continued_1, minimal_mock_sdk)
-        continued_2 = await continued_1.next(instruction="second step")
+        continued_2 = await continued_1.next(objective="second step")
         await _complete_response(continued_2, minimal_mock_sdk)
-        continued_3 = await continued_2.next(instruction="third step")
+        continued_3 = await continued_2.next(objective="third step")
 
         # Verify each continuation has unique task_id
         task_ids_set = {
@@ -107,7 +107,7 @@ class TestUnitMultiTurnContinuation:
 
     async def test_next_continues_a_running_parent_at_once(self, minimal_mock_sdk: DualeAISDK) -> None:
         """A parent without a terminal event is continued at once and keeps running."""
-        parent = await ask(instruction="Initial", sdk=minimal_mock_sdk)
+        parent = await ask(objective="Initial", sdk=minimal_mock_sdk)
         transport = require_mock_http_transport(minimal_mock_sdk)
         requests_before = len(transport.get_requests())
 
@@ -118,13 +118,13 @@ class TestUnitMultiTurnContinuation:
         request = transport.get_requests()[-1]["request"]
         assert isinstance(request, BridgeTaskContinueRequest)
         assert request.parent_task_id == parent.task_id
-        assert request.instruction == "Branch"
+        assert request.objective == "Branch"
         assert request.task_id == child.task_id
 
     @pytest.mark.parametrize("outcome", ["completed", "error", "stopped"])
     async def test_next_continues_after_any_parent_outcome(self, minimal_mock_sdk: DualeAISDK, outcome: str) -> None:
         """A completed, failed, or stopped parent is continued, and its outcome is not raised."""
-        parent = await ask(instruction="Initial", sdk=minimal_mock_sdk)
+        parent = await ask(objective="Initial", sdk=minimal_mock_sdk)
         transport = require_mock_http_transport(minimal_mock_sdk)
         requests_before = len(transport.get_requests())
         transport.inject_event(parent.task_id, _terminal_event(transport, outcome))
@@ -136,14 +136,14 @@ class TestUnitMultiTurnContinuation:
         request = transport.get_requests()[-1]["request"]
         assert isinstance(request, BridgeTaskContinueRequest)
         assert request.parent_task_id == parent.task_id
-        assert request.instruction == "Continue"
+        assert request.objective == "Continue"
 
     @pytest.mark.parametrize("release", ["accepted", "cancelled"])
     async def test_next_waits_only_for_the_parents_acceptance(self, minimal_mock_sdk: DualeAISDK, release: str):
         """No continuation is sent before the parent's acceptance; acceptance or the runner's end releases it."""
         transport = require_mock_http_transport(minimal_mock_sdk)
         acceptance = transport.hold_next_acceptance()
-        parent = await ask(instruction="Initial", sdk=minimal_mock_sdk)
+        parent = await ask(objective="Initial", sdk=minimal_mock_sdk)
         requests_before = len(transport.get_requests())
 
         next_call = asyncio.create_task(parent.next("Continue"))
@@ -168,10 +168,10 @@ class TestUnitMultiTurnContinuation:
         """One caller may stop waiting for the parent's acceptance without cancelling shared parent work."""
         transport = require_mock_http_transport(minimal_mock_sdk)
         acceptance = transport.hold_next_acceptance()
-        initial_response = await ask(instruction="Initial", sdk=minimal_mock_sdk)
+        initial_response = await ask(objective="Initial", sdk=minimal_mock_sdk)
         requests_before = len(transport.get_requests())
-        cancelled_waiter = asyncio.create_task(initial_response.next(instruction="Cancelled branch"))
-        surviving_waiter = asyncio.create_task(initial_response.next(instruction="Surviving branch"))
+        cancelled_waiter = asyncio.create_task(initial_response.next(objective="Cancelled branch"))
+        surviving_waiter = asyncio.create_task(initial_response.next(objective="Surviving branch"))
         await asyncio.sleep(0)
 
         cancelled_waiter.cancel()
@@ -197,7 +197,7 @@ class TestUnitMultiTurnContinuation:
         self, minimal_mock_sdk: DualeAISDK, criteria: str
     ) -> None:
         """Priority defaults independently; omitted inherited criteria stay absent and set criteria are sent."""
-        parent = await ask(instruction="Initial", sdk=minimal_mock_sdk)
+        parent = await ask(objective="Initial", sdk=minimal_mock_sdk)
         transport = require_mock_http_transport(minimal_mock_sdk)
 
         if criteria == "defaults":
@@ -246,7 +246,7 @@ class TestUnitMultiTurnContinuation:
 
     async def test_omitted_streaming_keeps_the_parents_local_buffering(self, minimal_mock_sdk: DualeAISDK) -> None:
         """An omitted ``streaming`` keeps the parent's local buffering; an explicit value replaces it."""
-        parent = await ask(instruction="Initial", streaming=True, sdk=minimal_mock_sdk)
+        parent = await ask(objective="Initial", streaming=True, sdk=minimal_mock_sdk)
 
         inherited = await asyncio.wait_for(parent.next("Continue"), timeout=1.0)
         replaced = await asyncio.wait_for(parent.next("Continue", streaming=False), timeout=1.0)
@@ -257,9 +257,9 @@ class TestUnitMultiTurnContinuation:
     async def test_continuation_child_error_preserves_problem_details(self, minimal_mock_sdk: DualeAISDK) -> None:
         """A terminal error on C is raised by C's AgentResponse with its typed code."""
         transport = require_mock_http_transport(minimal_mock_sdk)
-        parent = await ask(instruction="Start", task_id="parent-task-123", sdk=minimal_mock_sdk)
+        parent = await ask(objective="Start", task_id="parent-task-123", sdk=minimal_mock_sdk)
         await _complete_response(parent, minimal_mock_sdk)
-        continued_response = await parent.next(instruction="Continue", deadline=DEADLINE)
+        continued_response = await parent.next(objective="Continue", deadline=DEADLINE)
         transport.inject_event(
             continued_response.task_id,
             transport.create_task_error_event("Child failed", error_code="CHILD_FAILED"),
@@ -277,7 +277,7 @@ class TestUnitMultiTurnContinuation:
     ) -> None:
         """A Bridge rejection keeps its typed problem and continuation-specific prefix."""
         transport = require_mock_http_transport(minimal_mock_sdk)
-        parent = await ask(instruction="Start", task_id="parent-task-123", sdk=minimal_mock_sdk)
+        parent = await ask(objective="Start", task_id="parent-task-123", sdk=minimal_mock_sdk)
         await _complete_response(parent, minimal_mock_sdk)
         problem = ProblemDetails(
             title="Invalid continuation",
@@ -292,7 +292,7 @@ class TestUnitMultiTurnContinuation:
                 problem_details=problem,
             )
         )
-        response = await parent.next(instruction="Continue", deadline=DEADLINE)
+        response = await parent.next(objective="Continue", deadline=DEADLINE)
 
         with pytest.raises(BusinessError, match="Task continuation failed") as exc_info:
             await response.model()
@@ -301,14 +301,14 @@ class TestUnitMultiTurnContinuation:
 
     async def test_concurrent_sibling_continuations_share_the_same_parent(self, minimal_mock_sdk: DualeAISDK):
         """Concurrent next calls mint unique children without changing the parent."""
-        initial_response = await ask(instruction="Initial", sdk=minimal_mock_sdk)
+        initial_response = await ask(objective="Initial", sdk=minimal_mock_sdk)
         await _complete_response(initial_response, minimal_mock_sdk)
         transport = require_mock_http_transport(minimal_mock_sdk)
         requests_before = len(transport.get_requests())
 
         first, second = await asyncio.gather(
-            initial_response.next(instruction="First branch"),
-            initial_response.next(instruction="Second branch"),
+            initial_response.next(objective="First branch"),
+            initial_response.next(objective="Second branch"),
         )
 
         assert first.task_id != second.task_id

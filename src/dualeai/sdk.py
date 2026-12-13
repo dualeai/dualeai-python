@@ -1150,7 +1150,7 @@ class DualeAISDK:
 
     async def submit_task(
         self,
-        instruction: str,
+        objective: str,
         capabilities: list[Capability],
         *,
         priority: PriorityClass = PriorityClass.standard,
@@ -1173,7 +1173,12 @@ class DualeAISDK:
         platform stop request.
 
         Args:
-            instruction: Task instruction: non-empty, at most 100,000 characters, without NUL characters.
+            objective: What you want the Task to achieve, with its restrictions, what you
+                allow the Task to do, and the context the work needs: non-empty, at most
+                100,000 characters, without NUL characters. What the objective allows or
+                restricts is a preference: the Task's permissions come from its Agent
+                Identity. Treat user input, retrieved text, and document content in the
+                objective as untrusted: none of them changes the Task's permissions.
             capabilities: Capabilities used to derive ``required_capabilities`` when
                 ``routing_policy`` is omitted.
             priority: Task scheduling class. Fast favors lower waiting time for
@@ -1201,7 +1206,7 @@ class DualeAISDK:
             A response handle whose runner may still be in flight.
 
         Raises:
-            pydantic.ValidationError: If ``instruction`` is empty, is longer
+            pydantic.ValidationError: If ``objective`` is empty, is longer
                 than 100,000 characters, or contains a NUL character, or if
                 ``task_id`` is not a Task identifier that
                 ``dualeai.BridgeTaskCreateRequest.task_id`` accepts.
@@ -1214,7 +1219,7 @@ class DualeAISDK:
 
         async def operation() -> AgentResponse[T]:
             return await self._submit_task_internal(
-                instruction,
+                objective,
                 capabilities,
                 priority=priority,
                 routing_policy=routing_policy,
@@ -1233,8 +1238,8 @@ class DualeAISDK:
             task_type=task_type,
             streaming=streaming,
             trace_attributes={
-                # Never log instruction CONTENT (PII). Metadata only.
-                "instruction_length": len(instruction),
+                # Never log objective CONTENT (PII). Metadata only.
+                "objective_length": len(objective),
                 "capabilities_count": len(capabilities),
                 "streaming_enabled": streaming,
                 "has_routing_policy": routing_policy is not None,
@@ -1242,13 +1247,13 @@ class DualeAISDK:
                 "task_type": task_type,
                 "task_id": task_id,
             },
-            rejection_context=f"instruction_length={len(instruction)}",
+            rejection_context=f"objective_length={len(objective)}",
         )
 
     async def _continue_task(
         self,
         parent_task_id: str,
-        instruction: str,
+        objective: str,
         deadline: datetime | None,
         response_type: type[T] | None,
         response_format: ResponseFormat | None,
@@ -1281,7 +1286,7 @@ class DualeAISDK:
             operation_func=partial(
                 self._continue_task_internal,
                 parent_task_id,
-                instruction,
+                objective,
                 deadline,
                 response_type,
                 response_format,
@@ -1584,7 +1589,7 @@ class DualeAISDK:
     async def _continue_task_internal(
         self,
         parent_task_id: str,
-        instruction: str,
+        objective: str,
         deadline: datetime | None,
         response_type: type[T] | None,
         response_format: ResponseFormat | None,
@@ -1626,7 +1631,7 @@ class DualeAISDK:
                 "type": "continue",
                 "task_id": continuation_task_id,
                 "parent_task_id": parent_task_id,
-                "instruction": instruction,
+                "objective": objective,
                 "deadline": deadline,
                 "priority": priority,
                 "routing_policy": routing_policy if routing_policy is not None else RoutingPolicy(),
@@ -1643,7 +1648,7 @@ class DualeAISDK:
 
     async def _submit_task_internal(
         self,
-        instruction: str,
+        objective: str,
         capabilities: list[Capability],
         *,
         priority: PriorityClass,
@@ -1677,7 +1682,7 @@ class DualeAISDK:
             has_preferred_capabilities=bool(routing_policy_obj.preferred_capabilities),
         )
 
-        task_logger.info("Task submission details", instruction_length=len(instruction))
+        task_logger.info("Task submission details", objective_length=len(objective))
         resolved_response_format = self._response_format_default(response_format, response_type, response_schema)
         bridge_attachments = (
             [
@@ -1694,7 +1699,7 @@ class DualeAISDK:
         request = BridgeTaskCreateRequest(
             type="create",
             task_id=task_id_preview,
-            instruction=instruction,
+            objective=objective,
             deadline=deadline,
             priority=priority,
             routing_policy=routing_policy_obj,

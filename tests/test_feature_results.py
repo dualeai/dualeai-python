@@ -42,7 +42,7 @@ class TestUnitModelExtraction:
         task_id = "test-completion-only"
         inject_llm_completion(mock_transport, task_id, completion="User profile retrieved")
 
-        response = await ask(instruction="Get user profile", task_id=task_id, sdk=minimal_mock_sdk)
+        response = await ask(objective="Get user profile", task_id=task_id, sdk=minimal_mock_sdk)
         assert response.task_id == task_id
 
         result = await response.model()
@@ -57,7 +57,7 @@ class TestUnitModelExtraction:
         inject_llm_completion(mock_transport, task_id, completion=json_string)
 
         response = await ask(
-            instruction="Get product data",
+            objective="Get product data",
             res=Product,
             task_id=task_id,
             sdk=minimal_mock_sdk,
@@ -76,7 +76,7 @@ class TestUnitModelExtraction:
         task_id = "test-empty-llm-result"
         inject_llm_completion(mock_transport, task_id)  # completion=None, validated_data=None
 
-        response = await ask(instruction="Empty result", task_id=task_id, sdk=minimal_mock_sdk)
+        response = await ask(objective="Empty result", task_id=task_id, sdk=minimal_mock_sdk)
 
         result = await response.model()
         assert isinstance(result, BridgeTaskResult)
@@ -93,7 +93,7 @@ class TestUnitModelExtraction:
         inject_llm_completion(mock_transport, task_id, completion="3.14159")
 
         response = await ask(
-            instruction="Calculate average",
+            objective="Calculate average",
             res=float,
             task_id=task_id,
             sdk=minimal_mock_sdk,
@@ -111,7 +111,7 @@ class TestUnitModelExtraction:
         inject_llm_completion(mock_transport, task_id, validated_data={"value": True})
 
         response = await ask(
-            instruction="Is available?",
+            objective="Is available?",
             res=bool,
             task_id=task_id,
             sdk=minimal_mock_sdk,
@@ -129,7 +129,7 @@ class TestUnitModelExtraction:
         inject_llm_completion(mock_transport, task_id, validated_data={"summary": "Test summary"})
 
         response = await ask(
-            instruction="Generate summary",
+            objective="Generate summary",
             res=str,
             task_id=task_id,
             sdk=minimal_mock_sdk,
@@ -148,7 +148,7 @@ class TestUnitModelExtraction:
         task_id = "test-no-expected-type"
         inject_llm_completion(mock_transport, task_id, validated_data=validated_data)
 
-        response = await ask(instruction="Free-form task", task_id=task_id, sdk=minimal_mock_sdk)
+        response = await ask(objective="Free-form task", task_id=task_id, sdk=minimal_mock_sdk)
 
         result = await response.model()
         assert result == validated_data
@@ -162,7 +162,7 @@ class TestUnitModelExtraction:
         inject_llm_completion(mock_transport, task_id, completion=invalid_json)
 
         response = await ask(
-            instruction="Get product data",
+            objective="Get product data",
             res=Product,
             task_id=task_id,
             sdk=minimal_mock_sdk,

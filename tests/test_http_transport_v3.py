@@ -508,7 +508,7 @@ def _task_request(task_id: str = "task-synthetic-0001") -> BridgeTaskCreateReque
         type="create",
         task_id=task_id,
         routing_policy=RoutingPolicy(),
-        instruction="Synthetic action",
+        objective="Synthetic action",
         deadline=datetime(2026, 12, 31, tzinfo=timezone.utc),
     )
 
@@ -620,7 +620,7 @@ async def test_a_task_is_submitted_to_the_tasks_route_then_read_by_its_identifie
             task_id="task-route-0001",
             routing_policy=RoutingPolicy(),
             parent_task_id="parent-task-123",
-            instruction="Continue",
+            objective="Continue",
             deadline=datetime(2026, 12, 31, tzinfo=timezone.utc),
         )
     )
@@ -778,7 +778,7 @@ async def test_task_create_fields_reach_the_hpke_session_with_wire_aliases() -> 
     request = BridgeTaskCreateRequest(
         type="create",
         task_id="task-wire-fields",
-        instruction="do it",
+        objective="do it",
         deadline=datetime(2026, 12, 31, tzinfo=timezone.utc),
         routing_policy=RoutingPolicy(target_accuracy=0.9, required_capabilities=[Capability.long_context]),
         response_format=JsonSchemaResponseFormat(json_schema={"type": "object"}),
@@ -802,33 +802,6 @@ async def test_task_create_fields_reach_the_hpke_session_with_wire_aliases() -> 
 
 
 @pytest.mark.unit
-async def test_a_continuation_submits_its_literal_child_body() -> None:
-    """The continuation body reaches the session as sent: its Task, its parent, and its non-ASCII instruction."""
-    continuation = BridgeTaskContinueRequest(
-        type="continue",
-        task_id="child-task",
-        routing_policy=RoutingPolicy(),
-        parent_task_id="parent-task-123",
-        instruction="Continue with é漢🙂",
-        response_format=PredefinedResponseFormat.json,
-        deadline=datetime(2026, 8, 3, 12, tzinfo=timezone.utc),
-    )
-    transport, session = await _with_stream_session([_accepted(), _StreamReply([_completed_block()])])
-
-    assert [event.data.type async for event in transport.run_task(continuation)] == ["task.completed"]
-
-    assert session.calls[0].body == {
-        "type": "continue",
-        "task_id": "child-task",
-        "routing_policy": {},
-        "parent_task_id": "parent-task-123",
-        "instruction": "Continue with é漢🙂",
-        "response_format": "json",
-        "deadline": "2026-08-03T12:00:00Z",
-    }
-
-
-@pytest.mark.unit
 async def test_task_rejected_finite_reply_keeps_problem_and_does_not_retry(monkeypatch) -> None:
     monkeypatch.setattr(transport_module, "wait_exponential_jitter", lambda **_kwargs: wait_none())
     problem = {
@@ -844,7 +817,7 @@ async def test_task_rejected_finite_reply_keeps_problem_and_does_not_retry(monke
         task_id="child-task",
         routing_policy=RoutingPolicy(),
         parent_task_id="parent-task-123",
-        instruction="Continue",
+        objective="Continue",
         deadline=datetime(2026, 8, 3, 12, tzinfo=timezone.utc),
     )
 
@@ -1158,7 +1131,7 @@ async def test_task_error_context_identifies_the_operation(operation: str) -> No
                         task_id="task-context",
                         routing_policy=RoutingPolicy(),
                         parent_task_id="parent-task-123",
-                        instruction="continue",
+                        objective="continue",
                         deadline=_task_request().deadline,
                     )
                 )
@@ -1772,9 +1745,123 @@ async def test_real_v3_tls_boundary_reuses_discovery_per_service(  # noqa: PLR09
     assert observed[3][2]["accept"] == "text/event-stream"
     assert all(observed[index][2]["traceparent"].split("-")[1] == f"{trace_id:032x}" for index in (2, 3))
     submitted = json.loads(observed[2][3])
-    assert (submitted["task_id"], submitted["instruction"]) == ("task-tls-0001", "Synthetic action")
+    assert (submitted["task_id"], submitted["objective"]) == ("task-tls-0001", "Synthetic action")
     assert all("authorization" not in {name.lower() for name in headers} for headers in outer_headers)
     assert all("traceparent" not in {name.lower() for name in headers} for headers in outer_headers)
+
+
+@pytest.mark.integration
+async def test_next_sends_its_literal_child_body_to_the_tls_peer(  # noqa: PLR0915 - the statements are one loopback TLS and hpke peer and the exchange it serves
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A continuation reaches a loopback TLS and hpke peer as its literal body.
+
+    The peer issues the platform token, decrypts each Task submission, and completes each Task. The second
+    submission carries the child's Task, parent, non-ASCII objective, deadline, response format and priority,
+    and nothing else.
+    """
+    keypair = generate_key_pair()
+    recipient_id = b"synthetic-key-1"
+    server = Server(keypair.private_key, recipient_id)
+    issuance_private = X25519PrivateKey.from_private_bytes(bytes.fromhex("02" * 32))
+    issuance_public_hex = issuance_private.public_key().public_bytes_raw().hex()
+    client_public_hex = ""
+    ca = trustme.CA()
+    server_ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ca.issue_cert("localhost").configure_cert(server_ssl)
+    client_ssl = ssl.create_default_context()
+    ca.configure_trust(client_ssl)
+    submitted: list[bytes] = []
+
+    async def endpoint(request: web.Request) -> web.Response:
+        if request.method == "GET":
+            return web.Response(
+                body=encode_key_record(recipient_id, server.public_key, 60), content_type=KEY_MEDIA_TYPE
+            )
+        raw = await request.read()
+        start_length = server.stream_start_length(raw)
+        assert start_length is not None
+        preparsed = server.preparse_stream(raw[:start_length])
+        opened = preparsed.authenticate(derive_psk(issuance_private, client_public_hex).encode()).admit(accepted=True)
+        try:
+            offset, clear_body = start_length, bytearray()
+            while offset < len(raw):
+                consumed, record = opened.feed(raw, offset)
+                assert consumed > 0
+                offset += consumed
+                if record is not None and record[0] == "data":
+                    clear_body.extend(record[1])
+            right = opened.finish_eof()
+            try:
+                if opened.head.method.value == "POST":
+                    submitted.append(bytes(clear_body))
+                    envelope = right.protect_response(Response(202, (), b""))
+                    return web.Response(body=envelope, content_type=RESPONSE_MEDIA_TYPE)
+                sealer, start = right.into_sealer(200, (Header("content-type", "text/event-stream"),))
+                try:
+                    wire = bytes(start) + sealer.seal_sse_block(_completed_block()) + sealer.finish()
+                    return web.Response(body=wire, content_type=RESPONSE_MEDIA_TYPE)
+                finally:
+                    sealer.close()
+            finally:
+                right.close()
+        finally:
+            opened.close()
+
+    async def platform_token(request: web.Request) -> web.Response:
+        nonlocal client_public_hex
+        client_public_hex = (await request.json())["client_public_key"]
+        return web.json_response(
+            {
+                "psk_id": secrets.token_bytes(64).hex(),
+                "issuer_public_key": issuance_public_hex,
+                "identity": "agent:test-agent",
+                "tenant_id": _TENANT,
+                "assurance_level": "aal2",
+                "valid_until": "2099-01-01T00:00:00Z",
+            },
+            status=201,
+        )
+
+    app = web.Application()
+    app.router.add_route("POST", "/profile/v1/raw/platform-token", platform_token)
+    app.router.add_route("*", "/http-bridge/v1/hpke", endpoint)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0, ssl_context=server_ssl)
+    await site.start()
+    monkeypatch.setattr(transport_module, "make_connector", lambda: aiohttp.TCPConnector(ssl=client_ssl))
+    sdk = DualeAISDK(
+        config=DualeAIConfig(endpoint=f"https://localhost:{runner.addresses[0][1]}", token=_TOKEN, tenant_id=_TENANT),
+        auto_start=False,
+    )
+    try:
+        parent = await sdk.submit_task("Start the task", capabilities=[], task_id="parent-task-123")
+        child = await parent.next(
+            "Continue with é漢🙂",
+            task_id="child-task",
+            deadline=datetime(2026, 8, 3, 12, tzinfo=timezone.utc),
+            response_format=PredefinedResponseFormat.json,
+        )
+        await child.task
+    finally:
+        try:
+            await sdk.cleanup()
+        finally:
+            await runner.cleanup()
+            server.close()
+
+    [_, continuation] = submitted
+    assert json.loads(continuation) == {
+        "type": "continue",
+        "task_id": "child-task",
+        "priority": "standard",
+        "parent_task_id": "parent-task-123",
+        "objective": "Continue with é漢🙂",
+        "routing_policy": {},
+        "response_format": "json",
+        "deadline": "2026-08-03T12:00:00Z",
+    }
 
 
 # ---------------------------------------------------------------------------

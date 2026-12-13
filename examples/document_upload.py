@@ -97,9 +97,9 @@ async def main() -> None:
         # upload and Task-reference wiring; interpretation depends on the
         # provisioned Platform/model capabilities.
         print("\nAsking agent to summarize the document...")  # noqa: T201
-        prompt = "Summarize the attached document and list its main sections."
+        objective = "Summarize the attached document and list its main sections."
         response = await ask(
-            instruction=prompt,
+            objective=objective,
             routing=RoutingPolicy(
                 cost_sensitivity=1.0,
                 target_accuracy=0.3,

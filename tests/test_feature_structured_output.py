@@ -53,7 +53,7 @@ class TestUnitStructuredOutput:
     async def test_ask_with_pydantic_model_type(self, minimal_mock_sdk: DualeAISDK) -> None:
         """Test ask() with res=PydanticModel sets expected_type."""
         response = await ask(
-            instruction="Extract user data",
+            objective="Extract user data",
             res=SimpleModel,
             sdk=minimal_mock_sdk,
         )
@@ -154,7 +154,7 @@ class TestUnitStructuredOutput:
         inject_llm_completion(mock_transport, task_id, validated_data=invalid_data)
 
         response = await ask(
-            instruction="Get user",
+            objective="Get user",
             res=SimpleModel,
             task_id=task_id,
             sdk=minimal_mock_sdk,

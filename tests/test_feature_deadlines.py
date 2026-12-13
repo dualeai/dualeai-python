@@ -40,7 +40,7 @@ class TestUnitDeadlineHandling:
     ) -> None:
         """Preserve every supported deadline shape at the transport boundary."""
         await ask(
-            instruction="Task with deadline",
+            objective="Task with deadline",
             capabilities=[Capability.long_context],
             deadline=deadline,
             sdk=minimal_mock_sdk,
@@ -59,7 +59,7 @@ class TestUnitDeadlineHandling:
 
         # Submit first task
         await ask(
-            instruction="Task 1",
+            objective="Task 1",
             capabilities=[],
             deadline=deadline1,
             sdk=sdk,
@@ -67,7 +67,7 @@ class TestUnitDeadlineHandling:
 
         # Submit second task with different deadline
         await ask(
-            instruction="Task 2",
+            objective="Task 2",
             capabilities=[],
             deadline=deadline2,
             sdk=sdk,
@@ -86,7 +86,7 @@ class TestUnitDeadlineHandling:
         sdk = minimal_mock_sdk
 
         await ask(
-            instruction="Task without explicit deadline",
+            objective="Task without explicit deadline",
             capabilities=[],
             deadline=None,
             sdk=sdk,
