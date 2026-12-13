@@ -1,6 +1,7 @@
 """End-to-end task classification for the SDK-local circuit breaker."""
 
 import asyncio
+import logging
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -114,6 +115,38 @@ class TestTaskCircuitBreaker:
         with pytest.raises(RuntimeError, match="task dependency is unavailable"):
             await ask(objective="rejected", task_id="retryable-3", sdk=minimal_mock_sdk)
         assert len(mock_transport.get_requests()) == request_count
+
+    async def test_open_circuit_rejection_logs_the_objective_length_and_never_its_text(
+        self,
+        minimal_mock_sdk: DualeAISDK,
+        mock_transport: MockHTTPTransport,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The open-circuit rejection warning carries the Task objective's length, never its text.
+
+        The warning is read from the standard-library record, as the lost-stream case reads its own: a
+        structlog logger that an earlier test in the process used keeps the processor chain it was first
+        built with, so ``structlog.testing.capture_logs`` sees this warning only when no earlier test did.
+        """
+        _use_threshold(minimal_mock_sdk, failures=1)
+        mock_transport.inject_event("opens-circuit", _task_error(1, retryable=True, status=503))
+        response = await ask(objective="retryable", task_id="opens-circuit", sdk=minimal_mock_sdk)
+        with pytest.raises(DualeAIError):
+            await response.model()
+
+        objective = "Refund order 5521"  # 17 characters, counted by hand
+        caplog.set_level(logging.WARNING, logger="dualeai.sdk")
+        with pytest.raises(RuntimeError, match="task dependency is unavailable"):
+            await ask(objective=objective, task_id="rejected-objective", sdk=minimal_mock_sdk)
+
+        entries = [record.msg for record in caplog.records if isinstance(record.msg, dict)]
+        [rejection] = [
+            entry
+            for entry in entries
+            if entry["event"] == "task_submission rejected because the task dependency is unavailable"
+        ]
+        assert rejection["context"] == "objective_length=17"
+        assert objective not in caplog.text
 
     @pytest.mark.parametrize("status", [400, 503])
     async def test_non_retryable_terminal_error_does_not_open(
