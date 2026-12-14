@@ -25,6 +25,7 @@ from dualeai.models.bridge import (
     BridgeSSEEvent,
     BridgeTaskContinueRequest,
     BridgeTaskStoppedResponse,
+    TaskStopCause,
 )
 from dualeai.models.problem_details import ProblemDetails
 from dualeai.models.response_format import PredefinedResponseFormat
@@ -55,6 +56,7 @@ def _terminal_event(transport: MockHTTPTransport, outcome: str) -> BridgeSSEEven
         data=BridgeTaskStoppedResponse(
             type="task.stopped",
             timestamp=datetime.now(timezone.utc),
+            cause=TaskStopCause.stop_request,
             reason="Wrong document supplied",
         ),
     )

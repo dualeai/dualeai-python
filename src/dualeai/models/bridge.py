@@ -58,6 +58,7 @@ __all__: list[str] = [
     "HeartbeatStatus",
     "RegisteredTool",
     "TaskObjective",
+    "TaskStopCause",
 ]
 _PortableJsonValue = TypeAliasType(
     "_PortableJsonValue",
@@ -382,8 +383,42 @@ class BridgeTaskErrorResponse(BaseModel):
     ]
 
 
+class TaskStopCause(str, Enum):
+    """Why a Task stopped before it completed or failed."""
+
+    stop_request = "stop_request"
+    wallet_empty = "wallet_empty"
+
+    @property
+    def display_title(self) -> str:
+        return {TaskStopCause.stop_request: "Stop request", TaskStopCause.wallet_empty: "Prepaid wallet empty"}[self]
+
+    @property
+    def description(self) -> str:
+        return {
+            TaskStopCause.stop_request: "A Stop request for this Task took effect.",
+            TaskStopCause.wallet_empty: "The prepaid wallet ran out while the Task ran.",
+        }[self]
+
+    @staticmethod
+    def __get_pydantic_json_schema__(core_schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
+        json_schema = _EnumSchemaMetadata(
+            (
+                ("stop_request", "Stop request", "A Stop request for this Task took effect."),
+                ("wallet_empty", "Prepaid wallet empty", "The prepaid wallet ran out while the Task ran."),
+            )
+        ).__get_pydantic_json_schema__(core_schema, handler)
+        json_schema.update(
+            {
+                "description": "Why a Task stopped before it completed or failed.",
+                "examples": ["stop_request", "wallet_empty"],
+            }
+        )
+        return json_schema
+
+
 class BridgeTaskStoppedResponse(BaseModel):
-    """SSE `task.stopped` event emitted when an accepted Stop takes effect. It replaces `task.completed` or `task.error` for that Task."""
+    """SSE `task.stopped` event emitted when a Task stops before it completes or fails. It replaces `task.completed` or `task.error` for that Task."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     type: Annotated[Literal["task.stopped"], Field(description="Identifies this payload as a stopped Task.")]
@@ -391,9 +426,12 @@ class BridgeTaskStoppedResponse(BaseModel):
         Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
         Field(description="Time when this event was emitted."),
     ]
+    cause: Annotated[TaskStopCause, Field(description="Why the Task stopped.")]
     reason: Annotated[
         Annotated[StrictStr, Field(min_length=1, max_length=500, pattern="^[^\\u0000]*$")],
-        Field(description="Reason supplied with the Stop request."),
+        Field(
+            description="Text that explains the stop. After a Stop request, the reason supplied with it. After the prepaid wallet ran out, a fixed text from Duale AI that says how to continue the Task."
+        ),
     ]
 
 
@@ -485,7 +523,7 @@ class BridgeTaskContinueRequest(BaseModel):
         Union[priority_class_module.PriorityClass, SkipJsonSchema[None]],
         BeforeValidator(_reject_explicit_null),
         Field(
-            description="Scheduling class for this continuation Task. When omitted, the Task uses `standard`, even when the parent used `fast`. `fast` reduces waiting time for the same work and uses the Fast Task price.",
+            description="Scheduling class for this continuation Task. When omitted, the Task uses `standard`, even when the parent used `fast`. `fast` reduces waiting time for the same work and uses the fast price.",
             json_schema_extra={"default": "standard"},
         ),
     ] = Field(default_factory=lambda: None, validate_default=False, exclude_if=lambda value: value is None)
@@ -551,7 +589,7 @@ class BridgeTaskCreateRequest(BaseModel):
         Union[priority_class_module.PriorityClass, SkipJsonSchema[None]],
         BeforeValidator(_reject_explicit_null),
         Field(
-            description="Scheduling class for this Task. When omitted, the Task uses `standard`. `fast` reduces waiting time for the same work and uses the Fast Task price.",
+            description="Scheduling class for this Task. When omitted, the Task uses `standard`. `fast` reduces waiting time for the same work and uses the fast price.",
             json_schema_extra={"default": "standard"},
         ),
     ] = Field(default_factory=lambda: None, validate_default=False, exclude_if=lambda value: value is None)

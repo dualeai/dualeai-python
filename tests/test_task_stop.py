@@ -1,28 +1,18 @@
-"""Task stop requests and independently supplied stopped terminal events."""
+"""Task stop requests, and the stopped terminal event read from a Task's stream."""
 
-from datetime import datetime, timezone
+import json
 
 import pytest
 
-from dualeai import BridgeTaskStoppedResponse, DualeAIAuthError, DualeAISDK, TaskStoppedError
+from dualeai import DualeAIAuthError, DualeAISDK, TaskStoppedError
+from dualeai.config import DualeAIConfig
 from dualeai.events.http_transport import HTTPTransportAuthError
-from dualeai.models.bridge import BridgeSSEEvent
 from dualeai.models.problem_details import ProblemDetails
 from dualeai.models.task_stop import TaskStopRequest
+from tests.helpers.hpke_sessions import TENANT, TOKEN, StreamReply, accepted_submission, with_stream_session
 from tests.mocks.mock_http import require_mock_http_transport
 
-
-def _stopped_event(reason: str) -> BridgeSSEEvent:
-    """One terminal stop event, shaped as the bridge sends it."""
-    return BridgeSSEEvent(
-        id="1:1",
-        timestamp=datetime.now(timezone.utc),
-        data=BridgeTaskStoppedResponse(
-            type="task.stopped",
-            timestamp=datetime.now(timezone.utc),
-            reason=reason,
-        ),
-    )
+pytestmark = pytest.mark.usefixtures("disconnect_opened_transports")
 
 
 @pytest.mark.unit
@@ -72,21 +62,35 @@ async def test_stop_task_rejects_an_empty_reason(minimal_mock_sdk: DualeAISDK) -
 
 
 @pytest.mark.unit
-async def test_an_open_stream_ends_on_the_stop_and_raises_with_its_reason(
-    minimal_mock_sdk: DualeAISDK,
-) -> None:
-    """A stopped task is a third terminal arm, not a transport failure."""
+@pytest.mark.parametrize(
+    ("cause", "reason"),
+    [
+        ("stop_request", "Cost ceiling reached"),
+        ("wallet_empty", "Add credits, then continue this Task."),
+    ],
+)
+async def test_an_open_stream_ends_on_the_stop_and_raises_with_its_cause_and_reason(cause: str, reason: str) -> None:
+    """A stopped task is a third terminal arm, not a transport failure, and the caller can tell a stop request
+    from an empty prepaid wallet without reading the reason text.
+
+    The stop arrives as the bytes of one server-sent event on the Task's stream, read by the real transport."""
     from dualeai import ask
 
-    task_id = "task-open-stream-1234"
-    transport = require_mock_http_transport(minimal_mock_sdk)
-    transport.inject_event(task_id, _stopped_event("Cost ceiling reached"))
-
-    response = await ask("Start something long", task_id=task_id, sdk=minimal_mock_sdk)
-
-    with pytest.raises(TaskStoppedError) as stopped:
-        await response.model()
-    assert stopped.value.reason == "Cost ceiling reached"
+    data = json.dumps({"type": "task.stopped", "timestamp": "2026-09-24T00:00:00Z", "cause": cause, "reason": reason})
+    block = f"id: 1:1\nevent: task.stopped\ndata: {data}\n\n".encode()
+    transport, _ = await with_stream_session([accepted_submission(), StreamReply([block])])
+    sdk = DualeAISDK(
+        config=DualeAIConfig(endpoint="https://api.example.test", token=TOKEN, tenant_id=TENANT),
+        transport=transport,
+        auto_start=False,
+    )
+    try:
+        response = await ask("Start something long", task_id="task-open-stream-1234", sdk=sdk)
+        with pytest.raises(TaskStoppedError) as stopped:
+            await response.model()
+    finally:
+        await sdk.cleanup()
+    assert (stopped.value.cause, stopped.value.reason) == (cause, reason)
 
 
 @pytest.mark.unit

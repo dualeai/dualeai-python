@@ -1118,7 +1118,7 @@ class DualeAISDK:
         The returned receipt does not prove that the Task stopped. If a
         ``task.stopped`` event is observed, awaiting
         :meth:`AgentResponse.model <dualeai.response.AgentResponse.model>` raises
-        :class:`dualeai.exceptions.TaskStoppedError` with the event's reason.
+        :class:`dualeai.exceptions.TaskStoppedError` with the event's cause and reason.
 
         Requires ``agent:stop_task`` on the Task; an Agent Identity holds it on
         its own Tasks by default. Without the permission the call raises
@@ -1182,7 +1182,7 @@ class DualeAISDK:
             capabilities: Capabilities used to derive ``required_capabilities`` when
                 ``routing_policy`` is omitted.
             priority: Task scheduling class. Fast favors lower waiting time for
-                the same work and uses the Fast Task price; standard is the default.
+                the same work and uses the fast price; standard is the default.
             routing_policy: Explicit routing policy. Takes precedence over the
                 policy derived from ``capabilities``.
             response_type: Optional type for local ``AgentResponse.model()``
@@ -1463,8 +1463,9 @@ class DualeAISDK:
                     else:
                         attempt.ignore()
                 elif isinstance(terminal, BridgeTaskStoppedResponse):
-                    # Someone asked for this. The platform stayed healthy, so it
-                    # counts neither as a success nor as a failure.
+                    # A Stop request or an empty prepaid wallet ended the Task. The
+                    # platform stayed healthy, so it counts neither as a success
+                    # nor as a failure.
                     attempt.ignore()
                 return terminal
         except BaseException as exc:

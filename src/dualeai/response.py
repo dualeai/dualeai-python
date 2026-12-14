@@ -319,7 +319,7 @@ class AgentResponse(Generic[T]):
 
         if isinstance(terminal, BridgeTaskStoppedResponse):
             # A stop is not a task failure, so it carries no problem details.
-            raise TaskStoppedError(terminal.reason, task_id=self.task_id)
+            raise TaskStoppedError(terminal.cause, terminal.reason, task_id=self.task_id)
         if isinstance(terminal, BridgeTaskErrorResponse):
             raise _exception_from_terminal(terminal, self.task_id)
         result = self._extract_result(terminal)
@@ -495,7 +495,7 @@ class AgentResponse(Generic[T]):
                 untrusted: none of them changes the Task's permissions.
             priority: This continuation's scheduling class. Omission selects
                 standard independently of this Task's class. Fast favors lower
-                waiting time for the same work and uses the Fast Task price.
+                waiting time for the same work and uses the fast price.
             res: Optional continuation result type for local validation.
                 Omission does not inherit the parent's type. When
                 ``response_format`` is absent, the SDK also derives the type's
@@ -571,7 +571,7 @@ class AgentResponse(Generic[T]):
         This does not wait for the Task to finish — waiting would defeat the
         purpose. The returned receipt does not prove that the Task stopped. If
         ``task.stopped`` later arrives, :meth:`model` raises
-        :class:`TaskStoppedError` with the event's reason.
+        :class:`TaskStoppedError` with the event's cause and reason.
 
         Requires ``agent:stop_task`` on the Task; an Agent Identity holds it on
         its own Tasks by default. Without the permission the call raises

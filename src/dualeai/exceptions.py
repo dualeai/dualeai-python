@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from pydantic import TypeAdapter
 
 from dualeai.messages import ErrorContext
+from dualeai.models.bridge import TaskStopCause
 from dualeai.models.problem_details import ProblemDetails
 
 if TYPE_CHECKING:
@@ -172,27 +173,30 @@ class TaskStoppedError(DualeAIError):
     """Raised when ``AgentResponse.model()`` observes ``task.stopped``.
 
     A stop is not a failure of the task, so it carries no problem details — only
-    the reason supplied by the terminal event. The SDK does not infer whether
-    the initiating stop request came from this process or another source.
+    the cause and reason of the terminal event. Branch on ``cause``, a
+    ``TaskStopCause``. The SDK does not infer whether a stop request came from
+    this process or another source.
     """
 
     def __init__(
         self,
+        cause: TaskStopCause,
         reason: str,
-        task_id: str | None = None,
+        task_id: str,
         context: ErrorContextInput = None,
     ):
-        """Initialize with the reason recorded on the stop.
+        """Initialize with the cause and reason recorded on the stop.
 
         Args:
-            reason: Why the task was stopped.
+            cause: Why the task stopped; ``TaskStopCause`` lists each cause.
+            reason: Text that explains the stop.
             task_id: Task that was stopped.
             context: Additional error context.
         """
         context_fields = _build_error_context(context)
-        if task_id is not None:
-            context_fields["metadata"] = {"task_id": task_id}
+        context_fields["metadata"] = {"task_id": task_id}
         super().__init__(f"Task stopped: {reason}", context_fields)
+        self.cause = cause
         self.reason = reason
         self.task_id = task_id
 

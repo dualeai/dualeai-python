@@ -110,7 +110,7 @@ async def ask(
         routing: Explicit routing policy. When present it takes precedence over
             the policy otherwise derived from ``capabilities``.
         priority: Task scheduling class. Standard favors throughput; fast favors
-            lower waiting time for the same work and uses the Fast Task price.
+            lower waiting time for the same work and uses the fast price.
         streaming: Request content delta/reset events for ``response.stream()``.
             The Platform streams only a free-text answer: no ``res`` or
             ``response_format``, or the ``text`` or ``markdown`` format.
