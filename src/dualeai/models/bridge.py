@@ -361,7 +361,7 @@ class BridgeTaskCompletedResponse(BaseModel):
     type: Annotated[Literal["task.completed"], Field(description="Identifies this payload as Task completion.")]
     timestamp: Annotated[
         Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
-        Field(description="Time when this event was emitted."),
+        Field(description="Time when the Task completed."),
     ]
     result: Annotated[BridgeTaskResult, Field(description="Completed Task Result.")]
 
@@ -373,7 +373,7 @@ class BridgeTaskErrorResponse(BaseModel):
     type: Annotated[Literal["task.error"], Field(description="Identifies this payload as a Task failure.")]
     timestamp: Annotated[
         Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
-        Field(description="Time when this event was emitted."),
+        Field(description="Time when the Task failed."),
     ]
     data: Annotated[
         problem_details_module.ProblemDetails,
@@ -424,7 +424,7 @@ class BridgeTaskStoppedResponse(BaseModel):
     type: Annotated[Literal["task.stopped"], Field(description="Identifies this payload as a stopped Task.")]
     timestamp: Annotated[
         Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
-        Field(description="Time when this event was emitted."),
+        Field(description="Time when the Task stopped."),
     ]
     cause: Annotated[TaskStopCause, Field(description="Why the Task stopped.")]
     reason: Annotated[
