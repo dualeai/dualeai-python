@@ -1,41 +1,64 @@
 # Duale AI Python SDK
 
-Use `dualeai` to submit Tasks, validate results, and expose Python functions as Tools.
-Duale AI runs the Tasks; your async Python application runs its registered Tools.
+[Duale AI](https://duale.ai) lets companies delegate work to AI. With `dualeai`, your async Python application submits
+Tasks, and the SDK validates a Task's result against the Pydantic model that you pass as `res`. Your code says what
+each Task needs: its objective, its deadline, and its result format. Duale AI chooses each Task's models from your
+Tenant's model pool. Python functions that you declare with `@tool` become Tools: your Tasks call them, and they run in
+your own process.
 
-**Status:** Public preview. Interfaces can change before a stable release.
+## What you can build
+
+- Get a Task's result as a validated Pydantic model:
+  [Install the SDK and submit your first Task](https://duale.ai/en/docs/sdk)
+- Show a free-text answer while Duale AI writes it: [Streaming answers](https://duale.ai/en/docs/sdk/streaming)
+- Follow up on a Task in a new Task that continues its history:
+  [Continue a Task](https://duale.ai/en/docs/sdk/concepts#continue-a-task)
+- Set each Task's accuracy, cost, and speed preferences:
+  [RoutingPolicy](https://duale.ai/en/docs/sdk/reference#routingpolicy)
+- Let Tasks call your Python functions: [SDK Tool serving](https://duale.ai/en/docs/sdk/tools)
+- Send files with a Task: [Task attachments](https://duale.ai/en/docs/sdk/attachments)
+- Keep documents in a Library for your Tasks to search:
+  [Library management](https://duale.ai/en/docs/sdk/manage-libraries)
+- Test your application offline: [MockSDK](https://duale.ai/en/docs/sdk/reference#mocksdk)
+- Reuse the result of an expensive function in your process:
+  [Activity caching](https://duale.ai/en/docs/sdk/activity-caching)
+
+The [API reference](https://duale.ai/en/docs/sdk/reference) lists every method.
 
 ## Before you begin
 
-Ask your administrator for each of these before your first live Task:
+Ask your administrator for these before your first live Task:
 
-- A provisioned Tenant: a Tenant separates access, configuration, usage, cost, Tasks, and records inside one deployment
-- An Agent Identity API token: an Agent Identity is the identity your application runs as
-- A model pool with at least one configured model: the models and providers in your Tenant's pool
+- A provisioned Tenant: a Tenant separates access, configuration, usage, cost, Tasks, and records
+- An Agent Identity API token: your application runs as that Agent Identity, which gives each Task its permissions
+- A model pool with at least one model enabled in your Tenant
 
-[Task actions](https://duale.ai/en/docs/sdk/reference#task-actions) and
-[Library actions](https://duale.ai/en/docs/sdk/reference#library-actions) list the permission each operation needs.
-
-For application tests without a live connection, use the
-[MockSDK reference](https://duale.ai/en/docs/sdk/reference#mocksdk).
+[Task actions](https://duale.ai/en/docs/sdk/reference#task-actions) lists the permission that your token needs for
+each Task operation.
 
 ## Install
 
-Use CPython 3.10 through 3.14 on Linux or macOS:
+Use CPython 3.10 through 3.14 on Linux or macOS, and install in a virtual environment:
 
 ```bash
 python -m pip install dualeai
 ```
 
+Pin the `dualeai` version that you test with, and read the
+[release notes](https://github.com/dualeai/dualeai-python/releases) before you upgrade.
+
 ## Run the first live Task
 
-Set your provisioned token in the current shell:
+Set your Agent Identity API token:
 
 ```bash
 export DUALEAI_TOKEN=dualeai_your_provisioned_token_here
 ```
 
-Save this as `quickstart.py`:
+Set `DUALEAI_ENDPOINT` when your administrator gives you another API origin.
+
+This example runs a live Task. Duale AI bills its time, and your model provider bills its model calls. Save the
+example as `quickstart.py`:
 
 ```python
 import asyncio
@@ -69,85 +92,53 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Run `python quickstart.py`. A successful run prints the Task ID, then the validated `next_action`. The `next_action` value depends on the model.
+Run `python quickstart.py`. It prints the Task ID, then the proposed next action, for example:
 
-The `objective` says what you want the Task to achieve, with its restrictions, what you allow the Task to do, and the
-context the work needs.
-
-`ask()` returns a response handle. `await response.model()` waits until the Task ends and validates its result
-against `SupportDecision`.
-
-Before you retry a failure, use [Errors and reliability](https://duale.ai/en/docs/sdk/errors) to identify its cause.
-
-## Configuration
-
-`DUALEAI_TOKEN` is required for live requests.
-[SDK configuration](https://duale.ai/en/docs/sdk/configuration#environment-variables) lists every other setting, its
-default, and the workflow that needs it. The
-[configuration example](https://github.com/dualeai/dualeai-python/blob/main/.env.example) has every setting in one file.
-
-Constructing the SDK replaces your process's root logging handlers. See the logging section of
-[SDK configuration](https://duale.ai/en/docs/sdk/configuration#logging).
-
-## Integrate into an application
-
-This diagram shows how one Task flows between your app, the `dualeai` SDK, and Duale AI:
-
-```mermaid
-sequenceDiagram
-    accTitle: How one Task flows between your app, the dualeai SDK, and Duale AI
-    accDescr {
-      Your app calls ask() and gets an AgentResponse with its task_id at
-      once. The dualeai SDK submits the Task to Duale AI. If you asked for a
-      free-text answer with streaming, Duale AI streams text chunks and
-      stream() yields them as a live view.
-      When the model needs one of your Tools, its Tool Call arrives on that
-      Task's stream. The SDK runs your @tool function and returns the Tool
-      Result. The Task ends with one outcome: completed, failed, or stopped.
-      model() returns the validated result or raises.
-    }
-    participant App as Your app
-    participant SDK as dualeai SDK
-    participant D as Duale AI
-    App->>SDK: ask(objective, ...)
-    SDK-->>App: AgentResponse with its task_id
-    SDK->>D: Submit the Task
-    opt Free-text answer, and you passed streaming=True
-        D-->>SDK: Text chunks
-        SDK-->>App: stream() yields a live view of the answer
-    end
-    opt The model needs one of your Tools
-        D-->>SDK: Tool Call, on that Task's stream
-        SDK->>App: Run your @tool function
-        App-->>SDK: Return value
-        SDK->>D: Tool Result
-    end
-    D-->>SDK: One outcome: completed, failed, or stopped
-    App->>SDK: await response.model()
-    SDK-->>App: The validated result, or an exception
+```text
+3f6c2a1e-8b4d-4c7a-9e15-2d8b0f6a4c93
+verify_identity
 ```
 
-Your application handles these parts of the flow:
+`ask()` returns an `AgentResponse` handle before the Task ends. `await response.model()` waits until the Task ends and
+validates its result against `SupportDecision`. Keep the Task ID: if your process restarts or `model()` raises
+`DualeAIConnectionError`, you need it to
+[observe the Task outcome](https://duale.ai/en/docs/sdk/concepts#observe-the-task-outcome). If the script raises an
+exception, see [SDK troubleshooting](https://duale.ai/en/docs/sdk/troubleshooting) and the
+[SDK error reference](https://duale.ai/en/docs/sdk/errors).
 
-- Results: take the result from `await response.model()`, because streamed text is a live view. See
-  [Stream an answer](https://duale.ai/en/docs/sdk/streaming).
-- Tools: the same Tool Call can arrive more than once, so make each Tool safe to call twice. See
+For your own Task, follow [Write the Task request](https://duale.ai/en/docs/sdk/concepts#write-the-task-request) for
+the objective, and pass `deadline=` to `ask()` to replace the
+[default deadline](https://duale.ai/en/docs/agent-harness/limits#plan-around-the-deadline).
+
+## Integrate into your application
+
+- Streaming: show streamed text while the Task runs, then replace it with the value that `await response.model()`
+  returns. When Duale AI restarts the answer, clear the text already streamed. See
+  [Replace the stream with the final result](https://duale.ai/en/docs/sdk/streaming#replace-the-stream-with-the-final-result).
+- Tools: submit Tasks from the SDK instance that publishes your Tools, because Duale AI sends each Task's Tool Calls
+  to the instance that submitted it. Make each Tool safe to call again with the same Tool Call: record each change it
+  makes, and check that record before you repeat the change. See
   [Handle delivery and retries](https://duale.ai/en/docs/sdk/tools#handle-delivery-and-retries).
-- Stopping: `await response.stop(reason)` asks Duale AI to stop the Task. Cancelling `response.task` stops only your
-  own code. See [Observe the Task outcome](https://duale.ai/en/docs/sdk/concepts#observe-the-task-outcome).
+- Stopping: to stop a Task, call `await response.stop(reason)`, then wait on `model()` for its outcome. Cancelling
+  `response.task` closes your local connection. See [Stop a Task](https://duale.ai/en/docs/sdk/concepts#stop-a-task).
 
-## Examples
+## Configure the SDK
 
-The [examples guide](https://github.com/dualeai/dualeai-python/tree/main/examples) lists setup, permissions, and the
-cleanup that document examples need.
+[SDK configuration](https://duale.ai/en/docs/sdk/configuration) lists every setting, the outbound destinations to
+allow, and telemetry export.
+
+If your application configures logging, configure it after you create the SDK. Creating the SDK replaces your
+process's root logging handlers and its structlog configuration. See
+[Logging](https://duale.ai/en/docs/sdk/configuration#logging).
 
 ## Project links
 
 - [SDK documentation](https://duale.ai/en/docs/sdk)
+- [Examples](https://github.com/dualeai/dualeai-python/tree/main/examples)
 - [Release notes](https://github.com/dualeai/dualeai-python/releases)
 - [Issues](https://github.com/dualeai/dualeai-python/issues)
+- [Support](https://duale.ai/en/legal/contact#contacts): help with your account and Duale AI
 - [Contributing](https://github.com/dualeai/dualeai-python/blob/main/CONTRIBUTING.md)
-- [Security policy](https://github.com/dualeai/dualeai-python/security/policy)
+- [Security policy](https://github.com/dualeai/dualeai-python/security/policy): report a suspected vulnerability
+  privately
 - [Apache-2.0 license](https://github.com/dualeai/dualeai-python/blob/main/LICENSE)
-
-Report suspected vulnerabilities through the private routes in the security policy, not through a public issue.
