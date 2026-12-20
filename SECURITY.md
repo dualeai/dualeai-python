@@ -40,9 +40,9 @@ released against the latest `0.x` only. The supported runtimes are CPython 3.10 
 
 ### In scope
 
-- Exposure of API tokens, signed upload URLs, customer data, prompts, Tool arguments,
-  or decrypted Platform responses through SDK-owned logs, telemetry, exceptions,
-  caches, or request routing.
+- Exposure of API tokens, signed upload URLs, customer data, Task objectives, Tool
+  arguments, or decrypted Platform responses through SDK-owned logs, telemetry,
+  exceptions, caches, or request routing.
 - Cross-credential or cross-Tenant cache access or deletion caused by SDK-owned key
   construction or cache clearing.
 - A request-signing, authentication, or encryption defect in SDK-owned transport code

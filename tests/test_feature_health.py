@@ -182,8 +182,8 @@ class TestUnitHealthFeature:
         transport = require_mock_http_transport(sdk)
         assert sdk.get_health_status()["inflight_tasks"] == 0
 
-        first = await ask(instruction="First", task_id="task-health-0001", sdk=sdk)
-        second = await ask(instruction="Second", task_id="task-health-0002", sdk=sdk)
+        first = await ask(objective="First", task_id="task-health-0001", sdk=sdk)
+        second = await ask(objective="Second", task_id="task-health-0002", sdk=sdk)
         assert sdk.get_health_status()["inflight_tasks"] == 2
 
         transport.inject_event(first.task_id, transport.create_task_completed_event())

@@ -33,7 +33,7 @@ class TestTokenlessTaskFlow:
         mock_transport.inject_event(task_id, mock_transport.create_task_completed_event(task_result))
 
         response = await ask(
-            instruction="Test tokenless task",
+            objective="Test tokenless task",
             streaming=False,
             task_id=task_id,
             sdk=minimal_mock_sdk,
@@ -61,7 +61,7 @@ class TestTokenlessTaskFlow:
         )
 
         response = await ask(
-            instruction="Test tokenless streaming",
+            objective="Test tokenless streaming",
             streaming=True,
             task_id=task_id,
             sdk=minimal_mock_sdk,
@@ -98,7 +98,7 @@ class TestTokenlessTaskFlow:
         responses = await asyncio.gather(
             *(
                 ask(
-                    instruction=f"Concurrent task {index}",
+                    objective=f"Concurrent task {index}",
                     task_id=task_id,
                     sdk=minimal_mock_sdk,
                 )

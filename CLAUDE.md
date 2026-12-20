@@ -48,8 +48,8 @@ Files under `src/dualeai/models/` are generated. Do not edit them by hand. A pub
 change that needs a model update must identify the contract change; maintainers update
 the generated set.
 
-Never commit credentials, real Tenant or Agent identifiers, customer data, prompts,
-Tool arguments, signed upload URLs, or captured production responses. Tests and issue
+Never commit credentials, customer data, captured production responses, or real Tenant or
+Agent identifiers, Task objectives, Tool arguments, or signed upload URLs. Tests and issue
 reproductions use synthetic values.
 
 ## Tests

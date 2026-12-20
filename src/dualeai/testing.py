@@ -249,12 +249,10 @@ class MockSDK(DualeAISDK):
         self._libraries = MockLibrariesClient(tenant_id="tenant-test")
         self._mock_responses: dict[str, TestOutput] = {}
 
-    def set_mock_response(self, instruction: str, response: TestOutput) -> None:
-        """Set a mock response for a specific instruction."""
-        self._mock_responses[instruction] = response
+    def set_mock_response(self, objective: str, response: TestOutput) -> None:
+        """Set a mock response for a specific Task objective."""
+        self._mock_responses[objective] = response
 
-    async def mock_ask(self, instruction: str) -> TestOutput:
-        """Return the response registered for ``instruction``, or a stable fallback."""
-        if instruction in self._mock_responses:
-            return self._mock_responses[instruction]
-        return f"Mock response for: {instruction}"
+    async def mock_ask(self, objective: str) -> TestOutput:
+        """Return the response registered for ``objective``, or a stable fallback."""
+        return self._mock_responses.get(objective, f"Mock response for: {objective}")

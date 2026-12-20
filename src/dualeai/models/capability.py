@@ -43,7 +43,7 @@ class _EnumSchemaMetadata:
 
 
 class Capability(str, Enum):
-    """Work capacity a task requires of whoever executes it."""
+    """Work capacity that a Task requires of whoever executes it."""
 
     problem_solving = "problem_solving"
     math = "math"
@@ -117,7 +117,7 @@ class Capability(str, Enum):
         json_schema.update(
             {
                 "title": "Capability",
-                "description": "Work capacity a task requires of whoever executes it.",
+                "description": "Work capacity that a Task requires of whoever executes it.",
                 "examples": ["code", "problem_solving", "long_context"],
             }
         )
@@ -209,7 +209,9 @@ class GeneralCapabilityScore(BaseModel):
     """A route's general strength compared with the complete enabled model pool."""
 
     model_config = ConfigDict(extra="forbid", title="GeneralCapabilityScore", json_schema_extra=None)
-    capability: Annotated[GeneralCapabilityComparison, Field(description="General summarizes overall capability.")]
+    capability: Annotated[
+        GeneralCapabilityComparison, Field(description="`general`, which summarizes overall capability.")
+    ]
     strength: Annotated[
         Union[
             Annotated[
@@ -222,7 +224,7 @@ class GeneralCapabilityScore(BaseModel):
         ),
     ]
     qualification: Annotated[
-        None, Field(description="Null because general is a comparison scope that a request cannot require.")
+        None, Field(description="Null because `general` is a comparison scope that a request cannot require.")
     ]
 
 

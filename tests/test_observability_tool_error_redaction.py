@@ -1,4 +1,4 @@
-"""The SDK's own telemetry must not export a customer tool's raw exception.
+"""The SDK's own telemetry must not export a customer tool's raw exception or a Task objective's text.
 
 A customer tool (or activity) may raise an exception whose message embeds a
 secret. ``error_transform`` keeps that off the wire to the model, but the SDK's
@@ -7,6 +7,9 @@ OTel span, left on ``start_as_current_span``'s defaults, would record the raw
 carrying ``str(exc)`` — then export it off-box. These tests drive the two spans
 that wrap customer code and assert the exported span hides the exception body
 while keeping a type-only error signal.
+
+A Task objective can carry customer data. The Task submission span and log
+record its length only, never its text.
 
 Isolation: ``span_exporter`` supplies an in-memory tracer provider before SDK
 construction, restores provider lookups and closes its provider at teardown.
@@ -22,8 +25,9 @@ from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
+from structlog.testing import capture_logs
 
-from dualeai import DualeAIConfig, DualeAISDK, tool
+from dualeai import DualeAIConfig, DualeAISDK, ask, tool
 from dualeai.cache import MockCacheBackend
 from dualeai.models.bridge import BridgeToolUseResponse
 from dualeai.observability import SDKObservability
@@ -127,3 +131,29 @@ class TestCustomerToolExceptionNotExported:
             assert span.status.description == "RuntimeError"
         finally:
             await sdk.cleanup()
+
+
+@pytest.mark.unit
+async def test_task_submission_telemetry_records_the_objective_length_and_never_its_text(
+    mock_http_transport: MockHTTPTransport, span_exporter: InMemorySpanExporter
+) -> None:
+    """The Task submission span and log record the objective's length; no exported span or captured log has its text."""
+    sdk = _enabled_sdk(transport=mock_http_transport)
+    # 41 characters, counted by hand. ASCII only: `to_json` escapes other characters, which would hide a leak.
+    objective = "Draft the renewal letter for account 4471"
+    mock_http_transport.inject_event("task-objective-0001", mock_http_transport.create_task_completed_event())
+
+    try:
+        with capture_logs() as entries:
+            response = await ask(objective=objective, task_id="task-objective-0001", sdk=sdk)
+            await response.task
+
+        span = _one_span(span_exporter, "dualeai.sdk.task_submission")
+        assert (span.attributes or {})["objective_length"] == 41
+        [details] = [entry for entry in entries if entry["event"] == "Task submission details"]
+        assert details["objective_length"] == 41
+        for exported in span_exporter.get_finished_spans():
+            assert objective not in exported.to_json(), f"objective leaked via {exported.name!r}"
+        assert objective not in str(entries)
+    finally:
+        await sdk.cleanup()

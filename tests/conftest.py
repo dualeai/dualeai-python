@@ -26,6 +26,7 @@ from dualeai import DualeAIConfig, DualeAISDK
 from dualeai.attachments import PreparedAttachment
 from dualeai.cache import CacheableValue, CacheBackend, CacheConfig, create_cache_backend
 from dualeai.logging_config import configure_logging
+from tests.helpers.hpke_sessions import OPENED
 from tests.mocks.mock_http import MockHTTPTransport
 
 configure_logging(level=logging.DEBUG)
@@ -219,6 +220,18 @@ async def temp_db_path(tmp_path: Path) -> Path:
 # ============================================================================
 # HTTP network-boundary fixtures
 # ============================================================================
+
+
+@pytest.fixture
+async def disconnect_opened_transports() -> AsyncIterator[None]:
+    """Disconnect, after the test, every transport that `as_connected` opened.
+
+    A module that opens transports through `tests.helpers.hpke_sessions` requests this fixture for all
+    its tests with `pytestmark = pytest.mark.usefixtures("disconnect_opened_transports")`.
+    """
+    yield
+    while OPENED:
+        await OPENED.pop().disconnect()
 
 
 @pytest.fixture

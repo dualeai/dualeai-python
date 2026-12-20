@@ -43,7 +43,7 @@ async def test_next_builds_child_keyed_request(minimal_mock_sdk: DualeAISDK) -> 
     parent = await _completed_parent(minimal_mock_sdk, "parent-task_123")
 
     response = await parent.next(
-        instruction="Continue with é漢🙂",
+        objective="Continue with é漢🙂",
         deadline=DEADLINE,
     )
 
@@ -52,7 +52,7 @@ async def test_next_builds_child_keyed_request(minimal_mock_sdk: DualeAISDK) -> 
     assert UUID(response.task_id).version == 4
     assert continuation.task_id == response.task_id
     assert continuation.parent_task_id == "parent-task_123"
-    assert continuation.instruction == "Continue with é漢🙂"
+    assert continuation.objective == "Continue with é漢🙂"
     assert continuation.deadline == DEADLINE
     assert continuation.response_format is None
 
@@ -62,7 +62,7 @@ async def test_next_task_id_names_the_continuation_task(minimal_mock_sdk: DualeA
     """A caller-selected ``task_id`` names the continuation Task; the parent keeps its own task ID."""
     parent = await _completed_parent(minimal_mock_sdk, "parent-task-123")
 
-    child = await parent.next(instruction="Continue", deadline=DEADLINE, task_id="task-child-0002")
+    child = await parent.next(objective="Continue", deadline=DEADLINE, task_id="task-child-0002")
 
     continuation = require_mock_http_transport(minimal_mock_sdk).get_requests()[-1]["request"]
     assert isinstance(continuation, BridgeTaskContinueRequest)
@@ -77,7 +77,7 @@ async def test_next_sends_explicit_response_format(minimal_mock_sdk: DualeAISDK)
     parent = await _completed_parent(minimal_mock_sdk)
 
     await parent.next(
-        instruction="Return JSON",
+        objective="Return JSON",
         deadline=DEADLINE,
         response_format=PredefinedResponseFormat.json,
     )
@@ -92,7 +92,7 @@ async def test_next_derives_response_format_from_response_type(minimal_mock_sdk:
     parent = await _completed_parent(minimal_mock_sdk)
 
     await parent.next(
-        instruction="Return typed JSON",
+        objective="Return typed JSON",
         deadline=DEADLINE,
         res=Answer,
     )
@@ -103,17 +103,28 @@ async def test_next_derives_response_format_from_response_type(minimal_mock_sdk:
     assert request.response_format.json_schema["required"] == ["value"]
 
 
+# The published TaskObjective schema sets these bounds: non-empty, at most 100,000 characters, no NUL.
 @pytest.mark.unit
-async def test_next_refuses_an_empty_instruction_before_sending_a_child(minimal_mock_sdk: DualeAISDK) -> None:
-    """A continuation follows the root Task's instruction rule: an empty instruction is refused, and nothing is sent."""
+@pytest.mark.parametrize(
+    "objective",
+    [
+        pytest.param("", id="empty"),
+        pytest.param("a" * 100_001, id="100001-characters"),
+        pytest.param("before\x00after", id="nul"),
+    ],
+)
+async def test_next_refuses_an_objective_outside_the_public_rule_before_sending_a_child(
+    minimal_mock_sdk: DualeAISDK, objective: str
+) -> None:
+    """A continuation follows the root Task's objective rule: a breaking objective is refused, and nothing is sent."""
     parent = await _completed_parent(minimal_mock_sdk)
     transport = require_mock_http_transport(minimal_mock_sdk)
     requests_before = len(transport.get_requests())
 
     with pytest.raises(ValidationError) as error:
-        await parent.next(instruction="", deadline=DEADLINE)
+        await parent.next(objective=objective, deadline=DEADLINE)
 
-    assert [item["loc"] for item in error.value.errors()] == [("instruction",)]
+    assert [item["loc"] for item in error.value.errors()] == [("objective",)]
     assert len(transport.get_requests()) == requests_before
 
 
@@ -125,7 +136,7 @@ async def test_next_rejects_naive_deadline_without_child_request(minimal_mock_sd
 
     with pytest.raises(ValueError, match="deadline must be timezone-aware"):
         await parent.next(
-            instruction="Continue",
+            objective="Continue",
             deadline=datetime(2026, 8, 3, 12, 0, tzinfo=timezone.utc).replace(tzinfo=None),
         )
 

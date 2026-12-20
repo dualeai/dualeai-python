@@ -4,7 +4,6 @@ import asyncio
 import json
 import secrets
 import ssl
-import weakref
 from collections.abc import AsyncIterator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
@@ -71,13 +70,25 @@ from dualeai.models.response_format import JsonSchemaResponseFormat, PredefinedR
 from dualeai.models.routing_policy import RoutingPolicy
 from dualeai.models.task_stop import TaskStopRequest
 from dualeai.response import StreamingContentEvent
+from tests.helpers.hpke_sessions import (
+    BASE,
+    REPLACEMENT_TOKEN,
+    STUB_TOKEN,
+    TENANT,
+    TOKEN,
+    FiniteSession,
+    HeldToken,
+    StreamReply,
+    accepted_submission,
+    as_connected,
+    hpke_response,
+    tokens_of,
+    with_stream_session,
+)
 
-_TOKEN = "dualeai_test_v3_token_padded_beyond_32_bytes"
-_TENANT = "tenant-test"
 _LIBRARY_ID = "018f35a8-2e90-7f2c-a6bb-9426f9c1f501"
 _DOCUMENT_ID = "018f35a8-2e90-7f2c-a6bb-9426f9c1f502"
 _UPLOAD_ID = "018f35a8-2e90-7f2c-a6bb-9426f9c1f503"
-_BASE = f"https://api.example.test/v1/hpke/tenants/{_TENANT}"
 _DATE = "2026-06-12T10:00:00Z"
 
 
@@ -111,134 +122,16 @@ def _document() -> dict[str, object]:
     }
 
 
-def _response(status: int, body: object = None) -> HPKEResponse:
-    payload = b"" if body is None else json.dumps(body).encode()
-    return HPKEResponse(
-        status=status,
-        headers=[("content-type", "application/json")],
-        body=payload,
-        url=URL(_BASE),
-        method="GET",
-    )
-
-
-@dataclass
-class _Call:
-    method: str
-    url: str
-    headers: dict[str, str]
-    params: dict[str, str] | None
-    body: object
-
-
-class _FiniteSession:
-    def __init__(self, responses: Sequence[HPKEResponse | BaseException]) -> None:
-        self.responses = list(responses)
-        self.calls: list[_Call] = []
-        self.closed = False
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *_exc: object) -> bool:
-        return False
-
-    async def request(self, method, url, *, headers=None, params=None, json=None):
-        self.calls.append(_Call(method, url, dict(headers or {}), dict(params) if params else None, json))
-        result = self.responses.pop(0)
-        if isinstance(result, BaseException):
-            raise result
-        return result
-
-
-_STUB_TOKEN = PlatformToken(
-    psk_id=b"\x11" * 64,
-    psk=b"dualeai_" + b"0" * 64,
-    valid_until=datetime(2099, 1, 1, tzinfo=timezone.utc),
-)
-"""One credential for every stubbed transport, far from its replacement bands."""
-
-
-_REPLACEMENT_TOKEN = PlatformToken(
-    psk_id=b"\x22" * 64,
-    psk=b"dualeai_" + b"1" * 64,
-    valid_until=datetime(2099, 1, 1, tzinfo=timezone.utc),
-)
-"""What the owner hands back after a service refuses the first one.
-
-A DIFFERENT IDENTIFIER, so a test can tell a re-keyed tunnel from a reused one.
-With one token the transport could skip the rebuild entirely and still pass.
-"""
-
-
-class _HeldToken:
-    """A credential owner holding one token, and a second after a refusal.
-
-    Stands in for `PlatformTokenProvider`, whose own replacement bands are
-    proved in `test_platform_token_rotation.py`. Here only the transport's
-    reaction matters: what it does when a service rejects what it presented.
-    """
-
-    def __init__(self) -> None:
-        self.refusals = 0
-
-    async def get(self) -> PlatformToken:
-        return _REPLACEMENT_TOKEN if self.refusals else _STUB_TOKEN
-
-    def invalidate(self) -> None:
-        self.refusals += 1
-
-
-@asynccontextmanager
-async def _source(*_args: object, **_kwargs: object) -> AsyncIterator[object]:
-    """Stands in for `DiscoveredEndpoint`, so connecting reaches no network."""
-    yield object()
-
-
-_TOKENS_OF: "weakref.WeakKeyDictionary[HTTPTransport, _HeldToken]" = weakref.WeakKeyDictionary()
-"""The credential owner each transport `_as_connected` opened was given, for the cases that observe it."""
-
-_OPENED: list[HTTPTransport] = []
-"""Every transport `_as_connected` opened, disconnected after each case."""
-
-
-@pytest.fixture(autouse=True)
-async def _disconnect_opened_transports() -> AsyncIterator[None]:
-    yield
-    while _OPENED:
-        await _OPENED.pop().disconnect()
-
-
-def _tokens_of(transport: HTTPTransport) -> _HeldToken:
-    return _TOKENS_OF[transport]
-
-
-async def _as_connected(transport: HTTPTransport, *, bridge: object, library: object) -> _HeldToken:
-    """Open `transport` through `connect()`, its network substitution points standing in for the peers.
-
-    `connect()` binds the first tunnel pair from the token the owner holds, so a later request reuses
-    `bridge` and `library` unless the owner hands back a different token.
-    """
-    tokens = _HeldToken()
-    sessions = [bridge, library]
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(transport_module, "make_connector", aiohttp.TCPConnector)
-        patch.setattr(transport_module, "PlatformTokenProvider", lambda *_args: tokens)
-        patch.setattr(transport_module, "DiscoveredEndpoint", _source)
-        patch.setattr(transport_module, "HPKEClientSession", lambda *_args: sessions.pop(0))
-        await transport.connect()
-    _OPENED.append(transport)
-    _TOKENS_OF[transport] = tokens
-    return tokens
+pytestmark = pytest.mark.usefixtures("disconnect_opened_transports")
 
 
 async def _with_session(
     responses: Sequence[HPKEResponse | BaseException], *, library: bool = True
-) -> tuple[HTTPTransport, _FiniteSession]:
-    transport = HTTPTransport("https://api.example.test", _TOKEN, _TENANT)
-    session = _FiniteSession(responses)
-    other = _FiniteSession([])
-    await _as_connected(
+) -> tuple[HTTPTransport, FiniteSession]:
+    transport = HTTPTransport("https://api.example.test", TOKEN, TENANT)
+    session = FiniteSession(responses)
+    other = FiniteSession([])
+    await as_connected(
         transport,
         bridge=other if library else session,
         library=session if library else other,
@@ -249,7 +142,7 @@ async def _with_session(
 @pytest.mark.unit
 def test_gateway_base_cannot_include_an_operation_path() -> None:
     with pytest.raises(ValueError, match="HTTPS Gateway base URL"):
-        HTTPTransport("https://api.example.test/hpke", _TOKEN, _TENANT)
+        HTTPTransport("https://api.example.test/hpke", TOKEN, TENANT)
 
 
 @pytest.mark.unit
@@ -263,28 +156,28 @@ async def test_public_library_routes_use_platform_token_without_api_token_header
         "parts_expires_at": _DATE,
     }
     responses = [
-        _response(201, _library()),
-        _response(200, {"libraries": [_library()]}),
-        _response(200, _library()),
-        _response(200, _library()),
-        _response(204),
-        _response(200, {"documents": [_document()], "next_cursor": None}),
-        _response(200, _document()),
-        _response(204),
-        _response(200, upload),
-        _response(
+        hpke_response(201, _library()),
+        hpke_response(200, {"libraries": [_library()]}),
+        hpke_response(200, _library()),
+        hpke_response(200, _library()),
+        hpke_response(204),
+        hpke_response(200, {"documents": [_document()], "next_cursor": None}),
+        hpke_response(200, _document()),
+        hpke_response(204),
+        hpke_response(200, upload),
+        hpke_response(
             202,
             {
                 "document_id": _DOCUMENT_ID,
                 "library_id": _LIBRARY_ID,
                 "status": "queued",
-                "location": f"/v1/hpke/tenants/{_TENANT}/{_LIBRARY_ID}/documents/{_DOCUMENT_ID}",
+                "location": f"/v1/hpke/tenants/{TENANT}/{_LIBRARY_ID}/documents/{_DOCUMENT_ID}",
             },
         ),
     ]
     transport, session = await _with_session(responses)
     sdk = DualeAISDK(
-        config=DualeAIConfig(endpoint="https://api.example.test", token=_TOKEN, tenant_id=_TENANT),
+        config=DualeAIConfig(endpoint="https://api.example.test", token=TOKEN, tenant_id=TENANT),
         transport=transport,
         auto_start=False,
     )
@@ -326,18 +219,18 @@ async def test_public_library_routes_use_platform_token_without_api_token_header
     assert fetched.id == updated.id == library_id
     assert [item.document_id for item in page.documents] == [document_id]
     assert document.document_id == document_id
-    assert receipt.location == f"/v1/hpke/tenants/{_TENANT}/{_LIBRARY_ID}/documents/{_DOCUMENT_ID}"
+    assert receipt.location == f"/v1/hpke/tenants/{TENANT}/{_LIBRARY_ID}/documents/{_DOCUMENT_ID}"
     assert [(call.method, urlsplit(call.url).path) for call in session.calls] == [
-        ("POST", f"/v1/hpke/tenants/{_TENANT}"),
-        ("GET", f"/v1/hpke/tenants/{_TENANT}"),
-        ("GET", f"/v1/hpke/tenants/{_TENANT}/{_LIBRARY_ID}"),
-        ("PATCH", f"/v1/hpke/tenants/{_TENANT}/{_LIBRARY_ID}"),
-        ("DELETE", f"/v1/hpke/tenants/{_TENANT}/{_LIBRARY_ID}"),
-        ("GET", f"/v1/hpke/tenants/{_TENANT}/{_LIBRARY_ID}/documents"),
-        ("GET", f"/v1/hpke/tenants/{_TENANT}/{_LIBRARY_ID}/documents/{_DOCUMENT_ID}"),
-        ("DELETE", f"/v1/hpke/tenants/{_TENANT}/{_LIBRARY_ID}/documents/{_DOCUMENT_ID}"),
-        ("POST", f"/v1/hpke/tenants/{_TENANT}/document-uploads"),
-        ("POST", f"/v1/hpke/tenants/{_TENANT}/{_LIBRARY_ID}/documents"),
+        ("POST", f"/v1/hpke/tenants/{TENANT}"),
+        ("GET", f"/v1/hpke/tenants/{TENANT}"),
+        ("GET", f"/v1/hpke/tenants/{TENANT}/{_LIBRARY_ID}"),
+        ("PATCH", f"/v1/hpke/tenants/{TENANT}/{_LIBRARY_ID}"),
+        ("DELETE", f"/v1/hpke/tenants/{TENANT}/{_LIBRARY_ID}"),
+        ("GET", f"/v1/hpke/tenants/{TENANT}/{_LIBRARY_ID}/documents"),
+        ("GET", f"/v1/hpke/tenants/{TENANT}/{_LIBRARY_ID}/documents/{_DOCUMENT_ID}"),
+        ("DELETE", f"/v1/hpke/tenants/{TENANT}/{_LIBRARY_ID}/documents/{_DOCUMENT_ID}"),
+        ("POST", f"/v1/hpke/tenants/{TENANT}/document-uploads"),
+        ("POST", f"/v1/hpke/tenants/{TENANT}/{_LIBRARY_ID}/documents"),
     ]
     assert all("authorization" not in {name.lower() for name in call.headers} for call in session.calls)
     assert session.calls[3].body == {"tags": {}}
@@ -362,7 +255,7 @@ async def test_complete_logical_error_and_unchecked_failures_have_distinct_mappi
     An outer 503 or an HPKE authentication failure stays an unchecked connection failure without ProblemDetails.
     """
     problem = {"title": "Denied", "status": 401, "detail": "Synthetic denial", "error_code": "DENIED"}
-    transport, _ = await _with_session([_response(401, problem)])
+    transport, _ = await _with_session([hpke_response(401, problem)])
     with pytest.raises(HTTPTransportAuthError) as raised:
         await transport.list_libraries()
     assert raised.value.problem_details is not None
@@ -380,29 +273,29 @@ async def test_complete_logical_error_and_unchecked_failures_have_distinct_mappi
     assert raised.value.problem_details is None
     assert isinstance(raised.value.__cause__, ProtocolError)
 
-    transport, _ = await _with_session([_response(410, {"title": "Deleted", "status": 410})])
+    transport, _ = await _with_session([hpke_response(410, {"title": "Deleted", "status": 410})])
     with pytest.raises(HTTPTransportResponseError):
         await transport.list_libraries()
 
 
 @pytest.mark.unit
 async def test_delete_requires_checked_204_and_empty_body() -> None:
-    transport, _ = await _with_session([_response(200, {})])
+    transport, _ = await _with_session([hpke_response(200, {})])
     with pytest.raises(HTTPTransportConnectionError, match="HTTP 200"):
         await transport.delete_library(LibraryDeleteRequest(library_id=UUID(_LIBRARY_ID)))
 
-    transport, _ = await _with_session([_response(204, {"unexpected": True})])
+    transport, _ = await _with_session([hpke_response(204, {"unexpected": True})])
     with pytest.raises(HTTPTransportConnectionError, match="contained a body"):
         await transport.delete_library(LibraryDeleteRequest(library_id=UUID(_LIBRARY_ID)))
 
-    transport, _ = await _with_session([_response(302, _library())])
+    transport, _ = await _with_session([hpke_response(302, _library())])
     with pytest.raises(HTTPTransportConnectionError, match="Unexpected logical HTTP 302"):
         await transport.get_library(LibraryGetRequest(library_id=UUID(_LIBRARY_ID)))
 
 
 @pytest.mark.unit
 async def test_library_rejects_malformed_checked_response() -> None:
-    transport, _ = await _with_session([_response(200, {"libraries": "not-a-list"})])
+    transport, _ = await _with_session([hpke_response(200, {"libraries": "not-a-list"})])
     with pytest.raises(HTTPTransportConnectionError, match="Library list response did not match schema"):
         await transport.list_libraries()
 
@@ -444,8 +337,8 @@ async def test_agent_lifecycle_and_task_stop_use_protected_finite_routes() -> No
     registration, heartbeat, deregistration = _agent_messages()
     transport, session = await _with_session(
         [
-            _response(202),
-            _response(
+            hpke_response(202),
+            hpke_response(
                 202,
                 {
                     "server_received_at": _DATE,
@@ -453,8 +346,8 @@ async def test_agent_lifecycle_and_task_stop_use_protected_finite_routes() -> No
                     "client_sent_at": _DATE,
                 },
             ),
-            _response(202),
-            _response(202, {"task_id": "task-stop-me-123456", "accepted_at": _DATE}),
+            hpke_response(202),
+            hpke_response(202, {"task_id": "task-stop-me-123456", "accepted_at": _DATE}),
         ],
         library=False,
     )
@@ -486,19 +379,19 @@ async def test_agent_lifecycle_and_task_stop_use_protected_finite_routes() -> No
 async def test_agent_lifecycle_rejects_wrong_accepted_status_and_malformed_replies() -> None:
     registration, heartbeat, deregistration = _agent_messages()
 
-    transport, _ = await _with_session([_response(200)], library=False)
+    transport, _ = await _with_session([hpke_response(200)], library=False)
     with pytest.raises(HTTPTransportConnectionError, match="accepted response returned HTTP 200"):
         await transport.register_agent_manifest(registration)
 
-    transport, _ = await _with_session([_response(202, {})], library=False)
+    transport, _ = await _with_session([hpke_response(202, {})], library=False)
     with pytest.raises(HTTPTransportConnectionError, match="accepted response contained an unexpected body"):
         await transport.deregister_agent_process(deregistration)
 
-    transport, _ = await _with_session([_response(200, {})], library=False)
+    transport, _ = await _with_session([hpke_response(200, {})], library=False)
     with pytest.raises(HTTPTransportConnectionError, match="heartbeat response returned HTTP 200"):
         await transport.send_agent_heartbeat(heartbeat)
 
-    transport, _ = await _with_session([_response(202, {})], library=False)
+    transport, _ = await _with_session([hpke_response(202, {})], library=False)
     with pytest.raises(HTTPTransportConnectionError, match="Heartbeat response did not match schema"):
         await transport.send_agent_heartbeat(heartbeat)
 
@@ -508,7 +401,7 @@ def _task_request(task_id: str = "task-synthetic-0001") -> BridgeTaskCreateReque
         type="create",
         task_id=task_id,
         routing_policy=RoutingPolicy(),
-        instruction="Synthetic action",
+        objective="Synthetic action",
         deadline=datetime(2026, 12, 31, tzinfo=timezone.utc),
     )
 
@@ -529,82 +422,7 @@ def _delta_block(event_id: str, delta: str) -> bytes:
     return f"id: {event_id}\nevent: content.delta\ndata: {data}\n\n".encode()
 
 
-class _StreamReply:
-    def __init__(self, blocks: list[bytes | BaseException], *, status: int = 200, mode: str = "sse") -> None:
-        self.blocks = blocks
-        self.status = status
-        self.mode = mode
-        self.closed = False
-
-    async def read(self) -> bytes:
-        chunks = []
-        for block in self.blocks:
-            if isinstance(block, BaseException):
-                raise block
-            chunks.append(block)
-        return b"".join(chunks)
-
-    async def iter_sse(self) -> AsyncIterator[bytes]:
-        for block in self.blocks:
-            if isinstance(block, BaseException):
-                raise block
-            yield block
-
-    async def aclose(self) -> None:
-        self.closed = True
-
-
-class _StreamContext:
-    def __init__(self, result: _StreamReply | BaseException) -> None:
-        self.result = result
-
-    async def __aenter__(self) -> _StreamReply:
-        if isinstance(self.result, BaseException):
-            raise self.result
-        return self.result
-
-    async def __aexit__(self, *_args: object) -> None:
-        if isinstance(self.result, _StreamReply):
-            await self.result.aclose()
-
-
-class _StreamSession(_FiniteSession):
-    """Answers every call, finite or streamed, from one script in call order."""
-
-    def __init__(self, results: list[HPKEResponse | _StreamReply | BaseException]) -> None:
-        super().__init__([])
-        self.results = results
-
-    async def request(self, method, url, *, headers=None, params=None, json=None):
-        self.calls.append(_Call(method, url, dict(headers or {}), dict(params) if params else None, json))
-        result = self.results.pop(0)
-        if isinstance(result, BaseException):
-            raise result
-        assert isinstance(result, HPKEResponse), "a finite request reads a finite reply"
-        return result
-
-    def stream(self, method, url, *, headers=None, json=None, timeout=None):
-        self.calls.append(_Call(method, url, dict(headers or {}), None, json))
-        result = self.results.pop(0)
-        assert not isinstance(result, HPKEResponse), "a stream reads a streamed reply"
-        return _StreamContext(result)
-
-
-async def _with_stream_session(
-    results: list[HPKEResponse | _StreamReply | BaseException],
-) -> tuple[HTTPTransport, _StreamSession]:
-    transport = HTTPTransport("https://api.example.test", _TOKEN)
-    session = _StreamSession(results)
-    await _as_connected(transport, bridge=session, library=_FiniteSession([]))
-    return transport, session
-
-
-def _accepted() -> HPKEResponse:
-    """The Platform's answer to an accepted submission: 202 with no body."""
-    return _response(202)
-
-
-def _routes(session: _FiniteSession) -> list[tuple[str, str]]:
+def _routes(session: FiniteSession) -> list[tuple[str, str]]:
     return [(call.method, urlsplit(call.url).path) for call in session.calls]
 
 
@@ -620,11 +438,11 @@ async def test_a_task_is_submitted_to_the_tasks_route_then_read_by_its_identifie
             task_id="task-route-0001",
             routing_policy=RoutingPolicy(),
             parent_task_id="parent-task-123",
-            instruction="Continue",
+            objective="Continue",
             deadline=datetime(2026, 12, 31, tzinfo=timezone.utc),
         )
     )
-    transport, session = await _with_stream_session([_accepted(), _StreamReply([_completed_block()])])
+    transport, session = await with_stream_session([accepted_submission(), StreamReply([_completed_block()])])
 
     assert [event.data.type async for event in transport.run_task(request)] == ["task.completed"]
 
@@ -657,22 +475,22 @@ async def test_acceptance_is_reported_by_the_202_before_the_stream_is_read(
     """
     monkeypatch.setattr(transport_module, "wait_exponential_jitter", lambda **_kwargs: wait_none())
     problem = {"title": "Forbidden", "status": 403, "detail": "synthetic", "error_code": "DENIED", "retryable": False}
-    scripts: dict[str, list[HPKEResponse | _StreamReply | BaseException]] = {
-        "read_streams": [_accepted(), _StreamReply([_completed_block()])],
+    scripts: dict[str, list[HPKEResponse | StreamReply | BaseException]] = {
+        "read_streams": [accepted_submission(), StreamReply([_completed_block()])],
         "read_resumes": [
-            _accepted(),
-            _StreamReply([_delta_block("2:1", "first"), TransportError("network_error", "cut")]),
-            _StreamReply([_completed_block("2:2")]),
+            accepted_submission(),
+            StreamReply([_delta_block("2:1", "first"), TransportError("network_error", "cut")]),
+            StreamReply([_completed_block("2:2")]),
         ],
         "submission_repeated": [
             TransportError("network_error", "no answer"),
-            _accepted(),
-            _StreamReply([_completed_block()]),
+            accepted_submission(),
+            StreamReply([_completed_block()]),
         ],
-        "read_refused": [_accepted(), _StreamReply([json.dumps(problem).encode()], status=403, mode="finite")],
-        "submission_refused": [_response(403, problem)],
+        "read_refused": [accepted_submission(), StreamReply([json.dumps(problem).encode()], status=403, mode="finite")],
+        "submission_refused": [hpke_response(403, problem)],
     }
-    transport, session = await _with_stream_session(scripts[answer])
+    transport, session = await with_stream_session(scripts[answer])
     seen: list[int] = []
     stream = transport.run_task(
         _task_request("task-accept-0001"), accepted_callback=lambda: seen.append(len(session.calls))
@@ -695,7 +513,7 @@ async def test_tool_results_are_submitted_then_read_after_the_triggering_event()
         task_id="task-tool-0001",
         tool_results=[BridgeToolResultSuccess(type="success", tool_call_id="call-123456789", output={"ok": True})],
     )
-    transport, session = await _with_stream_session([_accepted(), _StreamReply([_completed_block("42:4")])])
+    transport, session = await with_stream_session([accepted_submission(), StreamReply([_completed_block("42:4")])])
 
     events = [event.id async for event in transport.submit_tool_results(results, last_event_id="42:3")]
 
@@ -714,11 +532,14 @@ async def test_tool_results_are_submitted_then_read_after_the_triggering_event()
 @pytest.mark.unit
 @pytest.mark.parametrize(
     "answer",
-    [pytest.param(_response(200), id="200"), pytest.param(_response(202, {"task_id": "x"}), id="202-with-body")],
+    [
+        pytest.param(hpke_response(200), id="200"),
+        pytest.param(hpke_response(202, {"task_id": "x"}), id="202-with-body"),
+    ],
 )
 async def test_a_submission_is_accepted_only_by_an_empty_202(answer: HPKEResponse) -> None:
     """Any other success answer to the submission is a protocol error: nothing is read and nothing is accepted."""
-    transport, session = await _with_stream_session([answer])
+    transport, session = await with_stream_session([answer])
     accepted: list[str] = []
 
     with pytest.raises(HTTPTransportConnectionError):
@@ -749,11 +570,16 @@ async def test_sdk_tasks_send_a_required_policy_object(
     policy: RoutingPolicy | None, wire_policy: dict[str, object]
 ) -> None:
     """Creation and continuation send an object, retaining only the policy fields set by the caller."""
-    transport, session = await _with_stream_session(
-        [_accepted(), _StreamReply([_completed_block()]), _accepted(), _StreamReply([_completed_block()])]
+    transport, session = await with_stream_session(
+        [
+            accepted_submission(),
+            StreamReply([_completed_block()]),
+            accepted_submission(),
+            StreamReply([_completed_block()]),
+        ]
     )
     sdk = DualeAISDK(
-        config=DualeAIConfig(endpoint="https://api.example.test", token=_TOKEN, tenant_id=_TENANT),
+        config=DualeAIConfig(endpoint="https://api.example.test", token=TOKEN, tenant_id=TENANT),
         transport=transport,
         auto_start=False,
     )
@@ -778,14 +604,14 @@ async def test_task_create_fields_reach_the_hpke_session_with_wire_aliases() -> 
     request = BridgeTaskCreateRequest(
         type="create",
         task_id="task-wire-fields",
-        instruction="do it",
+        objective="do it",
         deadline=datetime(2026, 12, 31, tzinfo=timezone.utc),
         routing_policy=RoutingPolicy(target_accuracy=0.9, required_capabilities=[Capability.long_context]),
         response_format=JsonSchemaResponseFormat(json_schema={"type": "object"}),
         response_stream=True,
         attachments=[Attachment(key="attachment-key", filename="report.pdf", description="Quarterly report")],
     )
-    transport, session = await _with_stream_session([_accepted(), _StreamReply([_completed_block()])])
+    transport, session = await with_stream_session([accepted_submission(), StreamReply([_completed_block()])])
 
     assert [event.data.type async for event in transport.run_task(request)] == ["task.completed"]
 
@@ -802,33 +628,6 @@ async def test_task_create_fields_reach_the_hpke_session_with_wire_aliases() -> 
 
 
 @pytest.mark.unit
-async def test_a_continuation_submits_its_literal_child_body() -> None:
-    """The continuation body reaches the session as sent: its Task, its parent, and its non-ASCII instruction."""
-    continuation = BridgeTaskContinueRequest(
-        type="continue",
-        task_id="child-task",
-        routing_policy=RoutingPolicy(),
-        parent_task_id="parent-task-123",
-        instruction="Continue with é漢🙂",
-        response_format=PredefinedResponseFormat.json,
-        deadline=datetime(2026, 8, 3, 12, tzinfo=timezone.utc),
-    )
-    transport, session = await _with_stream_session([_accepted(), _StreamReply([_completed_block()])])
-
-    assert [event.data.type async for event in transport.run_task(continuation)] == ["task.completed"]
-
-    assert session.calls[0].body == {
-        "type": "continue",
-        "task_id": "child-task",
-        "routing_policy": {},
-        "parent_task_id": "parent-task-123",
-        "instruction": "Continue with é漢🙂",
-        "response_format": "json",
-        "deadline": "2026-08-03T12:00:00Z",
-    }
-
-
-@pytest.mark.unit
 async def test_task_rejected_finite_reply_keeps_problem_and_does_not_retry(monkeypatch) -> None:
     monkeypatch.setattr(transport_module, "wait_exponential_jitter", lambda **_kwargs: wait_none())
     problem = {
@@ -838,13 +637,13 @@ async def test_task_rejected_finite_reply_keeps_problem_and_does_not_retry(monke
         "error_code": "INVALID_CONTINUATION",
         "retryable": False,
     }
-    transport, session = await _with_stream_session([_response(422, problem)])
+    transport, session = await with_stream_session([hpke_response(422, problem)])
     continuation = BridgeTaskContinueRequest(
         type="continue",
         task_id="child-task",
         routing_policy=RoutingPolicy(),
         parent_task_id="parent-task-123",
-        instruction="Continue",
+        objective="Continue",
         deadline=datetime(2026, 8, 3, 12, tzinfo=timezone.utc),
     )
 
@@ -859,7 +658,7 @@ async def test_task_rejected_finite_reply_keeps_problem_and_does_not_retry(monke
 
 @pytest.mark.unit
 async def test_active_trace_context_reaches_protected_logical_request() -> None:
-    transport, session = await _with_stream_session([_accepted(), _StreamReply([_completed_block()])])
+    transport, session = await with_stream_session([accepted_submission(), StreamReply([_completed_block()])])
     tracer = TracerProvider().get_tracer("sdk-transport-test")
 
     with tracer.start_as_current_span("task") as span:
@@ -873,10 +672,10 @@ async def test_active_trace_context_reaches_protected_logical_request() -> None:
 @pytest.mark.unit
 async def test_task_resumes_after_nonterminal_event_and_closes_each_stream(monkeypatch) -> None:
     monkeypatch.setattr(transport_module, "wait_exponential_jitter", lambda **_kwargs: wait_none())
-    first = _StreamReply([_delta_block("5:1", "first"), TransportError("network_error", "synthetic disconnect")])
-    second = _StreamReply([_completed_block("5:2")])
-    transport, session = await _with_stream_session([_accepted(), first, second])
-    client = CloudEventsClient(DualeAIConfig(token=_TOKEN), transport=transport)
+    first = StreamReply([_delta_block("5:1", "first"), TransportError("network_error", "synthetic disconnect")])
+    second = StreamReply([_completed_block("5:2")])
+    transport, session = await with_stream_session([accepted_submission(), first, second])
+    client = CloudEventsClient(DualeAIConfig(token=TOKEN), transport=transport)
     await client.connect()
     delivered: list[StreamingContentEvent] = []
     try:
@@ -906,18 +705,18 @@ async def test_task_repeats_an_unanswered_submission_but_never_retries_tampering
 ) -> None:
     """A submission that got no answer is sent again with the same body; a tampered answer is never retried."""
     monkeypatch.setattr(transport_module, "wait_exponential_jitter", lambda **_kwargs: wait_none())
-    transport, session = await _with_stream_session(
+    transport, session = await with_stream_session(
         [
             TransportError(discovery_error, "synthetic pre-start discovery failure"),
-            _accepted(),
-            _StreamReply([_completed_block()]),
+            accepted_submission(),
+            StreamReply([_completed_block()]),
         ]
     )
     assert len([event async for event in transport.run_task(_task_request())]) == 1
     assert [call.method for call in session.calls] == ["POST", "POST", "GET"]
     assert session.calls[0].body == session.calls[1].body
 
-    transport, session = await _with_stream_session([ProtocolError("authentication_failed", "synthetic bad tag")])
+    transport, session = await with_stream_session([ProtocolError("authentication_failed", "synthetic bad tag")])
     with pytest.raises(HTTPTransportStreamError) as raised:
         _ = [event async for event in transport.run_task(_task_request())]
     assert isinstance(raised.value.__cause__, ProtocolError)
@@ -927,9 +726,9 @@ async def test_task_repeats_an_unanswered_submission_but_never_retries_tampering
 @pytest.mark.unit
 async def test_task_recovers_from_missing_end_with_the_last_delivered_cursor(monkeypatch) -> None:
     monkeypatch.setattr(transport_module, "wait_exponential_jitter", lambda **_kwargs: wait_none())
-    first = _StreamReply([_delta_block("10:1", "first"), ProtocolError("malformed_envelope", "missing END")])
-    second = _StreamReply([_completed_block("10:2")])
-    transport, session = await _with_stream_session([_accepted(), first, second])
+    first = StreamReply([_delta_block("10:1", "first"), ProtocolError("malformed_envelope", "missing END")])
+    second = StreamReply([_completed_block("10:2")])
+    transport, session = await with_stream_session([accepted_submission(), first, second])
     events = [event async for event in transport.run_task(_task_request())]
     assert [event.id for event in events] == ["10:1", "10:2"]
     assert [call.method for call in session.calls] == ["POST", "GET", "GET"]
@@ -938,9 +737,9 @@ async def test_task_recovers_from_missing_end_with_the_last_delivered_cursor(mon
 
 @pytest.mark.unit
 async def test_public_terminal_consumer_closes_live_iterator() -> None:
-    reply = _StreamReply([_completed_block(), AssertionError("read past terminal")])
-    transport, session = await _with_stream_session([_accepted(), reply])
-    client = CloudEventsClient(DualeAIConfig(token=_TOKEN), transport=transport)
+    reply = StreamReply([_completed_block(), AssertionError("read past terminal")])
+    transport, session = await with_stream_session([accepted_submission(), reply])
+    client = CloudEventsClient(DualeAIConfig(token=TOKEN), transport=transport)
     await client.connect()
     try:
         result = await client.run_task(request=_task_request("task-terminal-0001"))
@@ -955,8 +754,8 @@ async def test_public_terminal_consumer_closes_live_iterator() -> None:
 @pytest.mark.unit
 @pytest.mark.parametrize("submit_results", [False, True])
 async def test_closing_task_iterator_closes_protected_stream(submit_results: bool) -> None:
-    reply = _StreamReply([_completed_block()])
-    transport, _ = await _with_stream_session([_accepted(), reply])
+    reply = StreamReply([_completed_block()])
+    transport, _ = await with_stream_session([accepted_submission(), reply])
     stream = (
         transport.submit_tool_results(
             BridgeToolResultsRequest(
@@ -984,11 +783,11 @@ async def test_task_retries_actual_http_5xx(monkeypatch, source: str, status: in
     """The 5xx rule uses the received status, even without a problem body."""
     monkeypatch.setattr(transport_module, "wait_exponential_jitter", lambda **_kwargs: wait_none())
     rejected = (
-        HPKEResponse(status=status, headers=[], body=b"unstructured error", url=URL(_BASE), method="POST")
+        HPKEResponse(status=status, headers=[], body=b"unstructured error", url=URL(BASE), method="POST")
         if source == "logical"
         else TransportError(source, "synthetic rejection", status_code=status)
     )
-    transport, session = await _with_stream_session([rejected, _accepted(), _StreamReply([_completed_block()])])
+    transport, session = await with_stream_session([rejected, accepted_submission(), StreamReply([_completed_block()])])
     try:
         if retry:
             assert [event.data.type async for event in transport.run_task(_task_request())] == ["task.completed"]
@@ -1025,16 +824,16 @@ async def test_task_retry_flag_and_http_status_are_independent(monkeypatch, stat
     }
     if flag is not None:
         problem["retryable"] = flag
-    rejected = _StreamReply([json.dumps(problem).encode()], status=status, mode="finite")
-    transport, session = await _with_stream_session(
+    rejected = StreamReply([json.dumps(problem).encode()], status=status, mode="finite")
+    transport, session = await with_stream_session(
         [
-            _accepted(),
-            _StreamReply([_delta_block("7:1", "first"), TransportError("network_error", "cut")]),
+            accepted_submission(),
+            StreamReply([_delta_block("7:1", "first"), TransportError("network_error", "cut")]),
             rejected,
-            _StreamReply([_completed_block("7:2")]),
+            StreamReply([_completed_block("7:2")]),
         ]
     )
-    client = CloudEventsClient(DualeAIConfig(token=_TOKEN), transport=transport)
+    client = CloudEventsClient(DualeAIConfig(token=TOKEN), transport=transport)
     await client.connect()
     try:
         if retry:
@@ -1050,7 +849,7 @@ async def test_task_retry_flag_and_http_status_are_independent(monkeypatch, stat
             ["POST", "GET", "GET", "GET"] if retry else ["POST", "GET", "GET"]
         )
         assert all(call.body is None and call.headers["Last-Event-ID"] == "7:1" for call in session.calls[2:])
-        assert _tokens_of(transport).refusals == 0
+        assert tokens_of(transport).refusals == 0
     finally:
         await client.disconnect()
 
@@ -1074,7 +873,7 @@ async def test_task_classifies_network_wrappers_by_cause(monkeypatch, cause: Exc
     monkeypatch.setattr(transport_module, "wait_exponential_jitter", lambda **_kwargs: wait_none())
     failure = TransportError("network_error", "wrapped")
     failure.__cause__ = cause
-    transport, session = await _with_stream_session([failure, _accepted(), _StreamReply([_completed_block()])])
+    transport, session = await with_stream_session([failure, accepted_submission(), StreamReply([_completed_block()])])
     try:
         if retry:
             assert [event.data.type async for event in transport.run_task(_task_request())] == ["task.completed"]
@@ -1091,10 +890,10 @@ async def test_task_classifies_network_wrappers_by_cause(monkeypatch, cause: Exc
 @pytest.mark.parametrize("succeeds", [False, True])
 async def test_task_asyncio_timeout_recovers_or_reports_final_context(monkeypatch, succeeds: bool) -> None:
     monkeypatch.setattr(transport_module, "wait_exponential_jitter", lambda **_kwargs: wait_none())
-    first = _StreamReply([_delta_block("11:1", "first"), asyncio.TimeoutError()])
-    tail = [_StreamReply([_completed_block("11:2")])] if succeeds else [asyncio.TimeoutError() for _ in range(4)]
-    transport, session = await _with_stream_session([_accepted(), first, *tail])
-    client = CloudEventsClient(DualeAIConfig(token=_TOKEN), transport=transport)
+    first = StreamReply([_delta_block("11:1", "first"), asyncio.TimeoutError()])
+    tail = [StreamReply([_completed_block("11:2")])] if succeeds else [asyncio.TimeoutError() for _ in range(4)]
+    transport, session = await with_stream_session([accepted_submission(), first, *tail])
+    client = CloudEventsClient(DualeAIConfig(token=TOKEN), transport=transport)
     await client.connect()
     try:
         if succeeds:
@@ -1117,8 +916,10 @@ async def test_task_asyncio_timeout_recovers_or_reports_final_context(monkeypatc
 @pytest.mark.parametrize("has_delta", [False, True])
 async def test_task_checked_eof_resumes_without_repeating_post(monkeypatch, has_delta: bool) -> None:
     monkeypatch.setattr(transport_module, "wait_exponential_jitter", lambda **_kwargs: wait_none())
-    first = _StreamReply([_delta_block("4:1", "first")] if has_delta else [])
-    transport, session = await _with_stream_session([_accepted(), first, _StreamReply([_completed_block("4:2")])])
+    first = StreamReply([_delta_block("4:1", "first")] if has_delta else [])
+    transport, session = await with_stream_session(
+        [accepted_submission(), first, StreamReply([_completed_block("4:2")])]
+    )
     try:
         events = [event async for event in transport.run_task(_task_request())]
         assert [event.data.type for event in events] == (["content.delta"] if has_delta else []) + ["task.completed"]
@@ -1135,8 +936,8 @@ async def test_task_checked_eof_resumes_without_repeating_post(monkeypatch, has_
 async def test_task_error_context_identifies_the_operation(operation: str) -> None:
     """An HTTP 403 on a Task call raises ``DualeAIAuthError`` whose context names the operation and the Task."""
     problem = {"title": "Denied", "status": 403, "detail": "synthetic", "error_code": "DENIED", "retryable": False}
-    transport, session = await _with_stream_session([_response(403, problem)])
-    client = CloudEventsClient(DualeAIConfig(token=_TOKEN), transport=transport)
+    transport, session = await with_stream_session([hpke_response(403, problem)])
+    client = CloudEventsClient(DualeAIConfig(token=TOKEN), transport=transport)
     await client.connect()
     try:
         with pytest.raises(DualeAIAuthError) as raised:
@@ -1158,7 +959,7 @@ async def test_task_error_context_identifies_the_operation(operation: str) -> No
                         task_id="task-context",
                         routing_policy=RoutingPolicy(),
                         parent_task_id="parent-task-123",
-                        instruction="continue",
+                        objective="continue",
                         deadline=_task_request().deadline,
                     )
                 )
@@ -1189,10 +990,10 @@ async def test_tool_results_repeat_the_submission_until_its_202_then_read_from_t
     if established:
         failure = TransportError("network_error", "response body interrupted")
         failure.__cause__ = aiohttp.ClientPayloadError("response body interrupted")
-        script: list[HPKEResponse | _StreamReply | BaseException] = [_accepted(), _StreamReply([failure])]
+        script: list[HPKEResponse | StreamReply | BaseException] = [accepted_submission(), StreamReply([failure])]
     else:
-        script = [TransportError("outer_status", "unavailable", status_code=503), _accepted()]
-    transport, session = await _with_stream_session([*script, _StreamReply([_completed_block("8:2")])])
+        script = [TransportError("outer_status", "unavailable", status_code=503), accepted_submission()]
+    transport, session = await with_stream_session([*script, StreamReply([_completed_block("8:2")])])
     results = BridgeToolResultsRequest(
         type="tool_results",
         task_id="task-tool-0001",
@@ -1217,17 +1018,17 @@ async def test_tool_results_repeat_the_submission_until_its_202_then_read_from_t
 @pytest.mark.parametrize("fifth_succeeds", [False, True])
 async def test_task_mixed_budget_counts_renewal_without_an_http_request(monkeypatch, fifth_succeeds: bool) -> None:
     monkeypatch.setattr(transport_module, "wait_exponential_jitter", lambda **_kwargs: wait_none())
-    first = _StreamReply([_delta_block("9:1", "first"), TransportError("network_error", "cut")])
+    first = StreamReply([_delta_block("9:1", "first"), TransportError("network_error", "cut")])
     problem = {"title": "Busy", "detail": "synthetic", "status": 418, "retryable": True, "error_code": "BUSY"}
-    final = _StreamReply([_completed_block("9:2")]) if fifth_succeeds else asyncio.TimeoutError()
-    transport, session = await _with_stream_session(
+    final = StreamReply([_completed_block("9:2")]) if fifth_succeeds else asyncio.TimeoutError()
+    transport, session = await with_stream_session(
         [
-            _accepted(),
+            accepted_submission(),
             first,
             TransportError("outer_status", "unavailable", status_code=503),
-            _StreamReply([json.dumps(problem).encode()], status=418, mode="finite"),
+            StreamReply([json.dumps(problem).encode()], status=418, mode="finite"),
             final,
-            _StreamReply([_completed_block("9:2")]),
+            StreamReply([_completed_block("9:2")]),
         ]
     )
     acquisitions = 0
@@ -1237,9 +1038,9 @@ async def test_task_mixed_budget_counts_renewal_without_an_http_request(monkeypa
         acquisitions += 1
         if acquisitions == 2:
             raise PlatformTokenIssueError(503, None)
-        return _STUB_TOKEN
+        return STUB_TOKEN
 
-    monkeypatch.setattr(_tokens_of(transport), "get", renew)
+    monkeypatch.setattr(tokens_of(transport), "get", renew)
     try:
         if fifth_succeeds:
             assert [event.id async for event in transport.run_task(_task_request())] == ["9:1", "9:2"]
@@ -1260,18 +1061,18 @@ async def test_task_exhaustion_reports_the_last_failure(monkeypatch: pytest.Monk
     monkeypatch.setattr(transport_module, "wait_exponential_jitter", lambda **_kwargs: wait_none())
     problem = {"title": "Busy", "status": 503, "detail": "synthetic", "error_code": "BUSY", "retryable": False}
     failures = [
-        _StreamReply([])
+        StreamReply([])
         if fault == "eof"
-        else _StreamReply([json.dumps(problem).encode()], status=503, mode="finite")
+        else StreamReply([json.dumps(problem).encode()], status=503, mode="finite")
         if fault == "logical"
         else TransportError(fault, "unavailable", status_code=503)
         for _ in range(4)
     ]
-    first = _StreamReply([_delta_block("12:1", "first"), TransportError("network_error", "lost")])
-    transport, session = await _with_stream_session(
-        [_accepted(), first, *failures, _StreamReply([_completed_block("12:2")])]
+    first = StreamReply([_delta_block("12:1", "first"), TransportError("network_error", "lost")])
+    transport, session = await with_stream_session(
+        [accepted_submission(), first, *failures, StreamReply([_completed_block("12:2")])]
     )
-    client = CloudEventsClient(DualeAIConfig(token=_TOKEN), transport=transport)
+    client = CloudEventsClient(DualeAIConfig(token=TOKEN), transport=transport)
     await client.connect()
     try:
         with pytest.raises(DualeAIConnectionError) as raised:
@@ -1306,11 +1107,11 @@ async def test_task_exhaustion_reports_the_last_failure(monkeypatch: pytest.Monk
 )
 async def test_task_renewal_classifies_its_original_cause(monkeypatch, failure: Exception, retry: bool) -> None:
     monkeypatch.setattr(transport_module, "wait_exponential_jitter", lambda **_kwargs: wait_none())
-    transport, session = await _with_stream_session(
+    transport, session = await with_stream_session(
         [
-            _accepted(),
-            _StreamReply([_delta_block("6:1", "first"), TransportError("network_error", "lost")]),
-            _StreamReply([_completed_block("6:2")]),
+            accepted_submission(),
+            StreamReply([_delta_block("6:1", "first"), TransportError("network_error", "lost")]),
+            StreamReply([_completed_block("6:2")]),
         ]
     )
     acquisitions = 0
@@ -1320,9 +1121,9 @@ async def test_task_renewal_classifies_its_original_cause(monkeypatch, failure: 
         acquisitions += 1
         if acquisitions == 2:
             raise failure
-        return _STUB_TOKEN
+        return STUB_TOKEN
 
-    monkeypatch.setattr(_tokens_of(transport), "get", renew)
+    monkeypatch.setattr(tokens_of(transport), "get", renew)
     try:
         if retry:
             assert [event.id async for event in transport.run_task(_task_request())] == ["6:1", "6:2"]
@@ -1347,7 +1148,7 @@ async def test_task_terminal_does_not_read_or_retry_past_the_result(terminal: st
         **(
             {"result": {"completion": "done", "validated_data": None}}
             if terminal == "task.completed"
-            else {"reason": "requested"}
+            else {"cause": "stop_request", "reason": "requested"}
             if terminal == "task.stopped"
             else {
                 "data": {
@@ -1362,8 +1163,8 @@ async def test_task_terminal_does_not_read_or_retry_past_the_result(terminal: st
     }
     data = json.dumps(payload)
     block = f"id: 13:1\nevent: {terminal}\ndata: {data}\n\n".encode()
-    reply = _StreamReply([block, AssertionError("read past terminal")])
-    transport, session = await _with_stream_session([_accepted(), reply])
+    reply = StreamReply([block, AssertionError("read past terminal")])
+    transport, session = await with_stream_session([accepted_submission(), reply])
     try:
         assert [event.data.type async for event in transport.run_task(_task_request())] == [terminal]
         assert reply.closed
@@ -1382,8 +1183,8 @@ async def test_task_cancellation_during_backoff_closes_the_stream(monkeypatch: p
 
     retrying = transport_module.AsyncRetrying
     monkeypatch.setattr(transport_module, "AsyncRetrying", lambda **kwargs: retrying(sleep=sleep, **kwargs))
-    reply = _StreamReply([_delta_block("14:1", "first"), TransportError("network_error", "lost")])
-    transport, session = await _with_stream_session([_accepted(), reply])
+    reply = StreamReply([_delta_block("14:1", "first"), TransportError("network_error", "lost")])
+    transport, session = await with_stream_session([accepted_submission(), reply])
     stream = transport.run_task(_task_request())
     try:
         assert (await anext(stream)).id == "14:1"
@@ -1431,7 +1232,7 @@ async def test_real_tls_task_recovery(  # noqa: PLR0915 - one local peer exercis
     client_ssl = ssl.create_default_context()
     ca.configure_trust(client_ssl)
     monkeypatch.setattr(transport_module, "make_connector", lambda: aiohttp.TCPConnector(ssl=client_ssl))
-    monkeypatch.setattr(transport_module, "PlatformTokenProvider", lambda *_args: _HeldToken())
+    monkeypatch.setattr(transport_module, "PlatformTokenProvider", lambda *_args: HeldToken())
     monkeypatch.setattr(transport_module, "wait_exponential_jitter", lambda **_kwargs: wait_none())
     calls: list[tuple[str, str, dict[str, str], bytes]] = []
     discoveries = 0
@@ -1448,7 +1249,7 @@ async def test_real_tls_task_recovery(  # noqa: PLR0915 - one local peer exercis
         raw = await request.read()
         length = server.stream_start_length(raw)
         assert length is not None
-        opened = server.preparse_stream(raw[:length]).authenticate(_STUB_TOKEN.psk).admit(accepted=True)
+        opened = server.preparse_stream(raw[:length]).authenticate(STUB_TOKEN.psk).admit(accepted=True)
         try:
             offset, body = length, bytearray()
             while offset < len(raw):
@@ -1521,7 +1322,7 @@ async def test_real_tls_task_recovery(  # noqa: PLR0915 - one local peer exercis
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0, ssl_context=server_ssl)
     await site.start()
-    config = DualeAIConfig(endpoint=f"https://localhost:{runner.addresses[0][1]}", token=_TOKEN)
+    config = DualeAIConfig(endpoint=f"https://localhost:{runner.addresses[0][1]}", token=TOKEN)
     client = CloudEventsClient(config)
     delivered: list[StreamingContentEvent] = []
     try:
@@ -1678,7 +1479,7 @@ async def test_real_v3_tls_boundary_reuses_discovery_per_service(  # noqa: PLR09
         """
         nonlocal issued_psk_id, client_public_hex
         body = await request.json()
-        assert request.headers["Authorization"] == f"Bearer {_TOKEN}"
+        assert request.headers["Authorization"] == f"Bearer {TOKEN}"
         client_public_hex = body["client_public_key"]
         issued_psk_id = secrets.token_bytes(64)
         return web.json_response(
@@ -1686,7 +1487,7 @@ async def test_real_v3_tls_boundary_reuses_discovery_per_service(  # noqa: PLR09
                 "psk_id": issued_psk_id.hex(),
                 "issuer_public_key": issuance_public_hex,
                 "identity": "agent:test-agent",
-                "tenant_id": _TENANT,
+                "tenant_id": TENANT,
                 "assurance_level": "aal2",
                 "valid_until": "2099-01-01T00:00:00Z",
             },
@@ -1721,7 +1522,7 @@ async def test_real_v3_tls_boundary_reuses_discovery_per_service(  # noqa: PLR09
     monkeypatch.setattr(transport_module, "DiscoveredEndpoint", local_source)
     monkeypatch.setattr(transport_module, "make_connector", one_pool)
     sdk = DualeAISDK(
-        config=DualeAIConfig(endpoint=f"https://localhost:{port}", token=_TOKEN, tenant_id=_TENANT),
+        config=DualeAIConfig(endpoint=f"https://localhost:{port}", token=TOKEN, tenant_id=TENANT),
         auto_start=False,
     )
     try:
@@ -1762,8 +1563,8 @@ async def test_real_v3_tls_boundary_reuses_discovery_per_service(  # noqa: PLR09
         ("POST", "/http-bridge/v1/hpke"),
     ]
     assert [item[:2] for item in observed] == [
-        ("GET", f"/v1/hpke/tenants/{_TENANT}"),
-        ("GET", f"/v1/hpke/tenants/{_TENANT}"),
+        ("GET", f"/v1/hpke/tenants/{TENANT}"),
+        ("GET", f"/v1/hpke/tenants/{TENANT}"),
         ("POST", "/v1/hpke/tasks"),
         ("GET", "/v1/hpke/tasks/task-tls-0001"),
         ("POST", "/v1/hpke/tasks/task-stop-me-123456/stop"),
@@ -1772,9 +1573,123 @@ async def test_real_v3_tls_boundary_reuses_discovery_per_service(  # noqa: PLR09
     assert observed[3][2]["accept"] == "text/event-stream"
     assert all(observed[index][2]["traceparent"].split("-")[1] == f"{trace_id:032x}" for index in (2, 3))
     submitted = json.loads(observed[2][3])
-    assert (submitted["task_id"], submitted["instruction"]) == ("task-tls-0001", "Synthetic action")
+    assert (submitted["task_id"], submitted["objective"]) == ("task-tls-0001", "Synthetic action")
     assert all("authorization" not in {name.lower() for name in headers} for headers in outer_headers)
     assert all("traceparent" not in {name.lower() for name in headers} for headers in outer_headers)
+
+
+@pytest.mark.integration
+async def test_next_sends_its_literal_child_body_to_the_tls_peer(  # noqa: PLR0915 - the statements are one loopback TLS and hpke peer and the exchange it serves
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A continuation reaches a loopback TLS and hpke peer as its literal body.
+
+    The peer issues the platform token, decrypts each Task submission, and completes each Task. The second
+    submission carries the child's Task, parent, non-ASCII objective, deadline, response format and priority,
+    and nothing else.
+    """
+    keypair = generate_key_pair()
+    recipient_id = b"synthetic-key-1"
+    server = Server(keypair.private_key, recipient_id)
+    issuance_private = X25519PrivateKey.from_private_bytes(bytes.fromhex("02" * 32))
+    issuance_public_hex = issuance_private.public_key().public_bytes_raw().hex()
+    client_public_hex = ""
+    ca = trustme.CA()
+    server_ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ca.issue_cert("localhost").configure_cert(server_ssl)
+    client_ssl = ssl.create_default_context()
+    ca.configure_trust(client_ssl)
+    submitted: list[bytes] = []
+
+    async def endpoint(request: web.Request) -> web.Response:
+        if request.method == "GET":
+            return web.Response(
+                body=encode_key_record(recipient_id, server.public_key, 60), content_type=KEY_MEDIA_TYPE
+            )
+        raw = await request.read()
+        start_length = server.stream_start_length(raw)
+        assert start_length is not None
+        preparsed = server.preparse_stream(raw[:start_length])
+        opened = preparsed.authenticate(derive_psk(issuance_private, client_public_hex).encode()).admit(accepted=True)
+        try:
+            offset, clear_body = start_length, bytearray()
+            while offset < len(raw):
+                consumed, record = opened.feed(raw, offset)
+                assert consumed > 0
+                offset += consumed
+                if record is not None and record[0] == "data":
+                    clear_body.extend(record[1])
+            right = opened.finish_eof()
+            try:
+                if opened.head.method.value == "POST":
+                    submitted.append(bytes(clear_body))
+                    envelope = right.protect_response(Response(202, (), b""))
+                    return web.Response(body=envelope, content_type=RESPONSE_MEDIA_TYPE)
+                sealer, start = right.into_sealer(200, (Header("content-type", "text/event-stream"),))
+                try:
+                    wire = bytes(start) + sealer.seal_sse_block(_completed_block()) + sealer.finish()
+                    return web.Response(body=wire, content_type=RESPONSE_MEDIA_TYPE)
+                finally:
+                    sealer.close()
+            finally:
+                right.close()
+        finally:
+            opened.close()
+
+    async def platform_token(request: web.Request) -> web.Response:
+        nonlocal client_public_hex
+        client_public_hex = (await request.json())["client_public_key"]
+        return web.json_response(
+            {
+                "psk_id": secrets.token_bytes(64).hex(),
+                "issuer_public_key": issuance_public_hex,
+                "identity": "agent:test-agent",
+                "tenant_id": TENANT,
+                "assurance_level": "aal2",
+                "valid_until": "2099-01-01T00:00:00Z",
+            },
+            status=201,
+        )
+
+    app = web.Application()
+    app.router.add_route("POST", "/profile/v1/raw/platform-token", platform_token)
+    app.router.add_route("*", "/http-bridge/v1/hpke", endpoint)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0, ssl_context=server_ssl)
+    await site.start()
+    monkeypatch.setattr(transport_module, "make_connector", lambda: aiohttp.TCPConnector(ssl=client_ssl))
+    sdk = DualeAISDK(
+        config=DualeAIConfig(endpoint=f"https://localhost:{runner.addresses[0][1]}", token=TOKEN, tenant_id=TENANT),
+        auto_start=False,
+    )
+    try:
+        parent = await sdk.submit_task("Start the task", capabilities=[], task_id="parent-task-123")
+        child = await parent.next(
+            "Continue with é漢🙂",
+            task_id="child-task",
+            deadline=datetime(2026, 8, 3, 12, tzinfo=timezone.utc),
+            response_format=PredefinedResponseFormat.json,
+        )
+        await child.task
+    finally:
+        try:
+            await sdk.cleanup()
+        finally:
+            await runner.cleanup()
+            server.close()
+
+    [_, continuation] = submitted
+    assert json.loads(continuation) == {
+        "type": "continue",
+        "task_id": "child-task",
+        "priority": "standard",
+        "parent_task_id": "parent-task-123",
+        "objective": "Continue with é漢🙂",
+        "routing_policy": {},
+        "response_format": "json",
+        "deadline": "2026-08-03T12:00:00Z",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1796,7 +1711,7 @@ async def _refusing_transport(
     monkeypatch: pytest.MonkeyPatch,
     first: Sequence[HPKEResponse | BaseException],
     replacement: Sequence[HPKEResponse | BaseException] = (),
-) -> tuple[HTTPTransport, _FiniteSession, _FiniteSession, _HeldToken, list[bytes]]:
+) -> tuple[HTTPTransport, FiniteSession, FiniteSession, HeldToken, list[bytes]]:
     """A connected transport whose tunnels can actually be rebuilt.
 
     A refused credential re-keys the tunnels, because `HPKEClientSession` binds
@@ -1805,15 +1720,15 @@ async def _refusing_transport(
     identifier each rebuild was given, which is how a re-keyed tunnel is told
     apart from a reused one.
     """
-    transport = HTTPTransport("https://api.example.test", _TOKEN, _TENANT)
-    live = _FiniteSession(first)
-    rebuilt = _FiniteSession(replacement)
-    tokens = await _as_connected(transport, bridge=_FiniteSession([]), library=live)
+    transport = HTTPTransport("https://api.example.test", TOKEN, TENANT)
+    live = FiniteSession(first)
+    rebuilt = FiniteSession(replacement)
+    tokens = await as_connected(transport, bridge=FiniteSession([]), library=live)
 
     keyed_with: list[bytes] = []
-    queue = [_FiniteSession([]), rebuilt]
+    queue = [FiniteSession([]), rebuilt]
 
-    def _rebuild(_source: object, _psk: bytes, psk_id: bytes) -> _FiniteSession:
+    def _rebuild(_source: object, _psk: bytes, psk_id: bytes) -> FiniteSession:
         keyed_with.append(psk_id)
         return queue.pop(0)
 
@@ -1835,7 +1750,7 @@ async def test_a_refused_credential_is_replaced_and_the_call_completes(
     transport, live, rebuilt, tokens, keyed_with = await _refusing_transport(
         monkeypatch,
         [_refused_credential()],
-        [_response(200, {"libraries": []})],
+        [hpke_response(200, {"libraries": []})],
     )
 
     result = await transport.list_libraries()
@@ -1846,7 +1761,7 @@ async def test_a_refused_credential_is_replaced_and_the_call_completes(
     assert len(rebuilt.calls) == 1, "the request was not replayed on the new tunnel"
     # BOTH tunnels re-keyed, and on the replacement. Leaving the Bridge on the
     # withdrawn credential would move the failure to the next Task instead.
-    assert keyed_with == [_REPLACEMENT_TOKEN.psk_id, _REPLACEMENT_TOKEN.psk_id]
+    assert keyed_with == [REPLACEMENT_TOKEN.psk_id, REPLACEMENT_TOKEN.psk_id]
 
 
 @pytest.mark.unit
@@ -1925,7 +1840,7 @@ class _SwitchableTokens:
 
     def invalidate(self) -> None:
         """Part of the owner interface `_refuse_held_token` calls; no case here refuses."""
-        self.current = _REPLACEMENT_TOKEN
+        self.current = REPLACEMENT_TOKEN
 
 
 @asynccontextmanager
@@ -1939,7 +1854,7 @@ async def _real_tunnels(
     the point — the credential whose residency is under test is the one
     `hpke_http` binds at construction, not one a stub could pretend to hold.
     """
-    transport = HTTPTransport("https://api.example.test", _TOKEN, _TENANT)
+    transport = HTTPTransport("https://api.example.test", TOKEN, TENANT)
     tokens = _SwitchableTokens(token)
     sessions: list[HPKEClientSession] = []
 
@@ -1959,14 +1874,14 @@ async def _real_tunnels(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("token", [_EXPIRED_TOKEN, _STUB_TOKEN])
+@pytest.mark.parametrize("token", [_EXPIRED_TOKEN, STUB_TOKEN])
 async def test_idle_retired_tunnels_close_at_replacement(token: PlatformToken) -> None:
     """A replaced client with no active response has no remaining lifetime."""
     async with _real_tunnels(token) as (transport, tokens, sessions):
         retired = list(sessions)
         assert len(retired) == 2
 
-        tokens.current = _REPLACEMENT_TOKEN
+        tokens.current = REPLACEMENT_TOKEN
         # Kept private: every request runs `_bind_tunnels` first, and a request would need the network.
         await transport._bind_tunnels()
 
@@ -2003,7 +1918,7 @@ async def lifetime_endpoint(  # noqa: PLR0915  # One loopback TLS owner includes
     ca.issue_cert("localhost").configure_cert(server_ssl)
     client_ssl = ssl.create_default_context()
     ca.configure_trust(client_ssl)
-    tokens = _SwitchableTokens(_STUB_TOKEN)
+    tokens = _SwitchableTokens(STUB_TOKEN)
     sessions: list[HPKEClientSession] = []
 
     def client(source: DiscoveredEndpoint, psk: bytes, psk_id: bytes) -> HPKEClientSession:
@@ -2024,7 +1939,7 @@ async def lifetime_endpoint(  # noqa: PLR0915  # One loopback TLS owner includes
         length = server.stream_start_length(raw)
         assert length is not None
         preparsed = server.preparse_stream(raw[:length])
-        token = _STUB_TOKEN if preparsed.psk_id == _STUB_TOKEN.psk_id else _REPLACEMENT_TOKEN
+        token = STUB_TOKEN if preparsed.psk_id == STUB_TOKEN.psk_id else REPLACEMENT_TOKEN
         opened = preparsed.authenticate(token.psk).admit(accepted=True)
         try:
             offset = length
@@ -2075,7 +1990,7 @@ async def lifetime_endpoint(  # noqa: PLR0915  # One loopback TLS owner includes
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0, ssl_context=server_ssl)
     await site.start()
-    transport = HTTPTransport(f"https://localhost:{runner.addresses[0][1]}", _TOKEN, _TENANT)
+    transport = HTTPTransport(f"https://localhost:{runner.addresses[0][1]}", TOKEN, TENANT)
     harness = _LifetimeEndpoint(transport, tokens, sessions)
     try:
         await transport.connect()
@@ -2109,7 +2024,7 @@ async def test_retired_tunnels_keep_admitted_streams_until_the_last_response_fin
             assert (await anext(stream)).id == "1:1"
             assert (await anext(other)).id == "1:1"
             retired = list(harness.sessions)
-            harness.tokens.current = _REPLACEMENT_TOKEN._replace(valid_until=datetime(2100, 1, 1, tzinfo=timezone.utc))
+            harness.tokens.current = REPLACEMENT_TOKEN._replace(valid_until=datetime(2100, 1, 1, tzinfo=timezone.utc))
             assert (await harness.transport.list_libraries()).libraries == []
             clock.move_to("2099-01-01T00:00:01Z")
             assert (await harness.transport.list_libraries()).libraries == []
@@ -2151,7 +2066,7 @@ async def test_retired_tunnels_close_after_a_pending_finite_request_settles(
     try:
         await asyncio.wait_for(response.started.wait(), timeout=5)
         retired = list(harness.sessions)
-        harness.tokens.current = _REPLACEMENT_TOKEN
+        harness.tokens.current = REPLACEMENT_TOKEN
         assert (await harness.transport.list_libraries()).libraries == []
         assert [session.closed for session in retired] == [False, False]
         if cancel:
@@ -2217,10 +2132,10 @@ async def _rebuilding_transport(
     monkeypatch: pytest.MonkeyPatch,
     library: object,
     rebuilds: list[object],
-) -> tuple[HTTPTransport, list[bytes], _HeldToken]:
+) -> tuple[HTTPTransport, list[bytes], HeldToken]:
     """A connected transport that hands out `rebuilds` as its tunnels are re-keyed."""
-    transport = HTTPTransport("https://api.example.test", _TOKEN, _TENANT)
-    tokens = await _as_connected(transport, bridge=_FiniteSession([]), library=library)
+    transport = HTTPTransport("https://api.example.test", TOKEN, TENANT)
+    tokens = await as_connected(transport, bridge=FiniteSession([]), library=library)
 
     keyed_with: list[bytes] = []
     queue = list(rebuilds)
@@ -2252,7 +2167,7 @@ async def test_a_repeated_non_credential_400_does_not_mint_a_token_per_request(
     transport, keyed_with, tokens = await _rebuilding_transport(
         monkeypatch,
         _RefusingSession(),
-        [_FiniteSession([]), _RefusingSession(), _FiniteSession([]), _RefusingSession()],
+        [FiniteSession([]), _RefusingSession(), FiniteSession([]), _RefusingSession()],
     )
 
     # The refusal policy permits one replacement per minute. Use elapsed times
@@ -2263,7 +2178,7 @@ async def test_a_repeated_non_credential_400_does_not_mint_a_token_per_request(
             await transport.list_libraries()
 
         assert tokens.refusals == 1, f"the ambiguous 400 minted another platform token after {elapsed}s"
-        assert keyed_with == [_REPLACEMENT_TOKEN.psk_id] * 2, "the tunnels were rebuilt more than once"
+        assert keyed_with == [REPLACEMENT_TOKEN.psk_id] * 2, "the tunnels were rebuilt more than once"
 
     # A FLOOR, NOT A LATCH. A credential genuinely withdrawn later must still be
     # replaced, so the next refusal past the floor reissues exactly once more.
@@ -2290,14 +2205,14 @@ async def test_a_burst_refused_on_one_withdrawn_token_finishes_on_one_replacemen
     transport, keyed_with, tokens = await _rebuilding_transport(
         monkeypatch,
         _RefusingSession(arrivals=8),
-        [_FiniteSession([]), _FiniteSession([_response(200, {"libraries": []})] * 8)],
+        [FiniteSession([]), FiniteSession([hpke_response(200, {"libraries": []})] * 8)],
     )
 
     results = await asyncio.gather(*(transport.list_libraries() for _ in range(8)))
 
     assert [result.libraries for result in results] == [[]] * 8
     assert tokens.refusals == 1, "a burst on one withdrawn token asked for more than one replacement"
-    assert keyed_with == [_REPLACEMENT_TOKEN.psk_id] * 2
+    assert keyed_with == [REPLACEMENT_TOKEN.psk_id] * 2
 
 
 # ---------------------------------------------------------------------------
@@ -2317,11 +2232,11 @@ async def test_a_finite_request_survives_one_expired_discovery_lease() -> None:
     service's own HPKE key, which has nothing to do with the token we hold.
     """
     expired = TransportError("discovery_expired", "key lifetime ended before protected POST")
-    transport, session = await _with_session([expired, _response(200, {"libraries": []})])
+    transport, session = await _with_session([expired, hpke_response(200, {"libraries": []})])
 
     assert (await transport.list_libraries()).libraries == []
     assert [call.method for call in session.calls] == ["GET", "GET"]
-    assert _tokens_of(transport).refusals == 0, "an expired lease was mistaken for a refused credential"
+    assert tokens_of(transport).refusals == 0, "an expired lease was mistaken for a refused credential"
 
     # One further attempt, not a loop: a lease that keeps ending reaches the caller.
     transport, session = await _with_session([expired, expired, expired])

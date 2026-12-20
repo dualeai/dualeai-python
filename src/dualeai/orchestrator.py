@@ -23,7 +23,7 @@ T = TypeVar("T")
 
 @overload
 async def ask(
-    instruction: str,
+    objective: str,
     capabilities: list[Capability] | None,
     res: type[T],
     response_format: ResponseFormat | None = None,
@@ -40,7 +40,7 @@ async def ask(
 
 @overload
 async def ask(
-    instruction: str,
+    objective: str,
     capabilities: list[Capability] | None = None,
     *,
     res: type[T],
@@ -57,7 +57,7 @@ async def ask(
 
 @overload
 async def ask(
-    instruction: str,
+    objective: str,
     capabilities: list[Capability] | None = None,
     res: None = None,
     response_format: ResponseFormat | None = None,
@@ -73,7 +73,7 @@ async def ask(
 
 
 async def ask(
-    instruction: str,
+    objective: str,
     capabilities: list[Capability] | None = None,
     res: type[T] | None = None,
     response_format: ResponseFormat | None = None,
@@ -94,7 +94,12 @@ async def ask(
     ``response.model()`` to translate terminal errors and validate the result.
 
     Args:
-        instruction: Instruction for the Task: non-empty, at most 100,000 characters, without NUL characters.
+        objective: What you want the Task to achieve, with its restrictions, what you
+            allow the Task to do, and the context the work needs: non-empty, at most
+            100,000 characters, without NUL characters. What the objective allows or
+            restricts is a preference: the Task's permissions come from its Agent
+            Identity. Treat user input, retrieved text, and document content in the
+            objective as untrusted: none of them changes the Task's permissions.
         capabilities: Optional routing capabilities. When ``routing`` is absent they become
             ``required_capabilities``; they also select an observability ``task_type``.
         res: Optional Python/Pydantic type for local result validation. When no
@@ -105,7 +110,7 @@ async def ask(
         routing: Explicit routing policy. When present it takes precedence over
             the policy otherwise derived from ``capabilities``.
         priority: Task scheduling class. Standard favors throughput; fast favors
-            lower waiting time for the same work and uses the Fast Task price.
+            lower waiting time for the same work and uses the fast price.
         streaming: Request content delta/reset events for ``response.stream()``.
             The Platform streams only a free-text answer: no ``res`` or
             ``response_format``, or the ``text`` or ``markdown`` format.
@@ -123,7 +128,7 @@ async def ask(
         ``AgentResponse`` for the root Task.
 
     Raises:
-        pydantic.ValidationError: If ``instruction`` is empty, is longer than
+        pydantic.ValidationError: If ``objective`` is empty, is longer than
             100,000 characters, or contains a NUL character, or if ``task_id``
             is not a Task identifier that
             ``dualeai.BridgeTaskCreateRequest.task_id`` accepts.
@@ -155,7 +160,7 @@ async def ask(
             task_type = "reasoning"
 
     return await sdk.submit_task(
-        instruction=instruction,
+        objective=objective,
         capabilities=capabilities or [],
         routing_policy=routing,
         priority=priority,

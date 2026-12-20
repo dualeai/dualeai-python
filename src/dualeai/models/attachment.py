@@ -16,10 +16,11 @@ class Attachment(BaseModel):
     key: Annotated[
         StrictStr,
         Field(
-            description="Correlation key, chosen by the developer or the SDK, that links this Task attachment to its upload receipt."
+            description="Key that links this Task attachment to its upload receipt. The developer or the SDK chooses it."
         ),
     ]
     filename: Annotated[StrictStr, Field(description="Original filename.")]
     description: Annotated[
-        Annotated[StrictStr, Field(max_length=500)], Field(description="Model-facing description of the attachment.")
+        Annotated[StrictStr, Field(max_length=500)],
+        Field(description="Description of the attachment that the model reads."),
     ]

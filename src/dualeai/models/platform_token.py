@@ -83,7 +83,7 @@ PlatformToken = TypeAliasType(
         _PortableJsonValue,
         Field(
             title="PlatformToken",
-            description="Issuance of the platform token and the values that travel with it. The caller derives the token secret instead of receiving it.",
+            description="Issuance of a platform token, and the values that come with it. The caller derives the token's pre-shared key instead of receiving it.",
         ),
     ],
 )
@@ -126,19 +126,19 @@ class AssuranceLevel(str, Enum):
 
 
 class PlatformTokenIssueRequest(BaseModel):
-    """Ask for a platform token. A Human Identity identifies with an identity-provider access token; an Agent Identity identifies with its API token. The caller supplies the public half of a new ephemeral key pair."""
+    """Requests a platform token. A Human Identity identifies itself with an identity-provider access token. An Agent Identity identifies itself with its API token. The caller supplies the public half of a new ephemeral key pair."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     tenant_id: Annotated[
         Union[tenant_id_module.TenantId, None],
         Field(
-            description="The tenant this token acts within. Required for a Human Identity, which can hold several tenant memberships. Optional for an Agent Identity, whose API token already identifies its single tenant. An explicit tenant must match that token's tenant."
+            description="Tenant that this token acts within. A Human Identity must send it, because it can hold several tenant memberships. An Agent Identity can omit it, because its API token already identifies its single tenant. When an Agent Identity sends a tenant, it must match that token's tenant."
         ),
     ] = None
     client_public_key: Annotated[
         Annotated[StrictStr, Field(pattern="^[0-9a-f]{64}$")],
         Field(
-            description="The caller's ephemeral X25519 public key, 32 bytes as 64 lowercase hex characters. A fresh pair per issuance: reusing one makes two tokens share a pre-shared key."
+            description="Caller's ephemeral X25519 public key, 32 bytes as 64 lowercase hex characters. Use a fresh key pair for each issuance: reusing one makes two tokens share a pre-shared key."
         ),
     ]
 
@@ -155,29 +155,29 @@ PlatformTokenKeyIdentifier = TypeAliasType(
 
 
 class PlatformTokenIssueResponse(BaseModel):
-    """An issued platform token. The caller derives the token's pre-shared key from `issuer_public_key` and its own ephemeral private key, then sends `psk_id` with that key on each request."""
+    """Issued platform token. The caller derives the token's pre-shared key from `issuer_public_key` and its own ephemeral private key. Then it sends `psk_id` with that key on each request."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     psk_id: PlatformTokenKeyIdentifier
     issuer_public_key: Annotated[
         Annotated[StrictStr, Field(pattern="^[0-9a-f]{64}$")],
         Field(
-            description="The issuance public key, 32 bytes as 64 lowercase hex characters. The caller completes the exchange with this and its own ephemeral private key."
+            description="Public key of this issuance, 32 bytes as 64 lowercase hex characters. The caller completes the key exchange with this key and its own ephemeral private key."
         ),
     ]
     identity: Annotated[
         StrictStr,
         Field(
-            description="The canonical subject this token acts as, resolved at issuance: 'user:{user_id}' or 'agent:{agent_id}'. It never holds an identity-provider alias."
+            description="Canonical subject that this token acts as, resolved at issuance: 'user:{user_id}' or 'agent:{agent_id}'. It never holds an identity-provider alias."
         ),
     ]
     tenant_id: Annotated[
-        tenant_id_module.TenantId, Field(description="The tenant every request on this token acts within.")
+        tenant_id_module.TenantId, Field(description="Tenant that every request made with this token acts within.")
     ]
     assurance_level: AssuranceLevel
     valid_until: Annotated[
         Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_2)],
         Field(
-            description="When the token expires. A revoked token stops working earlier, so a caller must handle a refusal at any time."
+            description="Time when the token expires. A revoked token stops working earlier, so the caller must handle a refusal at any time."
         ),
     ]

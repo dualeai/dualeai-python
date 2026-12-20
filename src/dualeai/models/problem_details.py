@@ -24,7 +24,7 @@ from typing_extensions import TypeAliasType
 
 from dualeai.models import problem_error as problem_error_module
 
-__all__: list[str] = ["ErrorCategory", "ProblemDetails"]
+__all__: list[str] = ["ErrorCategory", "ProblemDetails", "TraceId"]
 
 
 def _validate_forbidden_string_pattern_1(value: str) -> str:
@@ -57,7 +57,7 @@ ProblemDetailsDetail = TypeAliasType(
     "ProblemDetailsDetail",
     Annotated[
         Annotated[StrictStr, Field(max_length=1000)],
-        Field(description="Human-readable explanation specific to this occurrence"),
+        Field(description="Human-readable explanation specific to this occurrence."),
     ],
 )
 
@@ -87,22 +87,12 @@ ProblemDetailsErrorCategory = TypeAliasType(
         ),
     ],
 )
-ProblemDetailsErrors = TypeAliasType(
-    "ProblemDetailsErrors",
-    Annotated[
-        Annotated[list[problem_error_module.ProblemError], Field(strict=True)],
-        Field(
-            description="Detailed error breakdown. Each entry adds context (field path, ai_hints).",
-            json_schema_extra={"default": []},
-        ),
-    ],
-)
 ProblemDetailsInstance = TypeAliasType(
     "ProblemDetailsInstance",
     Annotated[
         Union[StrictStr, None],
         Field(
-            description="URI or path identifying this specific occurrence (typically request path or resource ID)",
+            description="URI or path that identifies this specific occurrence, typically the request path or a resource ID.",
             json_schema_extra={"default": None},
         ),
     ],
@@ -120,18 +110,14 @@ ProblemDetailsOwnerActionRequired = TypeAliasType(
 ProblemDetailsRequestId = TypeAliasType(
     "ProblemDetailsRequestId",
     Annotated[
-        Union[StrictStr, None],
-        Field(
-            description="Identifier of the request. Keep it with your record of the failure.",
-            json_schema_extra={"default": None},
-        ),
+        Union[StrictStr, None], Field(description="Identifier of the request.", json_schema_extra={"default": None})
     ],
 )
 ProblemDetailsRetryAfterSeconds = TypeAliasType(
     "ProblemDetailsRetryAfterSeconds",
     Annotated[
         Union[Annotated[StrictInt, Field(ge=-9007199254740991, le=9007199254740991), Field(ge=0, le=3600)], None],
-        Field(description="Seconds to wait before retry.", json_schema_extra={"default": None}),
+        Field(description="Seconds to wait before you retry.", json_schema_extra={"default": None}),
     ],
 )
 ProblemDetailsRetryable = TypeAliasType(
@@ -157,7 +143,7 @@ ProblemDetailsSpanId = TypeAliasType(
             ],
             None,
         ],
-        Field(description="Span identifier of the failed operation.", json_schema_extra={"default": None}),
+        Field(description="Identifier of the failed operation.", json_schema_extra={"default": None}),
     ],
 )
 ProblemDetailsStatus = TypeAliasType(
@@ -174,23 +160,24 @@ ProblemDetailsTitle = TypeAliasType(
         Field(description="Stable human-readable summary of the error type."),
     ],
 )
+TraceId = TypeAliasType(
+    "TraceId",
+    Annotated[
+        Annotated[
+            StrictStr,
+            Field(
+                min_length=32, max_length=32, pattern="^[0-9a-f]{32}$", json_schema_extra={"not": {"pattern": "^0+$"}}
+            ),
+            AfterValidator(_validate_forbidden_string_pattern_1),
+        ],
+        Field(description="Trace ID of a request or an operation. Quote it when you contact support."),
+    ],
+)
 ProblemDetailsTraceId = TypeAliasType(
     "ProblemDetailsTraceId",
     Annotated[
-        Union[
-            Annotated[
-                StrictStr,
-                Field(
-                    min_length=32,
-                    max_length=32,
-                    pattern="^[0-9a-f]{32}$",
-                    json_schema_extra={"not": {"pattern": "^0+$"}},
-                ),
-                AfterValidator(_validate_forbidden_string_pattern_1),
-            ],
-            None,
-        ],
-        Field(description="Trace identifier of the failed request.", json_schema_extra={"default": None}),
+        Union["TraceId", None],
+        Field(description="Identifier of the failed request.", json_schema_extra={"default": None}),
     ],
 )
 ProblemDetailsType = TypeAliasType(
@@ -220,18 +207,20 @@ class ProblemDetails(BaseModel):
     ] = Field(default_factory=lambda: None, validate_default=False, exclude_if=lambda value: value is None)
     title: Annotated[ProblemDetailsTitle, Field(description="Stable human-readable summary of the error type.")]
     status: Annotated[ProblemDetailsStatus, Field(description="HTTP status code.")]
-    detail: Annotated[ProblemDetailsDetail, Field(description="Human-readable explanation specific to this occurrence")]
+    detail: Annotated[
+        ProblemDetailsDetail, Field(description="Human-readable explanation specific to this occurrence.")
+    ]
     instance: Annotated[
         ProblemDetailsInstance,
         Field(
-            description="URI or path identifying this specific occurrence (typically request path or resource ID)",
+            description="URI or path that identifies this specific occurrence, typically the request path or a resource ID.",
             json_schema_extra={"default": None},
         ),
     ] = None
     error_code: Annotated[
         Annotated[StrictStr, Field(pattern="^[A-Z][A-Z0-9_]*$")],
         Field(
-            description="Machine-readable error code (e.g. TASK_DEADLINE_EXCEEDED, BILLING_LIMIT_EXCEEDED). SDK consumers branch on this.",
+            description="Machine-readable error code, for example `TASK_DEADLINE_EXCEEDED` or `BILLING_LIMIT_EXCEEDED`. SDK consumers branch on this code.",
             examples=[
                 "TASK_DEADLINE_EXCEEDED",
                 "BILLING_LIMIT_EXCEEDED",
@@ -243,10 +232,10 @@ class ProblemDetails(BaseModel):
         ),
     ]
     errors: Annotated[
-        Union[ProblemDetailsErrors, SkipJsonSchema[None]],
+        Union[Annotated[list[problem_error_module.ProblemError], Field(strict=True)], SkipJsonSchema[None]],
         BeforeValidator(_reject_explicit_null),
         Field(
-            description="Detailed error breakdown. Each entry adds context (field path, ai_hints).",
+            description="Breakdown of the error. Each entry adds context: a field path and `ai_hints`.",
             json_schema_extra={"default": []},
         ),
     ] = Field(default_factory=lambda: None, validate_default=False, exclude_if=lambda value: value is None)
@@ -256,7 +245,7 @@ class ProblemDetails(BaseModel):
     ] = None
     retry_after_seconds: Annotated[
         ProblemDetailsRetryAfterSeconds,
-        Field(description="Seconds to wait before retry.", json_schema_extra={"default": None}),
+        Field(description="Seconds to wait before you retry.", json_schema_extra={"default": None}),
     ] = None
     owner_action_required: Annotated[
         ProblemDetailsOwnerActionRequired,
@@ -273,17 +262,13 @@ class ProblemDetails(BaseModel):
         ),
     ] = None
     request_id: Annotated[
-        ProblemDetailsRequestId,
-        Field(
-            description="Identifier of the request. Keep it with your record of the failure.",
-            json_schema_extra={"default": None},
-        ),
+        ProblemDetailsRequestId, Field(description="Identifier of the request.", json_schema_extra={"default": None})
     ] = None
     trace_id: Annotated[
         ProblemDetailsTraceId,
-        Field(description="Trace identifier of the failed request.", json_schema_extra={"default": None}),
+        Field(description="Identifier of the failed request.", json_schema_extra={"default": None}),
     ] = None
     span_id: Annotated[
         ProblemDetailsSpanId,
-        Field(description="Span identifier of the failed operation.", json_schema_extra={"default": None}),
+        Field(description="Identifier of the failed operation.", json_schema_extra={"default": None}),
     ] = None

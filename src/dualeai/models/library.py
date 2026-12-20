@@ -132,7 +132,7 @@ Libraries = TypeAliasType(
 
 
 class Library(BaseModel):
-    """Library identity and current metadata."""
+    """Identity and current metadata of a Library. A Library is a collection of documents."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     id: Annotated[
@@ -173,7 +173,7 @@ class Library(BaseModel):
 
 
 class LibraryCreateRequest(BaseModel):
-    """Creates a Library at the requested path, or returns an active Library already using it, when the caller holds `library:write` on that path. Paths are not unique: Libraries at the same path share that path's permissions."""
+    """Creates a Library at the requested path, or returns an active Library that already uses that path. The caller needs `library:write` on that path. Paths are not unique: Libraries at the same path share that path's permissions."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     path: Annotated[
@@ -253,7 +253,7 @@ class LibraryDocumentCreateRequest(BaseModel):
     ]
     parts: Annotated[
         Annotated[list[LibraryDocumentCreatePartRef], Field(strict=True, min_length=1)],
-        Field(description="Uploaded part references in order."),
+        Field(description="References to the uploaded parts, in order."),
     ]
 
 
@@ -276,8 +276,7 @@ class LibraryDocumentCreateResponse(BaseModel):
         library_id_module.LibraryId, Field(description="Identifier of the Library that contains the document.")
     ]
     status: Annotated[
-        Literal["queued"],
-        Field(description="Initial ingestion status. It is always queued for a newly added document."),
+        Literal["queued"], Field(description="Initial ingestion status: always `queued` for a newly added document.")
     ]
     location: Annotated[
         Annotated[StrictStr, Field(min_length=1)],
@@ -288,7 +287,7 @@ class LibraryDocumentCreateResponse(BaseModel):
 
 
 class LibraryDocumentDeleteRequest(BaseModel):
-    """Request deletion of one document by its Library and document identifiers."""
+    """Requests the deletion of one document by its Library and document identifiers."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     library_id: Annotated[
@@ -300,9 +299,10 @@ class LibraryDocumentDeleteRequest(BaseModel):
 
 
 class LibraryErrorCode(str, Enum):
-    """Stable code for a document that could not be added. The problem details give the cause and the next action."""
+    """Stable code for a document that could not be added. Each code's description says what happened and what to do next, and a failed document's `detail` carries that text."""
 
     expired_upload = "EXPIRED_UPLOAD"
+    document_upload_cancelled = "DOCUMENT_UPLOAD_CANCELLED"
     hash_mismatch = "HASH_MISMATCH"
     size_mismatch = "SIZE_MISMATCH"
     format_unsupported = "FORMAT_UNSUPPORTED"
@@ -310,6 +310,7 @@ class LibraryErrorCode(str, Enum):
     document_too_large = "DOCUMENT_TOO_LARGE"
     encrypted_document = "ENCRYPTED_DOCUMENT"
     extraction_failed = "EXTRACTION_FAILED"
+    no_readable_content = "NO_READABLE_CONTENT"
     processing_timeout = "PROCESSING_TIMEOUT"
     document_processing_failed = "DOCUMENT_PROCESSING_FAILED"
     malware_detected = "MALWARE_DETECTED"
@@ -317,17 +318,19 @@ class LibraryErrorCode(str, Enum):
     library_access_revoked = "LIBRARY_ACCESS_REVOKED"
 
     @property
-    def display_title(self) -> Union[str, None]:
+    def display_title(self) -> str:
         return {
             LibraryErrorCode.expired_upload: "Upload Expired",
-            LibraryErrorCode.hash_mismatch: None,
-            LibraryErrorCode.size_mismatch: None,
-            LibraryErrorCode.format_unsupported: None,
-            LibraryErrorCode.corrupt_document: None,
-            LibraryErrorCode.document_too_large: None,
-            LibraryErrorCode.encrypted_document: None,
-            LibraryErrorCode.extraction_failed: None,
-            LibraryErrorCode.processing_timeout: None,
+            LibraryErrorCode.document_upload_cancelled: "Upload Cancelled",
+            LibraryErrorCode.hash_mismatch: "Hash Mismatch",
+            LibraryErrorCode.size_mismatch: "Size Mismatch",
+            LibraryErrorCode.format_unsupported: "Format Unsupported",
+            LibraryErrorCode.corrupt_document: "Corrupt Document",
+            LibraryErrorCode.document_too_large: "Document Too Large",
+            LibraryErrorCode.encrypted_document: "Encrypted Document",
+            LibraryErrorCode.extraction_failed: "Extraction Failed",
+            LibraryErrorCode.no_readable_content: "No Readable Content",
+            LibraryErrorCode.processing_timeout: "Processing Timeout",
             LibraryErrorCode.document_processing_failed: "Document Processing Failed",
             LibraryErrorCode.malware_detected: "Malware Detected",
             LibraryErrorCode.library_deleted: "Library Deleted",
@@ -335,21 +338,23 @@ class LibraryErrorCode(str, Enum):
         }[self]
 
     @property
-    def description(self) -> Union[str, None]:
+    def description(self) -> str:
         return {
-            LibraryErrorCode.expired_upload: "The upload expired before the document was added. Upload it again.",
-            LibraryErrorCode.hash_mismatch: "A new or corrected upload is required.",
-            LibraryErrorCode.size_mismatch: "A new or corrected upload is required.",
-            LibraryErrorCode.format_unsupported: None,
-            LibraryErrorCode.corrupt_document: None,
-            LibraryErrorCode.document_too_large: None,
-            LibraryErrorCode.encrypted_document: None,
-            LibraryErrorCode.extraction_failed: None,
-            LibraryErrorCode.processing_timeout: None,
-            LibraryErrorCode.document_processing_failed: "The document could not be processed. Upload it again.",
-            LibraryErrorCode.malware_detected: None,
-            LibraryErrorCode.library_deleted: "Choose an active Library.",
-            LibraryErrorCode.library_access_revoked: "The identity that uploaded the document lost write access to the Library. Restore that access, then upload again.",
+            LibraryErrorCode.expired_upload: "The upload expired before the document was added. Upload the file again.",
+            LibraryErrorCode.document_upload_cancelled: "The document was deleted while it was still queued, so it was not added. To add it, upload the file again.",
+            LibraryErrorCode.hash_mismatch: "The uploaded bytes do not match the SHA-256 hash declared for the file. Upload the file again from an unchanged copy.",
+            LibraryErrorCode.size_mismatch: "The uploaded bytes do not match the size declared for the file. Upload the file again from an unchanged copy.",
+            LibraryErrorCode.format_unsupported: "Duale AI does not read this type of file. Convert the file to a supported type, then upload the result.",
+            LibraryErrorCode.corrupt_document: "The file is damaged, so Duale AI cannot read it. Save or export the file again from the application that created it, then upload the new copy.",
+            LibraryErrorCode.document_too_large: "The file is too large or too complex to read. Upload a smaller or simpler version, or split it into several files.",
+            LibraryErrorCode.encrypted_document: "The file is protected by a password, so Duale AI cannot read it. Remove the protection, then upload the file again.",
+            LibraryErrorCode.extraction_failed: "Duale AI failed to read any content in this file. Check that the file opens in the application that created it, then fix or convert the file and upload the result.",
+            LibraryErrorCode.no_readable_content: "Duale AI found no text or picture to read in this file, for example because its pages are blank. Upload a version of the file that holds text or pictures.",
+            LibraryErrorCode.processing_timeout: "Duale AI ran out of time while it read the requested data or the file. For requested data, select a smaller time window or content range, then send the request again. For a file, upload a smaller or simpler version.",
+            LibraryErrorCode.document_processing_failed: "Duale AI failed to finish processing the document. Upload the file again. If it fails again, contact support.",
+            LibraryErrorCode.malware_detected: "Duale AI found malware in this file, so it will not read it. Check the file at its source, then upload a clean copy.",
+            LibraryErrorCode.library_deleted: "The Library was deleted. Choose an active Library, then send the request again. A document that was still being added when the Library was deleted is not added. Upload its file to an active Library.",
+            LibraryErrorCode.library_access_revoked: "The identity that uploaded the file lost write access to the Library while the document was being added. Ask an administrator to restore that access, then upload the file again.",
         }[self]
 
     @staticmethod
@@ -359,33 +364,83 @@ class LibraryErrorCode(str, Enum):
                 (
                     "EXPIRED_UPLOAD",
                     "Upload Expired",
-                    "The upload expired before the document was added. Upload it again.",
+                    "The upload expired before the document was added. Upload the file again.",
                 ),
-                ("HASH_MISMATCH", None, "A new or corrected upload is required."),
-                ("SIZE_MISMATCH", None, "A new or corrected upload is required."),
-                ("FORMAT_UNSUPPORTED", None, None),
-                ("CORRUPT_DOCUMENT", None, None),
-                ("DOCUMENT_TOO_LARGE", None, None),
-                ("ENCRYPTED_DOCUMENT", None, None),
-                ("EXTRACTION_FAILED", None, None),
-                ("PROCESSING_TIMEOUT", None, None),
+                (
+                    "DOCUMENT_UPLOAD_CANCELLED",
+                    "Upload Cancelled",
+                    "The document was deleted while it was still queued, so it was not added. To add it, upload the file again.",
+                ),
+                (
+                    "HASH_MISMATCH",
+                    "Hash Mismatch",
+                    "The uploaded bytes do not match the SHA-256 hash declared for the file. Upload the file again from an unchanged copy.",
+                ),
+                (
+                    "SIZE_MISMATCH",
+                    "Size Mismatch",
+                    "The uploaded bytes do not match the size declared for the file. Upload the file again from an unchanged copy.",
+                ),
+                (
+                    "FORMAT_UNSUPPORTED",
+                    "Format Unsupported",
+                    "Duale AI does not read this type of file. Convert the file to a supported type, then upload the result.",
+                ),
+                (
+                    "CORRUPT_DOCUMENT",
+                    "Corrupt Document",
+                    "The file is damaged, so Duale AI cannot read it. Save or export the file again from the application that created it, then upload the new copy.",
+                ),
+                (
+                    "DOCUMENT_TOO_LARGE",
+                    "Document Too Large",
+                    "The file is too large or too complex to read. Upload a smaller or simpler version, or split it into several files.",
+                ),
+                (
+                    "ENCRYPTED_DOCUMENT",
+                    "Encrypted Document",
+                    "The file is protected by a password, so Duale AI cannot read it. Remove the protection, then upload the file again.",
+                ),
+                (
+                    "EXTRACTION_FAILED",
+                    "Extraction Failed",
+                    "Duale AI failed to read any content in this file. Check that the file opens in the application that created it, then fix or convert the file and upload the result.",
+                ),
+                (
+                    "NO_READABLE_CONTENT",
+                    "No Readable Content",
+                    "Duale AI found no text or picture to read in this file, for example because its pages are blank. Upload a version of the file that holds text or pictures.",
+                ),
+                (
+                    "PROCESSING_TIMEOUT",
+                    "Processing Timeout",
+                    "Duale AI ran out of time while it read the requested data or the file. For requested data, select a smaller time window or content range, then send the request again. For a file, upload a smaller or simpler version.",
+                ),
                 (
                     "DOCUMENT_PROCESSING_FAILED",
                     "Document Processing Failed",
-                    "The document could not be processed. Upload it again.",
+                    "Duale AI failed to finish processing the document. Upload the file again. If it fails again, contact support.",
                 ),
-                ("MALWARE_DETECTED", "Malware Detected", None),
-                ("LIBRARY_DELETED", "Library Deleted", "Choose an active Library."),
+                (
+                    "MALWARE_DETECTED",
+                    "Malware Detected",
+                    "Duale AI found malware in this file, so it will not read it. Check the file at its source, then upload a clean copy.",
+                ),
+                (
+                    "LIBRARY_DELETED",
+                    "Library Deleted",
+                    "The Library was deleted. Choose an active Library, then send the request again. A document that was still being added when the Library was deleted is not added. Upload its file to an active Library.",
+                ),
                 (
                     "LIBRARY_ACCESS_REVOKED",
                     "Library Access Revoked",
-                    "The identity that uploaded the document lost write access to the Library. Restore that access, then upload again.",
+                    "The identity that uploaded the file lost write access to the Library while the document was being added. Ask an administrator to restore that access, then upload the file again.",
                 ),
             )
         ).__get_pydantic_json_schema__(core_schema, handler)
         json_schema.update(
             {
-                "description": "Stable code for a document that could not be added. The problem details give the cause and the next action."
+                "description": "Stable code for a document that could not be added. Each code's description says what happened and what to do next, and a failed document's `detail` carries that text."
             }
         )
         return json_schema
@@ -414,17 +469,32 @@ class LibraryDocumentFailure(BaseModel):
     ]
     detail: Annotated[
         Annotated[StrictStr, Field(max_length=1000)],
-        Field(description="Human-readable explanation specific to this failure."),
+        Field(
+            description="What happened and what to do next: the description of `error_code`, the same for every failure with that code."
+        ),
     ]
     instance: Annotated[
         Union[StrictStr, None],
         Field(description="URI or path identifying this specific occurrence.", json_schema_extra={"default": None}),
     ] = None
     error_code: LibraryErrorCode
+    retryable: Annotated[StrictBool, Field(description="True when uploading the file again has a chance to succeed.")]
+    request_id: Annotated[
+        Union[Annotated[StrictStr, Field(min_length=1)], None],
+        Field(
+            description="ID of the request or the operation that carried the failed work. Quote it with the trace ID when you contact support. Null when no request ID was recorded for the failure."
+        ),
+    ]
+    trace_id: Annotated[
+        Union[problem_details_module.TraceId, None],
+        Field(
+            description="Trace ID of the failure. Quote it when you contact support. Null when no trace ID was recorded for the failure."
+        ),
+    ]
 
 
 class LibraryDocumentGetRequest(BaseModel):
-    """Request one document by its Library and document identifiers."""
+    """Requests one document by its Library and document identifiers."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     library_id: Annotated[
@@ -436,7 +506,7 @@ class LibraryDocumentGetRequest(BaseModel):
 
 
 class LibraryDocumentListRequest(BaseModel):
-    """Request one page of documents from a Library."""
+    """Requests one page of documents from a Library."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     library_id: Annotated[
@@ -453,7 +523,7 @@ class LibraryDocumentListRequest(BaseModel):
 
 
 class LibraryResponseDocumentStatus(str, Enum):
-    """Document ingestion status. Inspect failure for details when available."""
+    """Document ingestion status. When it is `failed`, `failure` says why."""
 
     queued = "queued"
     processing = "processing"
@@ -472,7 +542,7 @@ class LibraryResponseDocumentStatus(str, Enum):
     @property
     def description(self) -> str:
         return {
-            LibraryResponseDocumentStatus.queued: "The document was accepted and is waiting to start.",
+            LibraryResponseDocumentStatus.queued: "The document was accepted, and its ingestion is waiting to start.",
             LibraryResponseDocumentStatus.processing: "Document ingestion has started.",
             LibraryResponseDocumentStatus.ready: "Document ingestion completed.",
             LibraryResponseDocumentStatus.failed: "Document ingestion ended unsuccessfully.",
@@ -482,24 +552,26 @@ class LibraryResponseDocumentStatus(str, Enum):
     def __get_pydantic_json_schema__(core_schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
         json_schema = _EnumSchemaMetadata(
             (
-                ("queued", "Queued", "The document was accepted and is waiting to start."),
+                ("queued", "Queued", "The document was accepted, and its ingestion is waiting to start."),
                 ("processing", "Processing", "Document ingestion has started."),
                 ("ready", "Ready", "Document ingestion completed."),
                 ("failed", "Failed", "Document ingestion ended unsuccessfully."),
             )
         ).__get_pydantic_json_schema__(core_schema, handler)
-        json_schema.update({"description": "Document ingestion status. Inspect failure for details when available."})
+        json_schema.update({"description": "Document ingestion status. When it is `failed`, `failure` says why."})
         return json_schema
 
 
 class PublicIndexedDocument(BaseModel):
-    """Document metadata returned by Library document operations. It reports ingestion through status, progress_pct, and failure without returning source or extracted content."""
+    """Document metadata returned by Library document operations. It reports ingestion in `status`, `progress_pct`, and `failure`. It returns neither the source nor the extracted content."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     document_id: Annotated[
         document_id_module.DocumentId, Field(description="Stable document identifier, unique within its Library.")
     ]
-    library_id: Annotated[library_id_module.LibraryId, Field(description="Library identifier that owns this document.")]
+    library_id: Annotated[
+        library_id_module.LibraryId, Field(description="Identifier of the Library that owns this document.")
+    ]
     filename: Annotated[
         Annotated[StrictStr, Field(min_length=1, max_length=500)], Field(description="Name of the uploaded file.")
     ]
@@ -509,7 +581,9 @@ class PublicIndexedDocument(BaseModel):
     ]
     content_type: Annotated[
         Union[StrictStr, None],
-        Field(description="Detected document type, or null while the document is being processed."),
+        Field(
+            description="Detected document type. Null until the type is detected during processing, and stays null when the document fails before its type is detected."
+        ),
     ]
     size_bytes: Annotated[
         Annotated[StrictInt, Field(ge=-9007199254740991, le=9007199254740991), Field(ge=0)],
@@ -517,7 +591,9 @@ class PublicIndexedDocument(BaseModel):
     ]
     page_count: Annotated[
         Union[Annotated[StrictInt, Field(ge=-9007199254740991, le=9007199254740991), Field(ge=0)], None],
-        Field(description="Number of pages, or null while the document is being processed."),
+        Field(
+            description="Number of pages. Null until the pages are counted during processing, and stays null when the document fails before they are counted."
+        ),
     ]
     created_at: Annotated[
         Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_2)],
@@ -533,12 +609,14 @@ class PublicIndexedDocument(BaseModel):
     progress_pct: Annotated[
         Union[Annotated[StrictInt, Field(ge=-9007199254740991, le=9007199254740991), Field(ge=0, le=100)], None],
         Field(
-            description="Processing progress from 0 to 100. queued reports null, ready reports 100, and processing or failed reports the latest available value."
+            description="Processing progress, from 0 to 100. It is null while the status is `queued`, and 100 when it is `ready`. When the status is `processing` or `failed`, it reports the latest available value."
         ),
     ]
     failure: Annotated[
-        Union[problem_details_module.ProblemDetails, None],
-        Field(description="Problem details for a failed document; null when no cause is available."),
+        Union[LibraryDocumentFailure, None],
+        Field(
+            description="Why the document failed: its code, what to do next, and the request and trace IDs to quote to support when they were recorded. Present when `status` is `failed`, and null otherwise."
+        ),
     ]
     tags: Annotated[
         Annotated[
@@ -560,7 +638,7 @@ class PublicIndexedDocument(BaseModel):
 
 
 class LibraryDocumentPage(BaseModel):
-    """One page of Library documents. Pass next_cursor unchanged to continue."""
+    """One page of Library documents. To get the next page, pass `next_cursor` unchanged."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     documents: Annotated[
@@ -626,7 +704,7 @@ class LibraryDocumentUploadPart(BaseModel):
 
 
 class LibraryDocumentUploadRequest(BaseModel):
-    """Starts an upload for a document file. The returned upload must be completed before adding the document to a Library."""
+    """Starts an upload for a document file. Complete the returned upload before you add the document to a Library."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     size_bytes: Annotated[
@@ -767,14 +845,14 @@ LibraryPolicy = TypeAliasType(
     Annotated[
         authz_module.AuthzGrantInput,
         Field(
-            description="Access grant on a Library's current path, shared by every Library at that path. Use library:read to read the Library, its revisions, its documents, and their previews; library:write to add documents, change metadata and tags, and restore trashed documents; library:delete to delete documents or the Library; and library:admin to manage its grants. library:* covers these operations but not tenant-scoped library:upload."
+            description="Access grant on a Library's current path. Every Library at that path shares it. Use `library:read` to read the Library, its revisions, its documents, and their previews. Use `library:write` to add documents, change metadata and tags, and restore trashed documents. Use `library:delete` to delete documents or the Library, and `library:admin` to manage its grants. `library:*` covers these operations, but not `library:upload`, which is scoped to the tenant."
         ),
     ],
 )
 
 
 class LibraryRevision(BaseModel):
-    """A recorded version of a Library path and tags."""
+    """Recorded version of a Library's path and tags."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     library_id: Annotated[
@@ -812,10 +890,10 @@ class Formats(BaseModel):
     model_config = ConfigDict(extra="forbid", title="Formats", json_schema_extra=None)
     extensions: Annotated[
         Annotated[list[StrictStr], Field(strict=True)],
-        Field(description="File extensions (with leading dot), canonical first."),
+        Field(description="File extensions, each with its leading dot, the canonical one first."),
     ]
     mimes: Annotated[
-        Annotated[list[StrictStr], Field(strict=True)], Field(description="MIME types mapping to this category.")
+        Annotated[list[StrictStr], Field(strict=True)], Field(description="MIME types that map to this category.")
     ]
 
 

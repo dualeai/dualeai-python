@@ -63,6 +63,7 @@ class Tool(BaseModel):
         Field(description="Tool name: 1 to 64 ASCII letters, digits, underscores or hyphens."),
     ]
     description: Annotated[
-        Annotated[StrictStr, Field(min_length=1, max_length=1024)], Field(description="Tool description for the model")
+        Annotated[StrictStr, Field(min_length=1, max_length=1024)],
+        Field(description="Description of the Tool that the model reads."),
     ]
     parameters: Parameters

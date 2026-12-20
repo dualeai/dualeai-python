@@ -830,7 +830,7 @@ async def test_tool_use_not_re_executed_when_result_submission_fails(
     )
     mock_http_transport.inject_event("task_dedup", tool_event)
 
-    response = await ask(instruction="Close the gate", task_id="task_dedup", sdk=sdk)
+    response = await ask(objective="Close the gate", task_id="task_dedup", sdk=sdk)
 
     # First delivery: callable runs, result cached, submission fails.
     await asyncio.wait_for(first_submission_finished.wait(), timeout=1)
@@ -893,7 +893,7 @@ async def test_concurrent_tool_executions_are_bounded(
     events.append(mock_http_transport.create_task_completed_event())
     mock_http_transport.inject_events("task_burst", events)
 
-    response = await ask(instruction="Run the tool burst", task_id="task_burst", sdk=sdk)
+    response = await ask(objective="Run the tool burst", task_id="task_burst", sdk=sdk)
     await asyncio.wait_for(limit_reached.wait(), timeout=1)
 
     assert peak == 2  # bounded at max_jobs (RED: peak == 5 without the semaphore)
@@ -2340,7 +2340,7 @@ async def test_duplicate_tool_use_delivery_does_not_reexecute_customer_tool(
         [tool_event, tool_event, mock_http_transport.create_task_completed_event()],
     )
 
-    response = await ask(instruction="Close the security gate", task_id="task_replay", sdk=sdk)
+    response = await ask(objective="Close the security gate", task_id="task_replay", sdk=sdk)
     await response.model()
     await asyncio.wait_for(both_submissions_finished.wait(), timeout=1)
 
@@ -2407,7 +2407,7 @@ async def test_redeliveries_during_a_resubmission_start_no_submission_of_their_o
         tool_input={"gate_id": "north"},
     )
     mock_http_transport.inject_event("task_coalesced", tool_event)
-    response = await ask(instruction="Close the security gate", task_id="task_coalesced", sdk=sdk)
+    response = await ask(objective="Close the security gate", task_id="task_coalesced", sdk=sdk)
     await asyncio.wait_for(first_submission_finished.wait(), timeout=1)
 
     mock_http_transport.inject_event("task_coalesced", tool_event)
@@ -2480,7 +2480,7 @@ async def test_a_redelivery_after_the_resubmission_in_flight_gave_up_starts_the_
         return {"gate_id": gate_id, "state": "closed"}
 
     mock_http_transport.inject_event("task_given_up", tool_event)
-    response = await ask(instruction="Close the security gate", task_id="task_given_up", sdk=sdk)
+    response = await ask(objective="Close the security gate", task_id="task_given_up", sdk=sdk)
     await asyncio.wait_for(first_submission_finished.wait(), timeout=1)
     mock_http_transport.inject_event("task_given_up", tool_event)
     await asyncio.wait_for(resubmission_started.wait(), timeout=1)
@@ -2513,7 +2513,7 @@ async def test_per_task_tool_use_is_not_auto_executed_as_registered_tool(
     mock_http_transport.inject_event("task_per_task", mock_http_transport.create_task_completed_event())
 
     response = await ask(
-        instruction="Use the per-task lookup",
+        objective="Use the per-task lookup",
         streaming=True,
         task_id="task_per_task",
         sdk=sdk,
@@ -2576,7 +2576,7 @@ async def test_tool_results_submission_resumes_after_triggering_tool_use_event(
     )
 
     response = await ask(
-        instruction="Close the security gate",
+        objective="Close the security gate",
         task_id="task_replay_after_result",
         sdk=sdk,
     )
@@ -2627,12 +2627,10 @@ async def test_continuation_tool_use_and_results_stay_keyed_to_public_child(
         return {"gate_id": gate_id, "state": "closed"}
 
     parent_task_id = "parent-public-task"
-    parent = await ask(instruction="Start", task_id=parent_task_id, sdk=sdk)
+    parent = await ask(objective="Start", task_id=parent_task_id, sdk=sdk)
     mock_http_transport.inject_event(parent_task_id, mock_http_transport.create_task_completed_event())
     await parent.model()
-    response = await parent.next(
-        instruction="Close the gate", deadline=datetime.now(timezone.utc) + timedelta(minutes=1)
-    )
+    response = await parent.next(objective="Close the gate", deadline=datetime.now(timezone.utc) + timedelta(minutes=1))
     child_task_id = response.task_id
     tool_event = mock_http_transport.create_tool_use_event(
         tool_call_id="call_continuation_child",

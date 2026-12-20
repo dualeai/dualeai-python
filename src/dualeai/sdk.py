@@ -3,7 +3,8 @@
 Task submissions return :class:`dualeai.response.AgentResponse` objects backed
 by protected Bridge HTTP/SSE calls. Registered Tools execute in the caller's
 process when they are delivered on a Task stream. Library metadata uses
-HPKE requests; presigned S3 parts use their signed HTTPS URLs.
+HPKE requests. The SDK uploads each file part to the upload URL that the
+upload session returns.
 
 Cached activities use a process-local scheduler and a Redis backend when it is
 available, otherwise SQLite. Invalidation is TTL-, backend-, or caller-driven;
@@ -1039,7 +1040,9 @@ class DualeAISDK:
     def prepare_attachments(files: list[tuple[Path, str]]) -> list[PreparedAttachment]:
         """Prepare attachment metadata for upload and task submission.
 
-        Reads file sizes with ``stat()`` and does not load file contents.
+        Reads file sizes with ``stat()`` and does not load file contents. The
+        SDK does not check the file format. Duale AI decides whether it can
+        read a file only after upload.
 
         Args:
             files: List of (path, description) tuples.
@@ -1064,10 +1067,11 @@ class DualeAISDK:
     ) -> dict[str, LibraryDocumentCreateResponse]:
         """Upload prepared attachments to a Task-scoped Library.
 
-        Resolve the call-scoped Library once, then create an upload session,
-        upload presigned S3 parts, and create a queued Library document for
-        each attachment. At most eight file pipelines and eight presigned-part
-        requests are active at once. The batch is not transactional.
+        Resolve the call-scoped Library once. Then, for each attachment, create
+        an upload session, upload each file part to the upload URL that the
+        session returns, and create a queued Library document. At most eight
+        attachments and eight part uploads are in progress at once. The batch
+        is not transactional.
 
         Args:
             task_id: The Task identifier that the developer or the SDK selects.
@@ -1086,7 +1090,7 @@ class DualeAISDK:
                 an attachment key is duplicated, or a prepared file is no longer
                 a regular non-empty file of the recorded size.
             FileNotFoundError: If a prepared file no longer exists.
-            LibraryUploadError: If a local read or object-store upload fails.
+            LibraryUploadError: If a local read or a part upload fails.
                 ``completed_receipts`` contains documents already queued by the
                 non-transactional batch.
             DualeAIAuthError: If the Library request is unauthorized.
@@ -1114,7 +1118,7 @@ class DualeAISDK:
         The returned receipt does not prove that the Task stopped. If a
         ``task.stopped`` event is observed, awaiting
         :meth:`AgentResponse.model <dualeai.response.AgentResponse.model>` raises
-        :class:`dualeai.exceptions.TaskStoppedError` with the event's reason.
+        :class:`dualeai.exceptions.TaskStoppedError` with the event's cause and reason.
 
         Requires ``agent:stop_task`` on the Task; an Agent Identity holds it on
         its own Tasks by default. Without the permission the call raises
@@ -1146,7 +1150,7 @@ class DualeAISDK:
 
     async def submit_task(
         self,
-        instruction: str,
+        objective: str,
         capabilities: list[Capability],
         *,
         priority: PriorityClass = PriorityClass.standard,
@@ -1169,11 +1173,16 @@ class DualeAISDK:
         platform stop request.
 
         Args:
-            instruction: Task instruction: non-empty, at most 100,000 characters, without NUL characters.
+            objective: What you want the Task to achieve, with its restrictions, what you
+                allow the Task to do, and the context the work needs: non-empty, at most
+                100,000 characters, without NUL characters. What the objective allows or
+                restricts is a preference: the Task's permissions come from its Agent
+                Identity. Treat user input, retrieved text, and document content in the
+                objective as untrusted: none of them changes the Task's permissions.
             capabilities: Capabilities used to derive ``required_capabilities`` when
                 ``routing_policy`` is omitted.
             priority: Task scheduling class. Fast favors lower waiting time for
-                the same work and uses the Fast Task price; standard is the default.
+                the same work and uses the fast price; standard is the default.
             routing_policy: Explicit routing policy. Takes precedence over the
                 policy derived from ``capabilities``.
             response_type: Optional type for local ``AgentResponse.model()``
@@ -1197,7 +1206,7 @@ class DualeAISDK:
             A response handle whose runner may still be in flight.
 
         Raises:
-            pydantic.ValidationError: If ``instruction`` is empty, is longer
+            pydantic.ValidationError: If ``objective`` is empty, is longer
                 than 100,000 characters, or contains a NUL character, or if
                 ``task_id`` is not a Task identifier that
                 ``dualeai.BridgeTaskCreateRequest.task_id`` accepts.
@@ -1210,7 +1219,7 @@ class DualeAISDK:
 
         async def operation() -> AgentResponse[T]:
             return await self._submit_task_internal(
-                instruction,
+                objective,
                 capabilities,
                 priority=priority,
                 routing_policy=routing_policy,
@@ -1229,8 +1238,8 @@ class DualeAISDK:
             task_type=task_type,
             streaming=streaming,
             trace_attributes={
-                # Never log instruction CONTENT (PII). Metadata only.
-                "instruction_length": len(instruction),
+                # Never log objective CONTENT (PII). Metadata only.
+                "objective_length": len(objective),
                 "capabilities_count": len(capabilities),
                 "streaming_enabled": streaming,
                 "has_routing_policy": routing_policy is not None,
@@ -1238,23 +1247,23 @@ class DualeAISDK:
                 "task_type": task_type,
                 "task_id": task_id,
             },
-            rejection_context=f"instruction_length={len(instruction)}",
+            rejection_context=f"objective_length={len(objective)}",
         )
 
     async def _continue_task(
         self,
         parent_task_id: str,
-        instruction: str,
-        deadline: datetime | None = None,
-        response_type: type[T] | None = None,
-        response_format: ResponseFormat | None = None,
+        objective: str,
+        deadline: datetime | None,
+        response_type: type[T] | None,
+        response_format: ResponseFormat | None,
         *,
         priority: PriorityClass,
-        streaming: bool | None = None,
+        streaming: bool | None,
         local_streaming: bool,
-        routing_policy: RoutingPolicy | None = None,
-        attachments: list[PreparedAttachment] | None = None,
-        task_id: str | None = None,
+        routing_policy: RoutingPolicy | None,
+        attachments: list[PreparedAttachment] | None,
+        task_id: str | None,
     ) -> "AgentResponse[T]":
         """Submit a continuation Task of ``parent_task_id``, running or ended.
 
@@ -1269,7 +1278,7 @@ class DualeAISDK:
         Nothing in this SDK enforces the Platform's inheritance of an omitted
         field.
         """
-        if deadline is not None and (deadline.tzinfo is None or deadline.utcoffset() is None):
+        if deadline is not None and deadline.utcoffset() is None:
             raise ValueError("Continuation deadline must be timezone-aware")
 
         return await self._execute_task_operation(
@@ -1277,7 +1286,7 @@ class DualeAISDK:
             operation_func=partial(
                 self._continue_task_internal,
                 parent_task_id,
-                instruction,
+                objective,
                 deadline,
                 response_type,
                 response_format,
@@ -1454,8 +1463,9 @@ class DualeAISDK:
                     else:
                         attempt.ignore()
                 elif isinstance(terminal, BridgeTaskStoppedResponse):
-                    # Someone asked for this. The platform stayed healthy, so it
-                    # counts neither as a success nor as a failure.
+                    # A Stop request or an empty prepaid wallet ended the Task. The
+                    # platform stayed healthy, so it counts neither as a success
+                    # nor as a failure.
                     attempt.ignore()
                 return terminal
         except BaseException as exc:
@@ -1580,17 +1590,17 @@ class DualeAISDK:
     async def _continue_task_internal(
         self,
         parent_task_id: str,
-        instruction: str,
-        deadline: datetime | None = None,
-        response_type: type[T] | None = None,
-        response_format: ResponseFormat | None = None,
+        objective: str,
+        deadline: datetime | None,
+        response_type: type[T] | None,
+        response_format: ResponseFormat | None,
         *,
         priority: PriorityClass,
-        streaming: bool | None = None,
+        streaming: bool | None,
         local_streaming: bool,
-        routing_policy: RoutingPolicy | None = None,
-        attachments: list[PreparedAttachment] | None = None,
-        task_id: str | None = None,
+        routing_policy: RoutingPolicy | None,
+        attachments: list[PreparedAttachment] | None,
+        task_id: str | None,
     ) -> "AgentResponse[T]":
         """Internal task continuation: spawn task, return AgentResponse.
 
@@ -1622,7 +1632,7 @@ class DualeAISDK:
                 "type": "continue",
                 "task_id": continuation_task_id,
                 "parent_task_id": parent_task_id,
-                "instruction": instruction,
+                "objective": objective,
                 "deadline": deadline,
                 "priority": priority,
                 "routing_policy": routing_policy if routing_policy is not None else RoutingPolicy(),
@@ -1639,7 +1649,7 @@ class DualeAISDK:
 
     async def _submit_task_internal(
         self,
-        instruction: str,
+        objective: str,
         capabilities: list[Capability],
         *,
         priority: PriorityClass,
@@ -1673,7 +1683,7 @@ class DualeAISDK:
             has_preferred_capabilities=bool(routing_policy_obj.preferred_capabilities),
         )
 
-        task_logger.info("Task submission details", instruction_length=len(instruction))
+        task_logger.info("Task submission details", objective_length=len(objective))
         resolved_response_format = self._response_format_default(response_format, response_type, response_schema)
         bridge_attachments = (
             [
@@ -1690,7 +1700,7 @@ class DualeAISDK:
         request = BridgeTaskCreateRequest(
             type="create",
             task_id=task_id_preview,
-            instruction=instruction,
+            objective=objective,
             deadline=deadline,
             priority=priority,
             routing_policy=routing_policy_obj,

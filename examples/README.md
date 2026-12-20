@@ -1,44 +1,41 @@
 # Duale AI Python SDK examples
 
-Run these examples manually in a provisioned test environment.
+Before you run these examples, get what [Before you begin](../README.md#before-you-begin) lists.
 
-## Get the examples
+## Set up the examples
 
-The PyPI package does not install these source files. Clone the repository and install the checkout:
+Use a [supported Python version](../README.md#install). Clone the repository, install the checkout in a virtual
+environment, and set your Agent Identity API token:
 
 ```bash
 git clone https://github.com/dualeai/dualeai-python.git
 cd dualeai-python
+python -m venv .venv
+. .venv/bin/activate
 python -m pip install -e .
-```
-
-## Configure access
-
-Use a Python version that the [package README](https://github.com/dualeai/dualeai-python/blob/main/README.md#install)
-supports. Set your provisioned token for the current shell:
-
-```bash
 export DUALEAI_TOKEN=dualeai_your_provisioned_token_here
 ```
 
-Examples that submit Tasks also need a model pool with at least one configured model. Tool-hosting examples need
-`DUALEAI_AGENT_ID`; document examples list their additional requirements below. Set `DUALEAI_ENDPOINT` only when your
-access instructions name another API origin.
+Instead of the `export`, copy `.env.example` to `.env` in the repository root and set each variable there. Set
+`DUALEAI_ENDPOINT` when your administrator gives you another API origin.
 
-## Choose an example
+## Run an example
 
-| Example | Extra requirement | Purpose |
+Duale AI bills the time of each Task that an example submits, and your model provider bills the Task's model calls.
+Ctrl+C stops the script. A Task it already submitted runs to its outcome.
+
+| Example | What it shows | Also needs |
 | --- | --- | --- |
-| [`streaming_minimal.py`](streaming_minimal.py) | None | Basic: print the streamed answer in order, then the final result |
-| [`streaming_web_ui_pattern.py`](streaming_web_ui_pattern.py) | None | Advanced: keep ordered content and status state separate for WebSocket or SSE UIs |
-| [`continuation_demo.py`](continuation_demo.py) | None | Basic: continue one response and validate the continuation as a Pydantic model |
-| [`simple_agent.py`](simple_agent.py) | Agent ID | Basic: publish a Tool and keep it available; no Tool Call runs |
-| [`tool_execution.py`](tool_execution.py) | Agent ID | Basic: serve one Tool and run it in a Task that the same SDK instance submits |
-| [`inventory_agent.py`](inventory_agent.py) | Agent ID | Advanced: sync and async Tools, a Tool that is safe to call twice, and error redaction |
-| [`document_upload.py`](document_upload.py) | Tenant ID, Agent ID, synthetic file, Library permissions below | Upload one document, wait until it is ready, and submit it with a Task |
-| [`library_management.py`](library_management.py) | Tenant ID, Library permissions below | Create, upload to, and inspect a persistent Library without configuring an Agent ID |
+| [`streaming_minimal.py`](streaming_minimal.py) | Print a streamed answer in order, then the final result | None |
+| [`streaming_web_ui_pattern.py`](streaming_web_ui_pattern.py) | Keep the ordered answer and the stream status apart for a web UI | None |
+| [`continuation_demo.py`](continuation_demo.py) | Continue a Task and validate the continuation's result | None |
+| [`tool_execution.py`](tool_execution.py) | Publish one Tool and run it in a Task that the same SDK instance submits | [`DUALEAI_AGENT_ID`](#run-the-tool-examples) |
+| [`simple_agent.py`](simple_agent.py) | Publish a Tool and keep it available until you press Ctrl+C | [`DUALEAI_AGENT_ID`](#run-the-tool-examples) |
+| [`inventory_agent.py`](inventory_agent.py) | Declare sync and async Tools, make one safe to call again, and redact a secret from a Tool error | [`DUALEAI_AGENT_ID`](#run-the-tool-examples) |
+| [`document_upload.py`](document_upload.py) | Upload one document, wait until it is readable, and submit it with a Task | `DUALEAI_TENANT_ID`, [`DUALEAI_AGENT_ID`](#run-the-tool-examples), a synthetic file of a [supported type](https://duale.ai/en/docs/libraries/limits#what-one-file-can-be), [Library permissions](#run-the-document-examples) |
+| [`library_management.py`](library_management.py) | Create a Library, upload a document to it, and read both back | `DUALEAI_TENANT_ID`, [Library permissions](#run-the-document-examples) |
 
-Run the smallest example from the repository root:
+Run each example from the repository root:
 
 ```bash
 python examples/streaming_minimal.py
@@ -46,45 +43,52 @@ python examples/streaming_minimal.py
 
 ## Order and replace streamed content
 
-[Stream an answer](https://duale.ai/en/docs/sdk/streaming) gives the ordering and replacement rule for streamed text.
-The console example [`streaming_minimal.py`](streaming_minimal.py) prints the corrected text again when a late chunk or
-a reset changes text it already printed. [`streaming_web_ui_pattern.py`](streaming_web_ui_pattern.py) keeps the ordered
-text in UI state.
+`response.stream()` yields chunks in arrival order, so put them in answer order yourself.
+[Streaming answers](https://duale.ai/en/docs/sdk/streaming) gives the rule: each restart of the answer starts a higher
+`generation`, so keep the highest one and order its chunks by `sequence`. [`streaming_minimal.py`](streaming_minimal.py)
+applies the rule and reprints the text when a late chunk or a new generation changes it.
+[`streaming_web_ui_pattern.py`](streaming_web_ui_pattern.py) keeps the ordered text in UI state, and both scripts end
+with `await response.model()`, whose value is the result to keep.
 
-## Where your Tools run
+## Run the Tool examples
 
-A registered Tool runs only in a Task that the same SDK instance submitted; [Authoring
-tools](https://duale.ai/en/docs/sdk/tools) explains how Tool Calls reach your function.
+Each Tool example publishes its Tools for your token's Agent Identity and replaces every SDK Tool already published for
+it. Use the token of an Agent Identity reserved for the examples, ask your administrator for its ID, set
+`DUALEAI_AGENT_ID` to it, and run:
+
+```bash
+python examples/tool_execution.py
+```
+
+[SDK Tool serving](https://duale.ai/en/docs/sdk/tools) explains how each Tool Call reaches your function.
 
 ## Run the document examples
 
-Before you run either document workflow, get these permissions:
+Ask your administrator for your Tenant's ID, and set `DUALEAI_TENANT_ID` to it. Each document example needs
+`library:upload` on the Tenant, which every Agent Identity holds by default. Each also needs `library:write` and
+`library:read` on the path of the Library it creates:
 
-- `library:upload` on the Tenant
-- `library:write` on the new Library's path, the resource `library:<path>`
-- `library:read` on that path
+- `document_upload.py` creates its Library under `agent/<DUALEAI_AGENT_ID>/task/`, where your token's Agent Identity
+  holds both by default.
+- `library_management.py` creates its Library under `examples/library-management/`. Ask your administrator to grant
+  your Agent Identity `library:write` and `library:read` on `library:examples/library-management/*`.
 
-The supplied Agent default grants them to an Agent Identity for Libraries under its own `agent/<agent_id>/` path.
-`document_upload.py` creates its Library there when the token belongs to the Agent Identity named by `DUALEAI_AGENT_ID`.
-`library_management.py` creates its Library under `examples/library-management/`, which the Agent default does not
-cover: its caller needs `library:write` and `library:read` on `library:examples/library-management/*`.
-[Library access](https://duale.ai/en/docs/libraries/access#what-each-action-allows) states what each action allows.
+Before you run them, choose who deletes each example's Library: a person with `library:delete` and a
+[passkey or security-key sign-in](https://duale.ai/en/docs/libraries/access#what-each-action-allows) in the Dashboard.
 
-Both examples leave a Library and its document in the configured environment. Arrange cleanup with a person who can
-delete that Library in the Dashboard: an API token cannot delete a whole Library.
-
-Run the document workflows:
+Run the document examples:
 
 ```bash
 python examples/document_upload.py path/to/synthetic-document.pdf
 python examples/library_management.py
 ```
 
+Each example leaves its Library and document, and prints the Library's ID.
+
 ## Project links
 
+- [Package README](../README.md)
 - [SDK documentation](https://duale.ai/en/docs/sdk)
-- [Errors and reliability](https://duale.ai/en/docs/sdk/errors)
-- [SDK package overview](https://github.com/dualeai/dualeai-python/blob/main/README.md)
-- [Release notes](https://github.com/dualeai/dualeai-python/releases)
+- [SDK troubleshooting](https://duale.ai/en/docs/sdk/troubleshooting)
 - [Issues](https://github.com/dualeai/dualeai-python/issues)
 - [Security policy](https://github.com/dualeai/dualeai-python/security/policy)

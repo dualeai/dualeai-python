@@ -1,6 +1,7 @@
 """End-to-end task classification for the SDK-local circuit breaker."""
 
 import asyncio
+import logging
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -71,7 +72,7 @@ class TestTaskCircuitBreaker:
             mock_transport.fail_next_task(HTTPTransportConnectionError("stream lost"))
         elif failure == "auth":
             mock_transport.fail_next_task(HTTPTransportAuthError("denied"))
-        response = await ask(instruction="synthetic", task_id="local-failure", sdk=minimal_mock_sdk)
+        response = await ask(objective="synthetic", task_id="local-failure", sdk=minimal_mock_sdk)
         if failure == "cancel":
             response.task.cancel()
         expected = {"connection": DualeAIConnectionError, "auth": DualeAIAuthError, "cancel": asyncio.CancelledError}
@@ -85,7 +86,7 @@ class TestTaskCircuitBreaker:
         self, minimal_mock_sdk: DualeAISDK, mock_transport: MockHTTPTransport, caplog: pytest.LogCaptureFixture
     ) -> None:
         mock_transport.fail_next_task(HTTPTransportConnectionError("stream lost"))
-        response = await ask(instruction="synthetic", task_id="lost-stream-log", sdk=minimal_mock_sdk)
+        response = await ask(objective="synthetic", task_id="lost-stream-log", sdk=minimal_mock_sdk)
         for _ in range(2):
             with pytest.raises(DualeAIConnectionError):
                 await response.model()
@@ -105,15 +106,47 @@ class TestTaskCircuitBreaker:
         for event_id in (1, 2):
             task_id = f"retryable-{event_id}"
             mock_transport.inject_event(task_id, _task_error(event_id, retryable=True, status=status))
-            response = await ask(instruction="retryable", task_id=task_id, sdk=minimal_mock_sdk)
+            response = await ask(objective="retryable", task_id=task_id, sdk=minimal_mock_sdk)
             with pytest.raises(DualeAIError):
                 await response.model()
 
         request_count = len(mock_transport.get_requests())
         assert minimal_mock_sdk.backpressure_controller.metrics.tasks_failed == 2
         with pytest.raises(RuntimeError, match="task dependency is unavailable"):
-            await ask(instruction="rejected", task_id="retryable-3", sdk=minimal_mock_sdk)
+            await ask(objective="rejected", task_id="retryable-3", sdk=minimal_mock_sdk)
         assert len(mock_transport.get_requests()) == request_count
+
+    async def test_open_circuit_rejection_logs_the_objective_length_and_never_its_text(
+        self,
+        minimal_mock_sdk: DualeAISDK,
+        mock_transport: MockHTTPTransport,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The open-circuit rejection warning carries the Task objective's length, never its text.
+
+        The warning is read from the standard-library record, as the lost-stream case reads its own: a
+        structlog logger that an earlier test in the process used keeps the processor chain it was first
+        built with, so ``structlog.testing.capture_logs`` sees this warning only when no earlier test did.
+        """
+        _use_threshold(minimal_mock_sdk, failures=1)
+        mock_transport.inject_event("opens-circuit", _task_error(1, retryable=True, status=503))
+        response = await ask(objective="retryable", task_id="opens-circuit", sdk=minimal_mock_sdk)
+        with pytest.raises(DualeAIError):
+            await response.model()
+
+        objective = "Refund order 5521"  # 17 characters, counted by hand
+        caplog.set_level(logging.WARNING, logger="dualeai.sdk")
+        with pytest.raises(RuntimeError, match="task dependency is unavailable"):
+            await ask(objective=objective, task_id="rejected-objective", sdk=minimal_mock_sdk)
+
+        entries = [record.msg for record in caplog.records if isinstance(record.msg, dict)]
+        [rejection] = [
+            entry
+            for entry in entries
+            if entry["event"] == "task_submission rejected because the task dependency is unavailable"
+        ]
+        assert rejection["context"] == "objective_length=17"
+        assert objective not in caplog.text
 
     @pytest.mark.parametrize("status", [400, 503])
     async def test_non_retryable_terminal_error_does_not_open(
@@ -127,7 +160,7 @@ class TestTaskCircuitBreaker:
             "business-error",
             _task_error(1, retryable=False, status=status, error_code="CONTENT_FILTERED"),
         )
-        response = await ask(instruction="business", task_id="business-error", sdk=minimal_mock_sdk)
+        response = await ask(objective="business", task_id="business-error", sdk=minimal_mock_sdk)
         with pytest.raises(DualeAIError) as exc_info:
             await response.model()
         assert exc_info.value.problem_details is not None
@@ -135,7 +168,7 @@ class TestTaskCircuitBreaker:
         assert exc_info.value.problem_details.retryable is False
 
         mock_transport.inject_event("healthy-after-business", mock_transport.create_task_completed_event())
-        healthy = await ask(instruction="healthy", task_id="healthy-after-business", sdk=minimal_mock_sdk)
+        healthy = await ask(objective="healthy", task_id="healthy-after-business", sdk=minimal_mock_sdk)
         assert await healthy.model() == "Task completed"
         assert minimal_mock_sdk.backpressure_controller.metrics.tasks_failed == 1
         assert minimal_mock_sdk.backpressure_controller.metrics.tasks_completed == 1
@@ -167,13 +200,13 @@ class TestTaskCircuitBreaker:
                 error_category=error_category,
             ),
         )
-        response = await ask(instruction="terminal", task_id=task_id, sdk=minimal_mock_sdk)
+        response = await ask(objective="terminal", task_id=task_id, sdk=minimal_mock_sdk)
         with pytest.raises(DualeAIError):
             await response.model()
 
         healthy_id = f"healthy-after-{task_id}"
         mock_transport.inject_event(healthy_id, mock_transport.create_task_completed_event())
-        healthy = await ask(instruction="healthy", task_id=healthy_id, sdk=minimal_mock_sdk)
+        healthy = await ask(objective="healthy", task_id=healthy_id, sdk=minimal_mock_sdk)
         assert await healthy.model() == "Task completed"
 
     async def test_connection_failure_counts_as_dependency_failure(
@@ -183,13 +216,13 @@ class TestTaskCircuitBreaker:
     ) -> None:
         _use_threshold(minimal_mock_sdk, failures=1)
 
-        response = await ask(instruction="missing stream", task_id="no-events-0001", sdk=minimal_mock_sdk)
+        response = await ask(objective="missing stream", task_id="no-events-0001", sdk=minimal_mock_sdk)
         mock_transport.signal_stop()
         with pytest.raises(DualeAIConnectionError):
             await response.model()
 
         with pytest.raises(RuntimeError, match="task dependency is unavailable"):
-            await ask(instruction="rejected", task_id="after-connection-error", sdk=minimal_mock_sdk)
+            await ask(objective="rejected", task_id="after-connection-error", sdk=minimal_mock_sdk)
         assert len(mock_transport.get_requests_for_task("after-connection-error")) == 0
 
     async def test_non_retryable_http_problem_does_not_open(
@@ -207,13 +240,13 @@ class TestTaskCircuitBreaker:
         )
         mock_transport.fail_next_task(HTTPTransportConnectionError("HTTP 422", problem_details=problem))
 
-        response = await ask(instruction="invalid", task_id="invalid-http", sdk=minimal_mock_sdk)
+        response = await ask(objective="invalid", task_id="invalid-http", sdk=minimal_mock_sdk)
         with pytest.raises(DualeAIConnectionError) as error:
             await response.model()
         assert error.value.problem_details is problem
 
         mock_transport.inject_event("healthy-after-http", mock_transport.create_task_completed_event())
-        healthy = await ask(instruction="healthy", task_id="healthy-after-http", sdk=minimal_mock_sdk)
+        healthy = await ask(objective="healthy", task_id="healthy-after-http", sdk=minimal_mock_sdk)
         assert await healthy.model() == "Task completed"
 
     async def test_cancelled_admission_does_not_become_a_dependency_failure(
@@ -236,7 +269,7 @@ class TestTaskCircuitBreaker:
                     type="create",
                     task_id="cancelled-admission",
                     routing_policy=RoutingPolicy(),
-                    instruction="cancel",
+                    objective="cancel",
                     deadline=datetime.now(timezone.utc) + timedelta(minutes=1),
                 ),
                 content_callback=None,
@@ -246,5 +279,5 @@ class TestTaskCircuitBreaker:
 
         assert controller.metrics.tasks_failed == 0
         mock_transport.inject_event("healthy-after-cancel", mock_transport.create_task_completed_event())
-        healthy = await ask(instruction="healthy", task_id="healthy-after-cancel", sdk=minimal_mock_sdk)
+        healthy = await ask(objective="healthy", task_id="healthy-after-cancel", sdk=minimal_mock_sdk)
         assert await healthy.model() == "Task completed"

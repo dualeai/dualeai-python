@@ -10,18 +10,21 @@ __all__: list[str] = ["ProblemError"]
 
 
 class ProblemError(BaseModel):
-    """One error item with guidance for AI agents, inside ProblemDetails.errors[]."""
+    """One entry of `ProblemDetails.errors[]`, with guidance for AI agents."""
 
     model_config = ConfigDict(extra="forbid", title="ProblemError", json_schema_extra=None)
-    message: Annotated[Annotated[StrictStr, Field(max_length=1000)], Field(description="Human-readable error message")]
+    message: Annotated[Annotated[StrictStr, Field(max_length=1000)], Field(description="Human-readable error message.")]
     details: Annotated[
-        Annotated[StrictStr, Field(max_length=4000)], Field(description="Technical explanation of the error")
+        Annotated[StrictStr, Field(max_length=4000)], Field(description="Technical explanation of the error.")
     ]
     field: Annotated[
         Union[StrictStr, None],
-        Field(description="Field path if validation error (e.g. 'body.email')", json_schema_extra={"default": None}),
+        Field(
+            description="Path of the invalid field in a validation error, for example 'body.email'.",
+            json_schema_extra={"default": None},
+        ),
     ] = None
     ai_hints: Annotated[
         Union[Annotated[StrictStr, Field(max_length=2000)], None],
-        Field(description="Guidance for AI agents on resolution", json_schema_extra={"default": None}),
+        Field(description="Guidance that helps an AI agent resolve the error.", json_schema_extra={"default": None}),
     ] = None
