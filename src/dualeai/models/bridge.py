@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -14,15 +15,17 @@ from pydantic import (
     BaseModel,
     BeforeValidator,
     ConfigDict,
+    Discriminator,
     Field,
     GetJsonSchemaHandler,
     StrictBool,
     StrictFloat,
     StrictInt,
     StrictStr,
+    Tag,
 )
 from pydantic.json_schema import JsonSchemaValue, SkipJsonSchema
-from pydantic_core import CoreSchema
+from pydantic_core import CoreSchema, PydanticKnownError
 from typing_extensions import TypeAliasType
 
 from dualeai.models import agent_id as agent_id_module
@@ -116,6 +119,27 @@ def _reject_explicit_null(value: object) -> object:
     if value is None:
         raise ValueError("explicit null is not allowed; omit the field instead")
     return value
+
+
+def _validate_union_member_5(value: object) -> str | None:
+    if isinstance(value, BridgeToolResultSuccess):
+        return "BridgeToolResultSuccess"
+    if isinstance(value, BridgeToolResultError):
+        return "BridgeToolResultError"
+    if not isinstance(value, Mapping):
+        return None
+    tags = [
+        tag
+        for tag, fields in {"BridgeToolResultSuccess": ["output"], "BridgeToolResultError": ["message"]}.items()
+        if not value.keys().isdisjoint(fields)
+    ]
+    return tags[0] if len(tags) == 1 else None
+
+
+def _validate_union_object_6(value: object) -> object:
+    if isinstance(value, (Mapping, BridgeToolResultSuccess, BridgeToolResultError)):
+        return value
+    raise PydanticKnownError("dict_type")
 
 
 Bridge = TypeAliasType(
@@ -677,7 +701,18 @@ class BridgeToolResultsRequest(BaseModel):
         Annotated[
             list[
                 Annotated[
-                    Union[BridgeToolResultSuccess, BridgeToolResultError],
+                    Annotated[
+                        Union[
+                            Annotated[BridgeToolResultSuccess, Tag("BridgeToolResultSuccess")],
+                            Annotated[BridgeToolResultError, Tag("BridgeToolResultError")],
+                        ],
+                        Discriminator(
+                            _validate_union_member_5,
+                            custom_error_type="union_member_not_found",
+                            custom_error_message="Input should hold the fields of exactly one variant: output, or message",
+                        ),
+                        BeforeValidator(_validate_union_object_6),
+                    ],
                     Field(description="Tool Result, either success or error."),
                 ]
             ],
