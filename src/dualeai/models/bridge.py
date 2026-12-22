@@ -542,7 +542,7 @@ class BridgeTaskContinueRequest(BaseModel):
     task_id: Annotated[
         task_id_module.TaskId,
         Field(
-            description="Identifier of the new continuation Task, chosen by the caller. It must differ from `parent_task_id`. Use it to read the continuation Task's events and to stop it. A repeated request with the same identifier starts no second Task."
+            description="Identifier of the new continuation Task, chosen by the caller. It must differ from `parent_task_id`. Use it to read the continuation Task's events and to stop it. The identifier names a Task only within its Tenant and Agent Identity. Reuse the identifier of a started Task only to receive its outcome. For 30 days after that Task's submission, a request with the same identifier starts no second Task, even with a different objective."
         ),
     ]
     priority: Annotated[
@@ -608,7 +608,7 @@ class BridgeTaskCreateRequest(BaseModel):
     task_id: Annotated[
         task_id_module.TaskId,
         Field(
-            description="Identifier of the new Task, chosen by the caller. Use it to read the Task's events and to stop the Task. The identifier names a Task only within its tenant and Agent Identity. A repeated request with the same identifier starts no second Task."
+            description="Identifier of the new Task, chosen by the caller. Use it to read the Task's events and to stop the Task. The identifier names a Task only within its Tenant and Agent Identity. Reuse the identifier of a started Task only to receive its outcome. For 30 days after that Task's submission, a request with the same identifier starts no second Task, even with a different objective."
         ),
     ]
     priority: Annotated[
