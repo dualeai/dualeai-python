@@ -124,7 +124,10 @@ ProblemDetailsRetryable = TypeAliasType(
     "ProblemDetailsRetryable",
     Annotated[
         Union[StrictBool, None],
-        Field(description="Whether retrying this operation can succeed.", json_schema_extra={"default": None}),
+        Field(
+            description="Whether retrying this operation might succeed. When it is null, Duale AI cannot tell, so treat the failure as not retryable.",
+            json_schema_extra={"default": None},
+        ),
     ],
 )
 ProblemDetailsSpanId = TypeAliasType(
@@ -241,7 +244,10 @@ class ProblemDetails(BaseModel):
     ] = Field(default_factory=lambda: None, validate_default=False, exclude_if=lambda value: value is None)
     retryable: Annotated[
         ProblemDetailsRetryable,
-        Field(description="Whether retrying this operation can succeed.", json_schema_extra={"default": None}),
+        Field(
+            description="Whether retrying this operation might succeed. When it is null, Duale AI cannot tell, so treat the failure as not retryable.",
+            json_schema_extra={"default": None},
+        ),
     ] = None
     retry_after_seconds: Annotated[
         ProblemDetailsRetryAfterSeconds,

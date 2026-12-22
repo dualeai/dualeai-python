@@ -299,7 +299,7 @@ class LibraryDocumentDeleteRequest(BaseModel):
 
 
 class LibraryErrorCode(str, Enum):
-    """Stable code for a document that could not be added. Each code's description says what happened and what to do next, and a failed document's `detail` carries that text."""
+    """Stable code for a document that could not be added. Each code's description says what happened and, when the fix is not obvious, what to change; a failed document's `detail` carries that text."""
 
     expired_upload = "EXPIRED_UPLOAD"
     document_upload_cancelled = "DOCUMENT_UPLOAD_CANCELLED"
@@ -340,21 +340,21 @@ class LibraryErrorCode(str, Enum):
     @property
     def description(self) -> str:
         return {
-            LibraryErrorCode.expired_upload: "The upload expired before the document was added. Upload the file again.",
-            LibraryErrorCode.document_upload_cancelled: "The document was deleted while it was still queued, so it was not added. To add it, upload the file again.",
+            LibraryErrorCode.expired_upload: "The document had not started processing 24 hours after its upload started, so it was not added.",
+            LibraryErrorCode.document_upload_cancelled: "The document was deleted while it was still queued, so it was not added.",
             LibraryErrorCode.hash_mismatch: "The uploaded bytes do not match the SHA-256 hash declared for the file. Upload the file again from an unchanged copy.",
             LibraryErrorCode.size_mismatch: "The uploaded bytes do not match the size declared for the file. Upload the file again from an unchanged copy.",
             LibraryErrorCode.format_unsupported: "Duale AI does not read this type of file. Convert the file to a supported type, then upload the result.",
             LibraryErrorCode.corrupt_document: "The file is damaged, so Duale AI cannot read it. Save or export the file again from the application that created it, then upload the new copy.",
             LibraryErrorCode.document_too_large: "The file is too large or too complex to read. Upload a smaller or simpler version, or split it into several files.",
-            LibraryErrorCode.encrypted_document: "The file is protected by a password, so Duale AI cannot read it. Remove the protection, then upload the file again.",
+            LibraryErrorCode.encrypted_document: "The file is protected by a password, so Duale AI cannot read it. Remove the protection.",
             LibraryErrorCode.extraction_failed: "Duale AI failed to read any content in this file. Check that the file opens in the application that created it, then fix or convert the file and upload the result.",
             LibraryErrorCode.no_readable_content: "Duale AI found no text or picture to read in this file, for example because its pages are blank. Upload a version of the file that holds text or pictures.",
-            LibraryErrorCode.processing_timeout: "Duale AI ran out of time while it read the requested data or the file. For requested data, select a smaller time window or content range, then send the request again. For a file, upload a smaller or simpler version.",
-            LibraryErrorCode.document_processing_failed: "Duale AI failed to finish processing the document. Upload the file again. If it fails again, contact support.",
+            LibraryErrorCode.processing_timeout: "Duale AI ran out of time while it read the requested data or the file. For requested data, select a smaller time window or content range. For a file, upload a smaller or simpler version.",
+            LibraryErrorCode.document_processing_failed: "A fault in Duale AI, not in the file, caused the failure.",
             LibraryErrorCode.malware_detected: "Duale AI found malware in this file, so it will not read it. Check the file at its source, then upload a clean copy.",
-            LibraryErrorCode.library_deleted: "The Library was deleted. Choose an active Library, then send the request again. A document that was still being added when the Library was deleted is not added. Upload its file to an active Library.",
-            LibraryErrorCode.library_access_revoked: "The identity that uploaded the file lost write access to the Library while the document was being added. Ask an administrator to restore that access, then upload the file again.",
+            LibraryErrorCode.library_deleted: "The Library was deleted. A document that was still being added to it was not added. Upload that document's file, or send the request, to an active Library.",
+            LibraryErrorCode.library_access_revoked: "The identity that uploaded the file lost write access to the Library while the document was being added. Ask an administrator to restore that access.",
         }[self]
 
     @staticmethod
@@ -364,12 +364,12 @@ class LibraryErrorCode(str, Enum):
                 (
                     "EXPIRED_UPLOAD",
                     "Upload Expired",
-                    "The upload expired before the document was added. Upload the file again.",
+                    "The document had not started processing 24 hours after its upload started, so it was not added.",
                 ),
                 (
                     "DOCUMENT_UPLOAD_CANCELLED",
                     "Upload Cancelled",
-                    "The document was deleted while it was still queued, so it was not added. To add it, upload the file again.",
+                    "The document was deleted while it was still queued, so it was not added.",
                 ),
                 (
                     "HASH_MISMATCH",
@@ -399,7 +399,7 @@ class LibraryErrorCode(str, Enum):
                 (
                     "ENCRYPTED_DOCUMENT",
                     "Encrypted Document",
-                    "The file is protected by a password, so Duale AI cannot read it. Remove the protection, then upload the file again.",
+                    "The file is protected by a password, so Duale AI cannot read it. Remove the protection.",
                 ),
                 (
                     "EXTRACTION_FAILED",
@@ -414,12 +414,12 @@ class LibraryErrorCode(str, Enum):
                 (
                     "PROCESSING_TIMEOUT",
                     "Processing Timeout",
-                    "Duale AI ran out of time while it read the requested data or the file. For requested data, select a smaller time window or content range, then send the request again. For a file, upload a smaller or simpler version.",
+                    "Duale AI ran out of time while it read the requested data or the file. For requested data, select a smaller time window or content range. For a file, upload a smaller or simpler version.",
                 ),
                 (
                     "DOCUMENT_PROCESSING_FAILED",
                     "Document Processing Failed",
-                    "Duale AI failed to finish processing the document. Upload the file again. If it fails again, contact support.",
+                    "A fault in Duale AI, not in the file, caused the failure.",
                 ),
                 (
                     "MALWARE_DETECTED",
@@ -429,18 +429,18 @@ class LibraryErrorCode(str, Enum):
                 (
                     "LIBRARY_DELETED",
                     "Library Deleted",
-                    "The Library was deleted. Choose an active Library, then send the request again. A document that was still being added when the Library was deleted is not added. Upload its file to an active Library.",
+                    "The Library was deleted. A document that was still being added to it was not added. Upload that document's file, or send the request, to an active Library.",
                 ),
                 (
                     "LIBRARY_ACCESS_REVOKED",
                     "Library Access Revoked",
-                    "The identity that uploaded the file lost write access to the Library while the document was being added. Ask an administrator to restore that access, then upload the file again.",
+                    "The identity that uploaded the file lost write access to the Library while the document was being added. Ask an administrator to restore that access.",
                 ),
             )
         ).__get_pydantic_json_schema__(core_schema, handler)
         json_schema.update(
             {
-                "description": "Stable code for a document that could not be added. Each code's description says what happened and what to do next, and a failed document's `detail` carries that text."
+                "description": "Stable code for a document that could not be added. Each code's description says what happened and, when the fix is not obvious, what to change; a failed document's `detail` carries that text."
             }
         )
         return json_schema
@@ -470,7 +470,7 @@ class LibraryDocumentFailure(BaseModel):
     detail: Annotated[
         Annotated[StrictStr, Field(max_length=1000)],
         Field(
-            description="What happened and what to do next: the description of `error_code`, the same for every failure with that code."
+            description="What happened and, when the fix is not obvious, what to change: the description of `error_code`, the same for every failure with that code."
         ),
     ]
     instance: Annotated[
@@ -615,7 +615,7 @@ class PublicIndexedDocument(BaseModel):
     failure: Annotated[
         Union[LibraryDocumentFailure, None],
         Field(
-            description="Why the document failed: its code, what to do next, and the request and trace IDs to quote to support when they were recorded. Present when `status` is `failed`, and null otherwise."
+            description="Why the document failed: its code; what happened and, when the fix is not obvious, what to change; and the request and trace IDs to quote to support when they were recorded. Present when `status` is `failed`, and null otherwise."
         ),
     ]
     tags: Annotated[

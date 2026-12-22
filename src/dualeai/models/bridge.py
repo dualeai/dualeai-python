@@ -391,18 +391,20 @@ class BridgeTaskCompletedResponse(BaseModel):
 
 
 class BridgeTaskErrorResponse(BaseModel):
-    """SSE `task.error` event carrying structured Problem Details for a failed Task. Branch on the stable `error_code`. Optional fields state whether a retry can succeed, how long to wait, and whether owner action is required."""
+    """SSE `task.error` event: the Task failed, or Duale AI refused to start it. `data` holds the Problem Details."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
-    type: Annotated[Literal["task.error"], Field(description="Identifies this payload as a Task failure.")]
+    type: Annotated[
+        Literal["task.error"], Field(description="Identifies this payload as a failed Task or a refused Task.")
+    ]
     timestamp: Annotated[
         Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
-        Field(description="Time when the Task failed."),
+        Field(description="Time when the Task failed or Duale AI refused to start it."),
     ]
     data: Annotated[
         problem_details_module.ProblemDetails,
         Field(
-            description="Structured Problem Details for this failure, including a stable `error_code` and optional retry and owner-action guidance."
+            description="Problem Details of this failure. Branch on its stable `error_code`. `retryable` is `true` when a new Task with the same request might succeed without an account or configuration change first. `owner_action_required`, when present, states whether such a change must come first."
         ),
     ]
 
