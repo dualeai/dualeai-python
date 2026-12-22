@@ -517,7 +517,7 @@ class LibraryDocumentListRequest(BaseModel):
         Field(description="Maximum number of documents to return."),
     ]
     cursor: Annotated[
-        Union[Annotated[StrictStr, Field(min_length=1, max_length=512)], None],
+        Union[Annotated[StrictStr, Field(min_length=1, max_length=4096)], None],
         Field(description="Opaque cursor from the prior page, or null for the first page."),
     ]
 
@@ -646,7 +646,7 @@ class LibraryDocumentPage(BaseModel):
         Field(description="Documents on this page, at most the requested limit."),
     ]
     next_cursor: Annotated[
-        Union[Annotated[StrictStr, Field(min_length=1, max_length=512)], None],
+        Union[Annotated[StrictStr, Field(min_length=1, max_length=4096)], None],
         Field(description="Opaque cursor for the next page, or null on the last page."),
     ]
 
