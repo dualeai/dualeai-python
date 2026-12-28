@@ -1,7 +1,5 @@
-"""Auto-generated Pydantic models from the resolved schema compiler graph.
+"""Auto-generated Pydantic models. Do not edit manually.
 
-Import concrete types from their generated schema submodules. This package root exports no model names.
-
-Do not edit manually; Duale AI generates this package from its canonical schemas."""
+Import concrete types from their generated schema submodules. This package root exports no model names."""
 
 __all__: list[str] = []

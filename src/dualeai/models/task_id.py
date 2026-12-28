@@ -1,4 +1,4 @@
-"""Auto-generated Pydantic models from the resolved schema compiler graph. Do not edit manually."""
+"""Auto-generated Pydantic models. Do not edit manually."""
 
 from __future__ import annotations
 

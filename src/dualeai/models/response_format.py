@@ -1,4 +1,4 @@
-"""Auto-generated Pydantic models from the resolved schema compiler graph. Do not edit manually."""
+"""Auto-generated Pydantic models. Do not edit manually."""
 
 from __future__ import annotations
 
@@ -27,10 +27,13 @@ class PredefinedResponseFormat(str, Enum):
     csv = "csv"
 
     @staticmethod
-    def __get_pydantic_json_schema__(core_schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
-        json_schema = handler.resolve_ref_schema(handler(core_schema))
-        json_schema.update({"description": "Predefined format for a common response structure."})
-        return json_schema
+    def __get_pydantic_json_schema__(_schema: CoreSchema, _handler: GetJsonSchemaHandler) -> JsonSchemaValue:
+        return {
+            "title": "PredefinedResponseFormat",
+            "type": "string",
+            "enum": ["text", "json", "markdown", "html", "xml", "yaml", "csv"],
+            "description": "Predefined format for a common response structure.",
+        }
 
 
 class JsonSchemaResponseFormat(BaseModel):
@@ -57,7 +60,7 @@ class JsonSchemaResponseFormat(BaseModel):
 ResponseFormat = TypeAliasType(
     "ResponseFormat",
     Annotated[
-        Union["PredefinedResponseFormat", "JsonSchemaResponseFormat"],
+        Union[PredefinedResponseFormat, JsonSchemaResponseFormat],
         Field(
             title="ResponseFormat",
             description="Format that a Task Result follows.",

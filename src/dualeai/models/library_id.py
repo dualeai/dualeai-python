@@ -1,4 +1,4 @@
-"""Auto-generated Pydantic models from the resolved schema compiler graph. Do not edit manually."""
+"""Auto-generated Pydantic models. Do not edit manually."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing_extensions import TypeAliasType
 __all__: list[str] = ["LibraryId"]
 
 
-def _validate_string_constraints_1(value: object) -> object:
+def _validate_uuid_1(value: object) -> object:
     if not isinstance(value, str):
         return value
     if fullmatch("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", value) is None:
@@ -27,7 +27,7 @@ LibraryId = TypeAliasType(
     Annotated[
         Annotated[
             UUID,
-            BeforeValidator(_validate_string_constraints_1),
+            BeforeValidator(_validate_uuid_1),
             Field(
                 json_schema_extra={"pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}
             ),

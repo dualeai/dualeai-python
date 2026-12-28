@@ -1,8 +1,7 @@
-"""Auto-generated Pydantic models from the resolved schema compiler graph. Do not edit manually."""
+"""Auto-generated Pydantic models. Do not edit manually."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from re import fullmatch
@@ -47,27 +46,7 @@ _PortableJsonValue = TypeAliasType(
 )
 
 
-@dataclass(frozen=True)
-class _EnumSchemaMetadata:
-    choices: tuple[tuple[str, Union[str, None], Union[str, None]], ...]
-
-    def __get_pydantic_json_schema__(self, core_schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
-        json_schema = handler.resolve_ref_schema(handler(core_schema)).copy()
-        json_schema.pop("enum", None)
-        json_schema.pop("const", None)
-        branches: list[JsonSchemaValue] = []
-        for value, title, description in self.choices:
-            branch: JsonSchemaValue = {"const": value}
-            if title is not None:
-                branch["title"] = title
-            if description is not None:
-                branch["description"] = description
-            branches.append(branch)
-        json_schema["oneOf"] = branches
-        return json_schema
-
-
-def _validate_string_constraints_2(value: object) -> object:
+def _validate_date_time_1(value: object) -> object:
     if not isinstance(value, str):
         if not isinstance(value, datetime):
             raise ValueError("date-time input must be an RFC 3339 string or a datetime")
@@ -97,11 +76,11 @@ class AssuranceLevel(str, Enum):
     aal3 = "aal3"
 
     @property
-    def display_title(self) -> Union[str, None]:
+    def display_title(self) -> str | None:
         return {AssuranceLevel.aal1: None, AssuranceLevel.aal2: None, AssuranceLevel.aal3: None}[self]
 
     @property
-    def description(self) -> Union[str, None]:
+    def description(self) -> str | None:
         return {
             AssuranceLevel.aal1: None,
             AssuranceLevel.aal2: None,
@@ -109,20 +88,20 @@ class AssuranceLevel(str, Enum):
         }[self]
 
     @staticmethod
-    def __get_pydantic_json_schema__(core_schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
-        json_schema = _EnumSchemaMetadata(
-            (
-                ("aal1", None, None),
-                ("aal2", None, None),
-                ("aal3", None, "Highest Duale AI assurance level: public-key multi-factor authentication."),
-            )
-        ).__get_pydantic_json_schema__(core_schema, handler)
-        json_schema.update(
-            {
-                "description": "Duale AI assurance level of the sign-in that obtained this token. An Agent Identity reaches at most 'aal2'."
-            }
-        )
-        return json_schema
+    def __get_pydantic_json_schema__(_schema: CoreSchema, _handler: GetJsonSchemaHandler) -> JsonSchemaValue:
+        return {
+            "title": "AssuranceLevel",
+            "type": "string",
+            "oneOf": [
+                {"const": "aal1"},
+                {"const": "aal2"},
+                {
+                    "const": "aal3",
+                    "description": "Highest Duale AI assurance level: public-key multi-factor authentication.",
+                },
+            ],
+            "description": "Duale AI assurance level of the sign-in that obtained this token. An Agent Identity reaches at most 'aal2'.",
+        }
 
 
 class PlatformTokenIssueRequest(BaseModel):
@@ -176,7 +155,7 @@ class PlatformTokenIssueResponse(BaseModel):
     ]
     assurance_level: AssuranceLevel
     valid_until: Annotated[
-        Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_2)],
+        Annotated[AwareDatetime, BeforeValidator(_validate_date_time_1)],
         Field(
             description="Time when the token expires. A revoked token stops working earlier, so the caller must handle a refusal at any time."
         ),

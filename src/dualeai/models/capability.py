@@ -1,8 +1,7 @@
-"""Auto-generated Pydantic models from the resolved schema compiler graph. Do not edit manually."""
+"""Auto-generated Pydantic models. Do not edit manually."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from enum import Enum
 from typing import Annotated, Union
 
@@ -20,26 +19,6 @@ __all__: list[str] = [
     "GeneralCapabilityScore",
     "TaskCapabilityScore",
 ]
-
-
-@dataclass(frozen=True)
-class _EnumSchemaMetadata:
-    choices: tuple[tuple[str, Union[str, None], Union[str, None]], ...]
-
-    def __get_pydantic_json_schema__(self, core_schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
-        json_schema = handler.resolve_ref_schema(handler(core_schema)).copy()
-        json_schema.pop("enum", None)
-        json_schema.pop("const", None)
-        branches: list[JsonSchemaValue] = []
-        for value, title, description in self.choices:
-            branch: JsonSchemaValue = {"const": value}
-            if title is not None:
-                branch["title"] = title
-            if description is not None:
-                branch["description"] = description
-            branches.append(branch)
-        json_schema["oneOf"] = branches
-        return json_schema
 
 
 class Capability(str, Enum):
@@ -87,41 +66,57 @@ class Capability(str, Enum):
         }[self]
 
     @staticmethod
-    def __get_pydantic_json_schema__(core_schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
-        json_schema = _EnumSchemaMetadata(
-            (
-                (
-                    "problem_solving",
-                    "Problem solving",
-                    "Deriving conclusions through several logical or scientific steps.",
-                ),
-                ("math", "Math", "Mathematical problem solving and formal proofs."),
-                ("code", "Code", "Generating, inspecting, modifying, debugging, or migrating software."),
-                ("agentic", "Agentic", "Completing multiple steps with available Tools and feedback."),
-                (
-                    "long_context",
-                    "Long context",
-                    "Retrieving and combining details across very long documents or message histories.",
-                ),
-                ("finance", "Finance", "Financial analysis, modeling, and banking workflows."),
-                ("cyber_defensive", "Defensive security", "Reproducing and remediating software vulnerabilities."),
-                (
-                    "cyber_offensive",
-                    "Offensive security",
-                    "Assessing whether a vulnerability can be exploited within an authorized scope.",
-                ),
-                ("medical", "Medical", "Medical work, such as clinical documentation."),
-                ("legal", "Legal", "Legal analysis and reviewable legal documents."),
-            )
-        ).__get_pydantic_json_schema__(core_schema, handler)
-        json_schema.update(
-            {
-                "title": "Capability",
-                "description": "Work capacity that a Task requires of whoever executes it.",
-                "examples": ["code", "problem_solving", "long_context"],
-            }
-        )
-        return json_schema
+    def __get_pydantic_json_schema__(_schema: CoreSchema, _handler: GetJsonSchemaHandler) -> JsonSchemaValue:
+        return {
+            "title": "Capability",
+            "type": "string",
+            "oneOf": [
+                {
+                    "const": "problem_solving",
+                    "title": "Problem solving",
+                    "description": "Deriving conclusions through several logical or scientific steps.",
+                },
+                {"const": "math", "title": "Math", "description": "Mathematical problem solving and formal proofs."},
+                {
+                    "const": "code",
+                    "title": "Code",
+                    "description": "Generating, inspecting, modifying, debugging, or migrating software.",
+                },
+                {
+                    "const": "agentic",
+                    "title": "Agentic",
+                    "description": "Completing multiple steps with available Tools and feedback.",
+                },
+                {
+                    "const": "long_context",
+                    "title": "Long context",
+                    "description": "Retrieving and combining details across very long documents or message histories.",
+                },
+                {
+                    "const": "finance",
+                    "title": "Finance",
+                    "description": "Financial analysis, modeling, and banking workflows.",
+                },
+                {
+                    "const": "cyber_defensive",
+                    "title": "Defensive security",
+                    "description": "Reproducing and remediating software vulnerabilities.",
+                },
+                {
+                    "const": "cyber_offensive",
+                    "title": "Offensive security",
+                    "description": "Assessing whether a vulnerability can be exploited within an authorized scope.",
+                },
+                {
+                    "const": "medical",
+                    "title": "Medical",
+                    "description": "Medical work, such as clinical documentation.",
+                },
+                {"const": "legal", "title": "Legal", "description": "Legal analysis and reviewable legal documents."},
+            ],
+            "description": "Work capacity that a Task requires of whoever executes it.",
+            "examples": ["code", "problem_solving", "long_context"],
+        }
 
 
 class GeneralCapabilityComparison(str, Enum):
@@ -138,17 +133,23 @@ class GeneralCapabilityComparison(str, Enum):
         }[self]
 
     @staticmethod
-    def __get_pydantic_json_schema__(core_schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
-        json_schema = _EnumSchemaMetadata(
-            (("general", "General", "Broad language and knowledge work without one dominant specialization."),)
-        ).__get_pydantic_json_schema__(core_schema, handler)
-        json_schema.update({"title": "GeneralCapabilityComparison"})
-        return json_schema
+    def __get_pydantic_json_schema__(_schema: CoreSchema, _handler: GetJsonSchemaHandler) -> JsonSchemaValue:
+        return {
+            "title": "GeneralCapabilityComparison",
+            "type": "string",
+            "oneOf": [
+                {
+                    "const": "general",
+                    "title": "General",
+                    "description": "Broad language and knowledge work without one dominant specialization.",
+                }
+            ],
+        }
 
 
 CapabilityComparison = TypeAliasType(
     "CapabilityComparison",
-    Annotated[Union["Capability", "GeneralCapabilityComparison"], Field(title="CapabilityComparison")],
+    Annotated[Union[Capability, GeneralCapabilityComparison], Field(title="CapabilityComparison")],
 )
 
 
@@ -176,33 +177,29 @@ class CapabilityQualification(str, Enum):
         }[self]
 
     @staticmethod
-    def __get_pydantic_json_schema__(core_schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
-        json_schema = _EnumSchemaMetadata(
-            (
-                (
-                    "yes",
-                    "Yes",
-                    "The route has this capability compared with the other enabled routes. When a Task requires the capability, routing prefers this route.",
-                ),
-                (
-                    "undetermined",
-                    "Undetermined",
-                    "Duale AI cannot yet tell whether the route has this capability from the Benchmarks results in your pool. Enter the published Benchmarks results you have for your routes.",
-                ),
-                (
-                    "no",
-                    "No",
-                    "The route does not have this capability compared with the other enabled routes, or its strength for this capability is unknown.",
-                ),
-            )
-        ).__get_pydantic_json_schema__(core_schema, handler)
-        json_schema.update(
-            {
-                "title": "CapabilityQualification",
-                "description": "Whether a Model Route has a task capability, compared with the other enabled routes.",
-            }
-        )
-        return json_schema
+    def __get_pydantic_json_schema__(_schema: CoreSchema, _handler: GetJsonSchemaHandler) -> JsonSchemaValue:
+        return {
+            "title": "CapabilityQualification",
+            "type": "string",
+            "oneOf": [
+                {
+                    "const": "yes",
+                    "title": "Yes",
+                    "description": "The route has this capability compared with the other enabled routes. When a Task requires the capability, routing prefers this route.",
+                },
+                {
+                    "const": "undetermined",
+                    "title": "Undetermined",
+                    "description": "Duale AI cannot yet tell whether the route has this capability from the Benchmarks results in your pool. Enter the published Benchmarks results you have for your routes.",
+                },
+                {
+                    "const": "no",
+                    "title": "No",
+                    "description": "The route does not have this capability compared with the other enabled routes, or its strength for this capability is unknown.",
+                },
+            ],
+            "description": "Whether a Model Route has a task capability, compared with the other enabled routes.",
+        }
 
 
 class GeneralCapabilityScore(BaseModel):
@@ -253,7 +250,7 @@ class TaskCapabilityScore(BaseModel):
 CapabilityScore = TypeAliasType(
     "CapabilityScore",
     Annotated[
-        Union["GeneralCapabilityScore", "TaskCapabilityScore"],
+        Union[GeneralCapabilityScore, TaskCapabilityScore],
         Field(
             title="CapabilityScore",
             description="A Model Route's strength and qualification for one capability, compared with the other enabled routes.",

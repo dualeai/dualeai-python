@@ -1,4 +1,4 @@
-"""Auto-generated Pydantic models from the resolved schema compiler graph. Do not edit manually."""
+"""Auto-generated Pydantic models. Do not edit manually."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing_extensions import TypeAliasType
 __all__: list[str] = ["DocumentId"]
 
 
-def _validate_string_constraints_1(value: object) -> object:
+def _validate_uuid_1(value: object) -> object:
     if not isinstance(value, str):
         return value
     if fullmatch("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", value) is None:
@@ -23,7 +23,7 @@ def _validate_string_constraints_1(value: object) -> object:
 DocumentId = TypeAliasType(
     "DocumentId",
     Annotated[
-        Annotated[UUID, BeforeValidator(_validate_string_constraints_1)],
+        Annotated[UUID, BeforeValidator(_validate_uuid_1)],
         Field(
             title="DocumentId",
             description="Stable document identifier, unique within a Library.",

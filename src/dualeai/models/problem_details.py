@@ -1,4 +1,4 @@
-"""Auto-generated Pydantic models from the resolved schema compiler graph. Do not edit manually."""
+"""Auto-generated Pydantic models. Do not edit manually."""
 
 from __future__ import annotations
 
@@ -25,14 +25,6 @@ from typing_extensions import TypeAliasType
 from dualeai.models import problem_error as problem_error_module
 
 __all__: list[str] = ["ErrorCategory", "ProblemDetails", "TraceId"]
-
-
-def _validate_forbidden_string_pattern_1(value: str) -> str:
-    if search("^0+$", value) is not None:
-        raise ValueError("string matches forbidden pattern")
-    return value
-
-
 _PortableJsonValue = TypeAliasType(
     "_PortableJsonValue",
     Union[
@@ -50,6 +42,12 @@ _PortableJsonValue = TypeAliasType(
 def _reject_explicit_null(value: object) -> object:
     if value is None:
         raise ValueError("explicit null is not allowed; omit the field instead")
+    return value
+
+
+def _validate_forbidden_pattern_1(value: object) -> object:
+    if isinstance(value, str) and search("^0+$", value) is not None:
+        raise ValueError("string matches forbidden pattern")
     return value
 
 
@@ -71,16 +69,19 @@ class ErrorCategory(str, Enum):
     config = "config"
 
     @staticmethod
-    def __get_pydantic_json_schema__(core_schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
-        json_schema = handler.resolve_ref_schema(handler(core_schema))
-        json_schema.update({"description": "Broad failure category for diagnostics and application error handling."})
-        return json_schema
+    def __get_pydantic_json_schema__(_schema: CoreSchema, _handler: GetJsonSchemaHandler) -> JsonSchemaValue:
+        return {
+            "title": "ErrorCategory",
+            "type": "string",
+            "enum": ["transient", "upstream", "integrity", "config"],
+            "description": "Broad failure category for diagnostics and application error handling.",
+        }
 
 
 ProblemDetailsErrorCategory = TypeAliasType(
     "ProblemDetailsErrorCategory",
     Annotated[
-        Union["ErrorCategory", None],
+        Union[ErrorCategory, None],
         Field(
             description="Broad failure category for diagnostics and application error handling.",
             json_schema_extra={"default": None},
@@ -142,7 +143,7 @@ ProblemDetailsSpanId = TypeAliasType(
                     pattern="^[0-9a-f]{16}$",
                     json_schema_extra={"not": {"pattern": "^0+$"}},
                 ),
-                AfterValidator(_validate_forbidden_string_pattern_1),
+                AfterValidator(_validate_forbidden_pattern_1),
             ],
             None,
         ],
@@ -171,7 +172,7 @@ TraceId = TypeAliasType(
             Field(
                 min_length=32, max_length=32, pattern="^[0-9a-f]{32}$", json_schema_extra={"not": {"pattern": "^0+$"}}
             ),
-            AfterValidator(_validate_forbidden_string_pattern_1),
+            AfterValidator(_validate_forbidden_pattern_1),
         ],
         Field(description="Trace ID of a request or an operation. Quote it when you contact support."),
     ],
@@ -179,7 +180,7 @@ TraceId = TypeAliasType(
 ProblemDetailsTraceId = TypeAliasType(
     "ProblemDetailsTraceId",
     Annotated[
-        Union["TraceId", None],
+        Union[TraceId, None],
         Field(description="Identifier of the failed request.", json_schema_extra={"default": None}),
     ],
 )
