@@ -473,18 +473,19 @@ async def test_no_redirect_of_the_storage_is_followed(
 async def test_a_slow_line_has_all_the_time_that_it_needs_while_the_storage_takes_something(
     platform: Platform, libraries: Libraries
 ) -> None:
-    limit = timedelta(seconds=0.4)
-
     async def slowly(reader: StreamReader, size: int) -> bytes:
-        taken, end = b"", time.monotonic() + 2.5 * limit.total_seconds()
-        while time.monotonic() < end:
-            taken += await reader.readexactly(65536)
-            await asyncio.sleep(0.02)
-        return taken + await reader.readexactly(size - len(taken))
+        taken = b""
+        for _ in range(4):
+            # Enough for the SDK to send more each time: Linux holds several megabytes by itself.
+            taken += await reader.readexactly(size // 4)
+            await asyncio.sleep(0.6)
+        return taken
 
-    content = random.randbytes(12 * MEBIBYTE)
+    content = random.randbytes(32 * MEBIBYTE)
     libraries.part_bytes = len(content)
     platform.take = slowly
+    # In all, more than each limit.
+    limit = timedelta(seconds=2)
     async with sdk_on(platform, replace(WAITS, silence=limit, call=limit)) as sdk:
         [receipt] = await sdk.libraries.upload(LIBRARY, [FileData(content, "film.mov")])
     assert libraries.content_of(receipt.document_id) == content

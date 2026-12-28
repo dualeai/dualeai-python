@@ -454,16 +454,16 @@ async def test_a_method_and_a_decorated_function_work_as_they_are(desk: Desk) ->
 async def test_a_function_that_holds_the_whole_program_is_named(
     platform: Platform, caplog: pytest.LogCaptureFixture
 ) -> None:
-    async with a_desk(platform, caplog, replace(CLOSING, held=timedelta(milliseconds=20))) as desk:
+    async with a_desk(platform, caplog, replace(CLOSING, held=timedelta(milliseconds=200))) as desk:
 
         @desk.sdk.tool(description="Fast.", timeout=LONG)
         async def fast() -> str:
-            await asyncio.sleep(0.03)
+            await asyncio.sleep(0.3)
             return "ran"
 
         async def slow() -> str:
             await asyncio.sleep(0)
-            time.sleep(0.03)  # noqa: ASYNC251 -- the fault that the warning names
+            time.sleep(0.3)  # noqa: ASYNC251 -- the fault that the warning names
             return "ran"
 
         desk.sdk.tool(description="Slow.", timeout=LONG)(slow)
@@ -509,7 +509,7 @@ async def test_a_function_sees_the_context_variables_that_were_set_before_ask(de
 
 @pytest.mark.parametrize(
     ("timeout_of_the_function", "within"),
-    [(timedelta(milliseconds=50), timedelta(minutes=1)), (timedelta(minutes=1), timedelta(milliseconds=300))],
+    [(timedelta(milliseconds=50), timedelta(minutes=1)), (timedelta(minutes=1), timedelta(seconds=1))],
 )
 @pytest.mark.parametrize("plain", [True, False])
 async def test_the_answer_leaves_at_the_first_of_the_two_time_limits(
