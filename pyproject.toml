@@ -1,13 +1,13 @@
 [project]
 name = "dualeai"
 version = "0.1.0" # Overwritten by CI from the git tag; see cicd/version.sh and .github/workflows/release.yml
-description = "Async Python SDK for managed Duale AI Tasks and customer-hosted Tools"
+description = "Delegate Tasks to Duale AI from Python, and get checked results"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-requires-python = ">=3.10" # Minimum is 3.10; advertised/tested CPython support is 3.10–3.14. Revisit after 3.10 EOL.
+requires-python = ">=3.11"
 authors = [{ name = "Duale AI" }]
-keywords = ["ai-agents", "agent-sdk", "dualeai", "structured-output", "tool-calling"]
+keywords = ["duale-ai", "ai", "agents", "tasks", "structured-output"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Framework :: AsyncIO",
@@ -16,74 +16,46 @@ classifiers = [
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Programming Language :: Python :: Implementation :: CPython",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Typing :: Typed",
 ]
 dependencies = [
-    "aiofiles~=24.1.0",
-    "aiohttp~=3.13",  # HTTP/SSE transport
-    "cryptography>=48.0.1",  # X25519 + HKDF for the platform token exchange; no upper bound: the app picks the release
+    # An earlier one repeats by itself an upload whose connection was cut, without its bytes, and waits for an answer that
+    # never comes.
+    "aiohttp~=3.14,>=3.14.4",
+    "cryptography>=48.0.1",  # X25519 and HKDF; no upper bound: the application picks the release
     # From 49 on, cryptography publishes no wheel for Intel Macs, so an install there would build it from source.
     "cryptography<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",
-    "hpke-http[aiohttp]~=4.0",  # Protected Task, Agent, and Library metadata traffic
-    "aiojobs~=1.4",
-    "aiosqlite~=0.20",
-    "opentelemetry-api~=1.46",
-    "opentelemetry-exporter-otlp-proto-http~=1.46",
-    "opentelemetry-sdk~=1.46",
-    "pydantic-settings~=2.10",
+    # TODO: `asyncio.timeout()` ends no wait while every thread of `asyncio.to_thread()` is busy: a cancelled call of
+    # hpke-http waits for its encryption, even one that has not begun. Repair it there, then raise the version of hpke-http.
+    "hpke-http[aiohttp]~=4.0",  # The version of the encryption that Duale AI speaks
     # Generated optional-but-non-null fields use Field(exclude_if=...), added in 2.12.
     "pydantic~=2.12",
-    "python-dotenv~=1.0",
-    "redis[hiredis]~=5.2",
-    "structlog~=25.3",
-    "tenacity~=9.0",  # Retry with jitter for SSE reconnection
-    "typing-extensions~=4.12",
-    "uuid-utils~=0.11",
+    "typing-extensions~=4.14",  # TypeForm, and TypeVar with a default
 ]
 
 [project.optional-dependencies]
-# Makes process-wide aiohttp/Redis/SQLite/system-metrics instrumentors available.
-# Installation alone does not activate them: SDK observability configuration and its
-# separate token are still required. Core OpenTelemetry tracing/metrics dependencies
-# remain part of the base install.
-telemetry = [
-    "opentelemetry-instrumentation~=0.67b0",
-    "opentelemetry-instrumentation-aiohttp-client~=0.67b0",
-    "opentelemetry-instrumentation-redis~=0.67b0",
-    "opentelemetry-instrumentation-sqlite3~=0.67b0",
-    "opentelemetry-instrumentation-system-metrics~=0.67b0",
-]
 dev = [
-    "dualeai[telemetry]",  # tests exercise the instrumentation path
-    "aioboto3~=15.5",  # S3 client for presigned URL generation in tests
-    "aioresponses~=0.7",  # aiohttp mocking
-    "freezegun~=1.5",
-    "moto[s3,server]~=5.1",  # Local S3 server for upload integration tests
-    "hypothesis~=6.151",
-    "packaging~=24.2",
-    "psutil~=7.1",
-    "ty~=0.0",
-    "pytest-aiohttp~=1.1",  # Test server fixtures
+    "fastapi~=0.115",  # For an example, like uvicorn
+    "ty~=0.0.115",  # Knows every rule that [tool.ty] names
     "pytest-socket~=0.7",  # Enforce self-contained tests (no real network egress)
     "pytest-asyncio~=1.3",
     "pytest-codspeed~=4.3",
     "pytest-cov~=7.1",
-    "pytest-repeat~=0.9",
     "pytest-timeout~=2.4",
     "pytest-xdist[psutil]~=3.8",
     "pytest~=9.0",
     "ruff~=0.16",
-    "toml~=0.10",
-    "trustme~=1.2",  # Ephemeral loopback TLS certificates for hpke-http integration tests
+    "trustme~=1.2",  # The certificate of the platform that the tests run on this computer
     "twine~=6.0",
+    "uvicorn~=0.34",
     "vulture~=2.14",
 ]
 
@@ -110,12 +82,10 @@ include = ["dualeai*"]
 dualeai = ["py.typed"]
 
 
-[tool.ty.environment]
-python-version = "3.10"
-
-[tool.ty.src]
-# Vulture whitelist uses intentionally undefined names (vulture pattern) — exclude from ty
-exclude = ["vulture_whitelist.py"]
+[[tool.ty.overrides]]
+# Generated: pydantic reads the type of the unknown fields from this annotation.
+include = ["src/dualeai/models/**"]
+rules = { incompatible-attribute-override = "ignore", incompatible-mutable-override = "ignore" }
 
 [tool.ty.terminal]
 error-on-warning = true
@@ -123,26 +93,25 @@ error-on-warning = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 addopts = [
     "--cov=dualeai",               # Package name
     "--cov-report=term-missing", # Show missing lines in terminal
     "--cov-report=html",         # Generate HTML report
     "--cov-fail-under=90",       # Require 90% minimum coverage
     "--tb=short",                # Short traceback format
-    "-v",                        # Verbose output, easier LLM debugging
+    "-v",                        # Names each test
     "--strict-markers",          # Ensure all markers are registered
     "-n",                        # Run tests in parallel
     "auto",                      # Use all available CPUs
     "--ignore=tests/benchmarks", # Benchmarks run separately via test-bench
-    "--disable-socket",          # Self-contained: no real network egress in tests
-    # Permit loopback + the in-process moto S3 test server (0.0.0.0); blocks external egress.
-    "--allow-hosts=127.0.0.1,localhost,::1,0.0.0.0",
+    "--timeout=30",              # A test that waits for ever
+    "--timeout-method=thread",   # Ends the worker. The other one raises an error in what runs then, which can hide it
+    "--allow-hosts=localhost",   # Self-contained: the platform of the tests runs on this computer
 ]
-markers = [
-    "unit: Unit tests with mocked dependencies (fast, no external dependencies)",
-    "integration: Integration tests across multiple production boundaries",
-    "benchmark: CodSpeed performance benchmarks (run separately via test-bench)",
-]
+
+[tool.coverage.run]
+omit = ["*/dualeai/models/*"] # Generated, and mostly declarations: their lines would hide the ones that no test runs.
 
 [tool.ruff]
 line-length = 120
@@ -179,26 +148,12 @@ select = [
 ignore = ["PLR0913", "RUF012"]
 
 [tool.ruff.lint.per-file-ignores]
-"*/models/*.py" = ["F401", "F811", "E501", "PLR2004", "UP007"] # Python 3.10 generated models use typing.Union for runtime forward references.
+"*/models/*.py" = ["E501", "UP007"] # Generated: a description stays on one line, and typing.Union resolves forward references at run time.
+"examples/**/*.py" = ["T201"] # An example prints what it shows.
 "tests/**/*.py" = [
-    "PLR2004",  # Allow magic values in tests
-    "SLF001",   # Allow private member access for testing internals
-    "ARG001",   # Allow unused function args (pytest fixtures)
-    "ARG002",   # Allow unused method args (pytest fixtures)
-    "ARG005",   # Allow unused lambda args (test callbacks)
-    "PLC0415",  # Allow imports inside functions (test isolation)
-    "PERF401",  # Allow manual list comprehension (test clarity)
-    "ASYNC251", # Allow blocking sleep in tests (test timing)
-    "FBT001",   # Allow boolean positional args in tests
-    "FBT002",   # Allow boolean defaults in tests
-    "F841",     # Allow unused variables (intermediate test results)
-    "RUF015",   # Allow list()[0] pattern (test clarity)
-    "SIM105",   # Allow try/except/pass (explicit error handling)
-    "B007",     # Allow unused loop variables
-    "BLE001",   # Allow blind except in test cleanup
-    "PIE810",   # Allow multiple starts/endswith
-    "RUF043",   # Allow unescaped patterns in pytest.raises
-    "RUF059",   # Allow unused unpacked variables
+    "PLR2004", # A test writes the value that it expects.
+    "ARG",     # A fixture, a double or a declared Tool keeps the names of its contract.
+    "FBT001",  # A value that the cases give is a parameter.
 ]
 
 [tool.ruff.lint.flake8-tidy-imports]
@@ -209,17 +164,17 @@ ban-relative-imports = "all"
 "typing_extensions.Any".msg = "Do not use Any. Define the typed boundary."
 "typing.cast".msg = "Do not bypass type checking with cast. Narrow or parse into a typed model."
 "typing_extensions.cast".msg = "Do not bypass type checking with cast. Narrow or parse into a typed model."
-
-[tool.ruff.lint.isort]
-known-first-party = ["dualeai"]
+"hpke_http".msg = "Two major versions of it cannot talk to each other: only events/http_transport.py speaks to it."
 
 [tool.uv]
+# A version younger than a week waits: a stolen release is often found in that time. Our own packages do not wait, so that
+# an example runs with the version that was just published.
 exclude-newer = "7 days"
-exclude-newer-package = { hpke-http = false }
+exclude-newer-package = { dualeai = false, hpke-http = false }
 # Lock only, never published: without it, uv locks for every platform the cryptography release that Intel Macs accept.
 constraint-dependencies = ["cryptography>=51.0.1; sys_platform != 'darwin' or platform_machine != 'x86_64'"]
 
 [tool.vulture]
 exclude = [".venv/", "build/"] # Exclude dependencies and local build artifacts
-min_confidence = 80  # Ignore crap detections
+min_confidence = 80  # Below it, vulture reports names that only Python or a library reads
 sort_by_size = true  # Most impactful issues first

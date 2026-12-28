@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from enum import Enum
+from enum import StrEnum
 from re import fullmatch
 from typing import Annotated, Union
 from uuid import UUID
@@ -111,7 +111,7 @@ AuthzGrantAction = TypeAliasType(
 )
 
 
-class AuthzGrantDecision(str, Enum):
+class AuthzGrantDecision(StrEnum):
     """Effect applied when a grant matches. A matching deny takes precedence over matching allows."""
 
     allow = "allow"
@@ -190,7 +190,7 @@ AuthzGrantSubject = TypeAliasType(
 )
 
 
-class AuthzGrantWarning(str, Enum):
+class AuthzGrantWarning(StrEnum):
     """Warning reported after a grant is created. The grant succeeded, and the warning blocks nothing: use it to review the grant's effect."""
 
     deny_covers_the_writer = "deny_covers_the_writer"
@@ -237,7 +237,7 @@ AuthzGroupName = TypeAliasType(
 )
 
 
-class AuthzPermissionAction(str, Enum):
+class AuthzPermissionAction(StrEnum):
     """One action that a policy can grant, named in full. A pattern such as `library:*` belongs in a grant, not here."""
 
     agent_continue_task = "agent:continue_task"

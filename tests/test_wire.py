@@ -1,165 +1,84 @@
-"""Generated SDK models serialize omission and null according to their schemas."""
+"""An answer of Duale AI is read openly: what a later version adds never breaks an installed one."""
+
+import json
+import traceback
+from collections.abc import AsyncIterator
 
 import pytest
-from pydantic import BaseModel, ValidationError
 
-from dualeai._canonical import canonical_json_bytes
-from dualeai._wire import dump_wire_model
-from dualeai.models.bridge import BridgeToolResultsRequest, BridgeToolResultSuccess
-from dualeai.models.problem_details import ProblemDetails
-from dualeai.models.tool import Parameters, Tool
-from dualeai.tools._json import json_schema_adapter
+from dualeai import DualeAIConnectionError, DualeAIError, DualeAISDK, TaskFailedError, TaskStoppedError
+from tests.support.live_task import LiveTask
+from tests.support.platform import Platform
+from tests.support.shared import sdk_on
 
-pytestmark = pytest.mark.unit
+TASK = "order-1042"
+TIME = "2026-12-28T09:30:00.123456Z"
+SECRET = "the text of a customer"
 
 
-def test_dump_wire_model_omits_unset_optional_nonnull_fields() -> None:
-    parameters = Parameters.model_validate(
-        {
-            "type": "object",
-            "properties": {},
-            "required": [],
-            "additionalProperties": False,
-        }
+@pytest.fixture
+async def sdk(platform: Platform) -> AsyncIterator[DualeAISDK]:
+    async with sdk_on(platform) as one:
+        yield one
+
+
+async def end_of(platform: Platform, sdk: DualeAISDK, event: dict[str, object]) -> DualeAIError:
+    """Give the error of a Task whose last event is this one."""
+    LiveTask(platform, TASK).send(event)
+    with pytest.raises(DualeAIError) as caught:
+        await sdk.open_task(TASK).result()
+    return caught.value
+
+
+async def test_an_unknown_field_is_skipped_at_any_depth(platform: Platform, sdk: DualeAISDK) -> None:
+    error = {"message": "m", "details": "d", "field": None, "later": True}
+    problem = {"title": "Conflict", "status": 409, "detail": "Busy", "error_code": "CONFLICT", "errors": [error]}
+    failed = await end_of(platform, sdk, {"type": "task.error", "later": {"a": [1]}, "data": {**problem, "later": 1}})
+    assert isinstance(failed, TaskFailedError)
+    assert failed.problem_details is not None
+    assert (failed.code, [one.message for one in failed.problem_details.errors]) == ("CONFLICT", ["m"])
+
+
+async def test_a_new_word_of_a_closed_list_is_kept_beside_the_known_ones(platform: Platform, sdk: DualeAISDK) -> None:
+    stopped = await end_of(
+        platform, sdk, {"type": "task.stopped", "cause": "administrator", "reason": "Closed", "later": 1}
     )
-
-    assert "$defs" not in dump_wire_model(parameters)
-
-
-def test_dump_wire_model_preserves_explicit_nullable_null() -> None:
-    problem = ProblemDetails(
-        type="about:blank",
-        title="Example",
-        status=400,
-        detail="Example failure",
-        error_code="EXAMPLE_FAILURE",
-        instance=None,
-    )
-
-    assert dump_wire_model(problem)["instance"] is None
+    assert isinstance(stopped, TaskStoppedError)
+    assert stopped.cause == "administrator"
+    problem = {"title": "t", "status": 500, "detail": "d", "error_code": "NEW_CODE", "error_category": "network"}
+    failed = await end_of(platform, sdk, {"type": "task.error", "data": problem})
+    assert failed.problem_details is not None
+    assert (failed.code, failed.problem_details.error_category) == ("NEW_CODE", "network")
 
 
-def test_generated_tool_omits_absent_defs_during_default_serialization() -> None:
-    tool = Tool.model_validate(
-        {
-            "name": "lookup_stock",
-            "description": "Look up stock.",
-            "parameters": {
-                "type": "object",
-                "properties": {},
-                "required": [],
-                "additionalProperties": False,
-            },
-        }
-    )
-
-    assert "$defs" not in tool.model_dump(mode="json", by_alias=True)["parameters"]
+async def test_the_result_of_a_customer_comes_back_whole(platform: Platform, sdk: DualeAISDK) -> None:
+    text = '{"later":null,"type":"x","avogadro":6.02214076e23,"rows":[{"id":12345678901234567890}],"__proto__":{"a":1}}'
+    result = {"completion": None, "validated_data": json.loads(text), "later": 1}
+    LiveTask(platform, TASK).send({"type": "task.completed", "result": result, "later": 1})
+    assert await sdk.open_task(TASK, result={"type": "object"}).result() == json.loads(text)
 
 
-def test_generated_parameters_preserve_empty_defs_and_reject_null() -> None:
-    parameters = Parameters.model_validate(
-        {
-            "type": "object",
-            "properties": {},
-            "required": [],
-            "additionalProperties": False,
-            "$defs": {},
-        }
-    )
-
-    assert parameters.model_dump(mode="json", by_alias=True)["$defs"] == {}
-    with pytest.raises(ValidationError, match="explicit null is not allowed"):
-        Parameters.model_validate(
-            {
-                "type": "object",
-                "properties": {},
-                "required": [],
-                "additionalProperties": False,
-                "$defs": None,
-            }
-        )
-
-
-def _wire_models() -> list[BaseModel]:
-    """One model per shape the dump has to carry through unchanged.
-
-    Nested models, an explicitly supplied null, every JSON leaf type including
-    a float and a non-ASCII string, and a bounded integer — the one leaf the
-    JSON-shape adapter can still reject.
-    """
-    return [
-        Parameters.model_validate(
-            {
-                "type": "object",
-                "properties": {"city": {"type": "string"}},
-                "required": ["city"],
-                "additionalProperties": False,
-            }
-        ),
-        Tool.model_validate(
-            {
-                "name": "lookup_stock",
-                "description": "Look up stock.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {},
-                    "required": [],
-                    "additionalProperties": False,
-                },
-            }
-        ),
-        ProblemDetails(
-            type="about:blank",
-            title="Example",
-            status=400,
-            detail="Example failure",
-            error_code="EXAMPLE_FAILURE",
-            instance=None,
-        ),
-        BridgeToolResultsRequest(
-            type="tool_results",
-            task_id="task-wire-0001",
-            tool_results=[
-                BridgeToolResultSuccess(
-                    type="success",
-                    tool_call_id="call_0001",
-                    output={
-                        "text": "naïve — ok",
-                        "count": 9007199254740991,
-                        "ratio": 0.5,
-                        "flag": True,
-                        "missing": None,
-                        "items": [1, "two", [3.5], {"four": False}],
-                    },
-                )
-            ],
-        ),
-    ]
-
-
-def test_the_single_pass_leaves_the_wire_bytes_alone() -> None:
-    """The single pass gives byte-for-byte what a second walk would.
-
-    `dump_wire_model` makes one `model_dump` and hands it straight on. The
-    result is hashed into the registered-tool `config_hash`
-    (`LifecycleManager._manifest_snapshot`), so any value `json_schema_adapter`
-    reshaped would move the hash of every agent manifest. The oracle is that
-    adapter, run here on the same dump.
-    """
-    for model in _wire_models():
-        dumped = model.model_dump(mode="json", by_alias=True, exclude_unset=True)
-        assert canonical_json_bytes(dump_wire_model(model)) == canonical_json_bytes(
-            json_schema_adapter.validate_python(dumped)
-        )
-
-
-def test_the_single_pass_still_omits_what_was_never_set() -> None:
-    """exclude_unset is load-bearing, not tidiness.
-
-    A null-dropping reader on the other side of the shared content hash agrees
-    with this dump only while no wire-model field is emitted as an explicit
-    null, which is why the policy survives any change to how the dump is made.
-    """
-    problem = ProblemDetails(title="Example", status=400, detail="Example failure", error_code="EXAMPLE_FAILURE")
-
-    assert set(dump_wire_model(problem)) == {"title", "status", "detail", "error_code"}
+@pytest.mark.parametrize(
+    ("name", "answer", "place"),
+    [
+        ("task.stopped", {"cause": 7, "reason": "Closed"}, "task.stopped.cause"),
+        ("task.stopped", {"type": "task.ended", "cause": "stop_request", "reason": SECRET}, "task.stopped.type"),
+        ("task.completed", {"timestamp": SECRET, "result": {"completion": SECRET}}, "task.completed.timestamp"),
+        ("task.completed", {"result": {"completion": {"a": SECRET}}, "later": 1}, "task.completed.result.completion"),
+        ("task.completed", {}, "task.completed.result"),
+        ("task.completed", None, "task.completed is not JSON"),
+        # Python alone writes it, and no other reader takes it.
+        ("task.completed", {"result": {"validated_data": float("nan")}}, "task.completed is not JSON"),
+    ],
+)
+async def test_a_wrong_answer_is_refused_for_good_with_the_place_and_never_the_value(
+    platform: Platform, sdk: DualeAISDK, name: str, answer: dict[str, object] | None, place: str
+) -> None:
+    data = "" if answer is None else f"data: {json.dumps({'type': name, 'timestamp': TIME, **answer})}\n"
+    last = f"event: {name}\n{data}\n"
+    platform.on("http-bridge", "GET", f"/v1/hpke/tasks/{TASK}", lambda _: [last])
+    with pytest.raises(DualeAIConnectionError) as caught:
+        await sdk.open_task(TASK).result()
+    assert f"cannot read: {place}" in str(caught.value)
+    assert not caught.value.retryable
+    assert SECRET not in "".join(traceback.format_exception(caught.value))

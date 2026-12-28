@@ -1,788 +1,945 @@
-"""Unit tests for attachment preparation and upload handling.
-
-Layered with ``test_attachments_s3.py`` (the end-to-end moto+aiohttp suite):
-
-- ``test_attachments_s3.py`` exercises the full upload pipeline against real
-  moto S3 — that file covers byte-correctness, sha-correctness,
-  Library document creation, varied content, size-only upload body, etc.
-- This file is the focused unit layer. It covers what moto cannot easily
-  observe:
-    - request shape of ``prepare_attachments`` / ``PreparedAttachment``;
-    - the streaming generator ``_stream_file_part`` against real files;
-    - the wire-level retry/Content-Length contract of
-      ``upload_attachment_to_library`` against the S3 presigned URL — using
-      ``aioresponses`` (HTTP-layer boundary mock), not internal collaborator
-      mocks.
-
-The Library transport here is a tiny concrete protocol stub. That is the public
-Protocol boundary the SDK function takes — not an internal SDK collaborator.
-``MagicMock`` would be inappropriate; this thin stub records call shape directly.
-"""
-
-from __future__ import annotations
+"""The files of `ask()`, `next()` and `libraries.upload()`: opened, sent in parts, waited for, or refused."""
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
-from datetime import datetime, timezone
+import io
+import logging
+import os
+import random
+import re
+import tempfile
+import threading
+import time
+import traceback
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
-from uuid import UUID
+from typing import IO
 
-import aiohttp
 import pytest
-from aiohttp import web
-from aioresponses import aioresponses
-from aioresponses.core import RequestCall
-from pydantic import ValidationError
+from aiohttp import StreamReader
 
-from dualeai import DualeAISDK, LibraryUploadError
-from dualeai.attachments import (
-    PreparedAttachment,
-    prepare_attachments,
-    upload_attachment_to_library,
-    upload_attachments_to_library,
+from dualeai import (
+    DualeAIAuthError,
+    DualeAIConnectionError,
+    DualeAISDK,
+    FileData,
+    FileInput,
+    LibraryDocumentReceipt,
+    LibraryUploadError,
+    ProblemDetails,
 )
-from dualeai.events.client import CloudEventsClient
-from dualeai.events.transport import BridgeTaskRequest, HTTPTransportProtocol
-from dualeai.models.bridge import BridgeSSEEvent
-from dualeai.models.library import (
-    LibraryCreateRequest,
-    LibraryDocumentCreateOperationRequest,
-    LibraryDocumentCreateResponse,
-    LibraryDocumentUploadPart,
-    LibraryDocumentUploadRequest,
-    LibraryDocumentUploadResponse,
-    LibraryWithRevision,
+from tests.support.libraries import DOCUMENTS, LIBRARY, ROOT, SIGNATURE, UPLOADS, Document, Libraries
+from tests.support.live_task import settled
+from tests.support.platform import (
+    CUT,
+    Answer,
+    OuterAnswer,
+    OuterReply,
+    OuterRequest,
+    Platform,
+    Received,
+    Reply,
+    problem,
+    running_platform,
 )
+from tests.support.shared import QUICK, sdk_on
 
-_S3_BASE = "https://s3.example.com"
-_TENANT_ID = "tenant-test"
-_RECORDED_LIBRARY_ID = "018f35a8-2e90-7f2c-a6bb-9426f9c1f301"
-_RECORDED_DOCUMENT_ID = "018f35a8-2e90-7f2c-a6bb-9426f9c1f302"
-_UPLOAD_CONTENT_LENGTH_ID = "018f35a8-2e90-7f2c-a6bb-9426f9c1f310"
-_UPLOAD_RETRY_ID = "018f35a8-2e90-7f2c-a6bb-9426f9c1f311"
-_UPLOAD_FAILURE_ID = "018f35a8-2e90-7f2c-a6bb-9426f9c1f312"
-_UPLOAD_SORT_ID = "018f35a8-2e90-7f2c-a6bb-9426f9c1f313"
-_UPLOAD_LIBRARY_RESOLUTION_ID = "018f35a8-2e90-7f2c-a6bb-9426f9c1f314"
-_CALL_SCOPED_LIBRARY_ID = "018f35a8-2e90-7f2c-a6bb-9426f9c1f315"
+TASKS = "/v1/hpke/tasks"
+TASK = "contract-review-1"
+MEBIBYTE = 1024 * 1024
+WAITS = replace(QUICK, attempts=3, document_poll=timedelta(milliseconds=8))
 
 
-# ============================================================================
-# prepare_attachments
-# ============================================================================
+@pytest.fixture
+def libraries(platform: Platform) -> Libraries:
+    platform.on("http-bridge", "POST", TASKS, lambda _: Reply(202))
+    return Libraries(platform)
 
 
-@pytest.mark.unit
-class TestPrepareAttachments:
-    """Test prepare_attachments metadata extraction."""
+@pytest.fixture
+async def sdk(platform: Platform, libraries: Libraries) -> AsyncIterator[DualeAISDK]:
+    async with sdk_on(platform, WAITS) as one:
+        yield one
 
-    def test_single_file(self, make_file):
-        """Normal: single file produces correct metadata."""
-        path = make_file("contract.pdf", size=2048)
-        result = prepare_attachments([(path, "Client contract")])
 
-        assert len(result) == 1
-        att = result[0]
-        assert att.filename == "contract.pdf"
-        assert att.description == "Client contract"
-        assert att.size == 2048
-        assert att.path == path
-        # ``key`` must be a syntactically valid UUID v7 — not just non-empty.
-        # The leading time-ordered 48 bits + version nibble distinguish v7
-        # from v4, so a regressed factory returning ``uuid4`` would fail this.
-        parsed = UUID(att.key)
-        assert parsed.version == 7
+def text_file(text: str, filename: str = "a.txt") -> FileData:
+    return FileData(text.encode(), filename)
 
-    def test_multiple_files(self, make_file):
-        """Normal: multiple files, each gets unique key."""
-        paths = [
-            (make_file("a.pdf", size=100), "File A"),
-            (make_file("b.docx", size=200), "File B"),
-            (make_file("c.xlsx", size=300), "File C"),
-        ]
-        result = prepare_attachments(paths)
 
-        assert len(result) == 3
-        keys = {att.key for att in result}
-        assert len(keys) == 3  # All unique
+def written(folder: Path, name: str, data: bytes) -> Path:
+    path = folder / name
+    path.write_bytes(data)
+    return path
 
-    def test_file_not_found(self, tmp_path: Path):
-        """Out of bounds: nonexistent file raises FileNotFoundError."""
-        missing = tmp_path / "nonexistent.pdf"
-        with pytest.raises(FileNotFoundError, match="nonexistent.pdf"):
-            prepare_attachments([(missing, "Ghost file")])
 
-    def test_one_byte_file(self, make_file):
-        """Edge: 1-byte file is accepted."""
-        path = make_file("tiny.bin", size=1)
-        result = prepare_attachments([(path, "Tiny")])
-        assert result[0].size == 1
+async def attach(sdk: DualeAISDK, platform: Platform, files: Sequence[FileInput]) -> list[dict[str, str]]:
+    """Send the files with a Task, and give what the Task names."""
+    await sdk.ask("Read them.", task_id=TASK, files=files)
+    body = platform.bodies(TASKS)[-1]
+    assert isinstance(body, dict)
+    return body["attachments"]
 
-    def test_empty_file_is_rejected(self, tmp_path: Path):
-        path = tmp_path / "empty.txt"
-        path.touch()
 
-        with pytest.raises(ValueError, match="empty"):
-            prepare_attachments([(path, "Empty")])
+async def refused(work: Awaitable[object]) -> LibraryUploadError:
+    with pytest.raises(LibraryUploadError) as caught:
+        await work
+    return caught.value
 
-    def test_directory_is_rejected(self, tmp_path: Path):
-        with pytest.raises(ValueError, match="regular file"):
-            prepare_attachments([(tmp_path, "Directory")])
 
-    def test_public_filename_and_description_limits_are_checked(self, make_file):
-        path = make_file("valid.txt", size=1)
+def shown_by(error: BaseException) -> str:
+    """All that a crash reporter shows of an error: its text, what caused it, and each local variable of each frame."""
+    shown: list[str] = []
+    left: list[BaseException | None] = [error]
+    while left:
+        one = left.pop()
+        if one is None:
+            continue
+        shown += traceback.format_exception(one)
+        for frame, _ in traceback.walk_tb(one.__traceback__):
+            # The variables of the test itself hold what it looks for.
+            if frame.f_code.co_filename != __file__:
+                shown += [f"{name} = {value!r}" for name, value in frame.f_locals.items()]
+        left += [one.__cause__, one.__context__, *(one.exceptions if isinstance(one, BaseExceptionGroup) else ())]
+    return "\n".join(shown)
 
-        with pytest.raises(ValidationError):
-            PreparedAttachment(
-                key="attachment-key",
-                path=path,
-                filename="x" * 501,
-                description="description",
-                size=1,
-            )
 
-        with pytest.raises(ValidationError):
-            prepare_attachments([(path, "x" * 501)])
+# What the developer gives
 
-    def test_empty_list(self):
-        """Edge: empty input produces empty output."""
-        assert prepare_attachments([]) == []
 
-    def test_frozen_model(self, make_file):
-        """PreparedAttachment is immutable."""
-        path = make_file("test.bin", size=10)
-        att = prepare_attachments([(path, "desc")])[0]
-        field_name = "size"
-        with pytest.raises(ValidationError):
-            setattr(att, field_name, 999)
-
-
-# ============================================================================
-# upload_attachment_to_library — S3 wire-level contract via aioresponses
-# ============================================================================
-
-
-class _RecordingLibraryTransport(HTTPTransportProtocol):
-    """Tiny concrete transport stub for the two methods the uploader calls.
-
-    Not a ``MagicMock``: this is the Protocol boundary the SDK function
-    accepts. It records the requests so tests can assert on the Library
-    side of the contract without touching aiohttp at all. The non-upload
-    Protocol methods are unused on this code path and raise
-    ``NotImplementedError`` rather than silently returning sentinel values.
-
-    Inherits ``HTTPTransportProtocol`` explicitly so static checkers
-    accept it without ``cast`` at every call site.
-    """
-
-    def __init__(
-        self,
-        upload_response: LibraryDocumentUploadResponse,
-        *,
-        library_id: str = _RECORDED_LIBRARY_ID,
-    ) -> None:
-        self._upload_response = upload_response
-        self._library_id = library_id
-        self.library_create_requests: list[LibraryCreateRequest] = []
-        self.library_paths: list[str] = []
-        self.upload_calls: list[LibraryDocumentUploadRequest] = []
-        self.document_create_calls: list[LibraryDocumentCreateOperationRequest] = []
-
-    @property
-    def is_connected(self) -> bool:  # pragma: no cover - protocol stub
-        return True
-
-    async def connect(self) -> None:  # pragma: no cover - protocol stub
-        return None
-
-    async def disconnect(self) -> None:  # pragma: no cover - protocol stub
-        return None
-
-    def run_task(  # pragma: no cover - protocol stub
-        self,
-        request: BridgeTaskRequest,
-        *,
-        accepted_callback: Callable[[], None] | None = None,
-    ) -> AsyncIterator[BridgeSSEEvent]:
-        raise NotImplementedError("_RecordingLibraryTransport only stubs document upload")
-
-    async def create_library(self, request: LibraryCreateRequest) -> LibraryWithRevision:
-        self.library_create_requests.append(request)
-        self.library_paths.append(request.path)
-        now = datetime.now(timezone.utc)
-        return LibraryWithRevision(
-            id=UUID(self._library_id),
-            path=request.path,
-            tags={},
-            updated_by="agent:test",
-            updated_at=now,
-            created_at=now,
-            deleted_at=None,
-        )
-
-    async def create_document_upload(self, request: LibraryDocumentUploadRequest) -> LibraryDocumentUploadResponse:
-        self.upload_calls.append(request)
-        return self._upload_response
-
-    async def create_library_document(
-        self,
-        request: LibraryDocumentCreateOperationRequest,
-    ) -> LibraryDocumentCreateResponse:
-        self.document_create_calls.append(request)
-        return LibraryDocumentCreateResponse(
-            document_id=UUID(_RECORDED_DOCUMENT_ID),
-            library_id=request.library_id,
-            status="queued",
-            location=(f"/v1/hpke/tenants/{_TENANT_ID}/{request.library_id}/documents/{_RECORDED_DOCUMENT_ID}"),
-        )
-
-
-class _SizeRoutedLibraryTransport(_RecordingLibraryTransport):
-    """Return one presigned URL selected by the requested file size."""
-
-    def __init__(
-        self,
-        upload_urls_by_size: dict[int, str],
-        *,
-        document_created: asyncio.Event | None = None,
-    ) -> None:
-        first_size, first_url = next(iter(upload_urls_by_size.items()))
-        super().__init__(
-            LibraryDocumentUploadResponse(
-                upload_id=UUID(int=1),
-                parts=[
-                    LibraryDocumentUploadPart.model_validate(
-                        {
-                            "part_number": 1,
-                            "upload_url": first_url,
-                            "offset": 0,
-                            "length": first_size,
-                        }
-                    )
-                ],
-                expires_at=datetime.now(timezone.utc),
-                parts_expires_at=datetime.now(timezone.utc),
-            )
-        )
-        self._upload_urls_by_size = upload_urls_by_size
-        self._next_upload_id = 2
-        self._document_created = document_created
-
-    async def create_document_upload(
-        self,
-        request: LibraryDocumentUploadRequest,
-    ) -> LibraryDocumentUploadResponse:
-        self.upload_calls.append(request)
-        upload_id = UUID(int=self._next_upload_id)
-        self._next_upload_id += 1
-        now = datetime.now(timezone.utc)
-        return LibraryDocumentUploadResponse(
-            upload_id=upload_id,
-            parts=[
-                LibraryDocumentUploadPart.model_validate(
-                    {
-                        "part_number": 1,
-                        "upload_url": self._upload_urls_by_size[request.size_bytes],
-                        "offset": 0,
-                        "length": request.size_bytes,
-                    }
-                )
-            ],
-            expires_at=now,
-            parts_expires_at=now,
-        )
-
-    async def create_library_document(
-        self,
-        request: LibraryDocumentCreateOperationRequest,
-    ) -> LibraryDocumentCreateResponse:
-        response = await super().create_library_document(request)
-        if self._document_created is not None:
-            self._document_created.set()
-        return response
-
-
-class _ObjectStoreProbe:
-    """Loopback object-store boundary for batch scheduling tests."""
-
-    def __init__(
-        self,
-        *,
-        started_target: int,
-        failure_name: str | None = None,
-        failure_gate: asyncio.Event | None = None,
-        block_successes: bool = False,
-    ) -> None:
-        self.started_target = started_target
-        self.failure_name = failure_name
-        self.failure_gate = failure_gate
-        self.block_successes = block_successes
-        self.started = asyncio.Event()
-        self.release = asyncio.Event()
-        self.started_names: set[str] = set()
-        self.active = 0
-        self.max_active = 0
-
-    async def put(self, request: web.Request) -> web.Response:
-        name = request.match_info["name"]
-        self.active += 1
-        self.max_active = max(self.max_active, self.active)
-        self.started_names.add(name)
-        if len(self.started_names) >= self.started_target:
-            self.started.set()
-        try:
-            if name == self.failure_name:
-                if self.failure_gate is None:
-                    await self.started.wait()
-                else:
-                    await self.failure_gate.wait()
-                return web.Response(status=403, text="Access denied")
-            if self.block_successes:
-                await self.release.wait()
-            return web.Response(status=200, headers={"ETag": f'"etag-{name}"'})
-        finally:
-            self.active -= 1
-
-
-async def _use_attachment_transport(sdk: DualeAISDK, transport: HTTPTransportProtocol) -> None:
-    events_client = CloudEventsClient(sdk.config, transport=transport)
-    await events_client.connect()
-    sdk.events_client = events_client
-
-
-def _put_calls_for(mocked: aioresponses, url: str) -> list[RequestCall]:
-    """Filter aioresponses' recorded PUT calls for a given URL.
-
-    ``aioresponses.requests`` is typed as ``dict | None`` upstream; this
-    helper asserts the dict is present and returns the matching call list
-    so callers don't have to repeat the None check.
-    """
-    requests = mocked.requests
-    assert requests is not None
-    return [
-        call
-        for (method, recorded_url), calls in requests.items()
-        if method == "PUT" and str(recorded_url) == url
-        for call in calls
-    ]
-
-
-def _request_headers(call: RequestCall) -> dict[str, str]:
-    """Extract Headers from an aioresponses RequestCall as a plain dict."""
-    headers = call.kwargs.get("headers", {})
-    if not isinstance(headers, dict):
-        raise AssertionError("aioresponses RequestCall headers must be a dict")
-    return {str(k): str(v) for k, v in headers.items()}
-
-
-def _upload_response(upload_id: str, parts: list[dict[str, object]]) -> LibraryDocumentUploadResponse:
-    now = datetime.now(timezone.utc)
-    return LibraryDocumentUploadResponse(
-        upload_id=UUID(upload_id),
-        parts=[LibraryDocumentUploadPart.model_validate(p) for p in parts],
-        expires_at=now,
-        parts_expires_at=now,
-    )
-
-
-async def _upload_single(
-    transport: HTTPTransportProtocol,
-    s3_session: aiohttp.ClientSession,
-    attachment: PreparedAttachment,
-    library_id: str,
-) -> LibraryDocumentCreateResponse:
-    """Run one real upload with a batch-level part semaphore."""
-    return await upload_attachment_to_library(
-        transport,
-        s3_session,
-        attachment,
-        library_id,
-        asyncio.Semaphore(8),
-    )
-
-
-@pytest.mark.unit
-class TestUploadAttachmentToLibraryWire:
-    """S3 PUT wire contract: Content-Length header, retry policy, ordering.
-
-    Uses ``aioresponses`` to intercept S3 PUTs (HTTP boundary). The Library
-    transport is a tiny recording stub at the Protocol boundary. Byte-
-    correctness and hashing are covered against real moto S3 in
-    ``test_attachments_s3.py``.
-    """
-
-    async def test_content_length_header_set_on_each_put(self, make_attachment):
-        """Each PUT carries an explicit ``Content-Length`` header.
-
-        S3 rejects chunked Transfer-Encoding on presigned URLs, so the SDK
-        MUST set Content-Length itself. ``aiohttp`` does not auto-add it
-        for async-iterable bodies — verifying this guards the contract.
-        """
-        att = make_attachment(size=500)
-        transport = _RecordingLibraryTransport(
-            _upload_response(
-                _UPLOAD_CONTENT_LENGTH_ID,
-                [
-                    {"part_number": 1, "upload_url": f"{_S3_BASE}/p1", "offset": 0, "length": 300},
-                    {"part_number": 2, "upload_url": f"{_S3_BASE}/p2", "offset": 300, "length": 200},
-                ],
-            ),
-        )
-
-        with aioresponses() as mocked:
-            mocked.put(f"{_S3_BASE}/p1", status=200, headers={"ETag": '"e1"'})
-            mocked.put(f"{_S3_BASE}/p2", status=200, headers={"ETag": '"e2"'})
-
-            async with aiohttp.ClientSession() as s3_session:
-                await _upload_single(transport, s3_session, att, _RECORDED_LIBRARY_ID)
-
-            p1_calls = _put_calls_for(mocked, f"{_S3_BASE}/p1")
-            p2_calls = _put_calls_for(mocked, f"{_S3_BASE}/p2")
-            assert len(p1_calls) == 1
-            assert len(p2_calls) == 1
-            assert _request_headers(p1_calls[0])["Content-Length"] == "300"
-            assert _request_headers(p2_calls[0])["Content-Length"] == "200"
-
-    async def test_retry_on_503_then_succeeds(self, make_attachment):
-        """Tenacity retries on S3 503 and succeeds on the second attempt.
-
-        ``aioresponses`` queues 503 then 200 for the same URL — the
-        production tenacity policy must drain both responses.
-        """
-        att = make_attachment(size=100)
-        transport = _RecordingLibraryTransport(
-            _upload_response(
-                _UPLOAD_RETRY_ID,
-                [{"part_number": 1, "upload_url": f"{_S3_BASE}/retry", "offset": 0, "length": 100}],
-            ),
-        )
-
-        with aioresponses() as mocked:
-            mocked.put(f"{_S3_BASE}/retry", status=503, body="Service Unavailable")
-            mocked.put(f"{_S3_BASE}/retry", status=200, headers={"ETag": '"after-retry"'})
-
-            async with aiohttp.ClientSession() as s3_session:
-                await _upload_single(transport, s3_session, att, _RECORDED_LIBRARY_ID)
-
-            put_calls = _put_calls_for(mocked, f"{_S3_BASE}/retry")
-            assert len(put_calls) == 2  # 503 then 200
-
-        # Library document creation carries the etag from the successful retry.
-        assert len(transport.document_create_calls) == 1
-        create_request = transport.document_create_calls[0]
-        assert create_request.document.parts[0].etag == '"after-retry"'
-
-    async def test_no_retry_on_403_permanent_failure(self, make_attachment):
-        """4xx must short-circuit and identify the failed attachment and part.
-
-        ``aioresponses`` queues two 403s; production must consume only
-        the first (no retry) and raise immediately.
-        """
-        att = make_attachment(size=100)
-        transport = _RecordingLibraryTransport(
-            _upload_response(
-                _UPLOAD_FAILURE_ID,
-                [{"part_number": 1, "upload_url": f"{_S3_BASE}/forbidden", "offset": 0, "length": 100}],
-            ),
-        )
-
-        with aioresponses() as mocked:
-            mocked.put(f"{_S3_BASE}/forbidden", status=403, body="Access Denied")
-            # Second response should NEVER be consumed.
-            mocked.put(f"{_S3_BASE}/forbidden", status=200, headers={"ETag": '"never"'})
-
-            async with aiohttp.ClientSession() as s3_session:
-                with pytest.raises(LibraryUploadError, match="HTTP 403") as raised:
-                    await _upload_single(transport, s3_session, att, _RECORDED_LIBRARY_ID)
-
-            put_calls = _put_calls_for(mocked, f"{_S3_BASE}/forbidden")
-            assert len(put_calls) == 1  # No retry on 4xx
-
-        # Document creation must not be invoked on terminal failure.
-        assert transport.document_create_calls == []
-        assert raised.value.attachment_key == att.key
-        assert raised.value.part_number == 1
-
-    async def test_missing_etag_is_a_typed_upload_error(self, make_attachment):
-        att = make_attachment(size=1)
-        transport = _RecordingLibraryTransport(
-            _upload_response(
-                _UPLOAD_FAILURE_ID,
-                [{"part_number": 1, "upload_url": f"{_S3_BASE}/missing-etag", "offset": 0, "length": 1}],
-            )
-        )
-
-        with aioresponses() as mocked:
-            mocked.put(f"{_S3_BASE}/missing-etag", status=200)
-            async with aiohttp.ClientSession() as s3_session:
-                with pytest.raises(LibraryUploadError, match="omitted ETag") as raised:
-                    await _upload_single(transport, s3_session, att, _RECORDED_LIBRARY_ID)
-
-        assert raised.value.attachment_key == att.key
-        assert raised.value.part_number == 1
-
-    async def test_parts_sorted_in_document_create_request(self, make_attachment):
-        """Parts in document creation are sorted by ``part_number``.
-
-        Library may return parts in arbitrary order; the uploader uploads in
-        parallel; the SDK must sort by part_number before document creation.
-        """
-        att = make_attachment(size=200)
-        transport = _RecordingLibraryTransport(
-            _upload_response(
-                _UPLOAD_SORT_ID,
-                [
-                    # Intentionally out of order.
-                    {"part_number": 2, "upload_url": f"{_S3_BASE}/p2", "offset": 100, "length": 100},
-                    {"part_number": 1, "upload_url": f"{_S3_BASE}/p1", "offset": 0, "length": 100},
-                ],
-            ),
-        )
-
-        with aioresponses() as mocked:
-            mocked.put(f"{_S3_BASE}/p1", status=200, headers={"ETag": '"etag-p1"'})
-            mocked.put(f"{_S3_BASE}/p2", status=200, headers={"ETag": '"etag-p2"'})
-
-            async with aiohttp.ClientSession() as s3_session:
-                await _upload_single(transport, s3_session, att, _RECORDED_LIBRARY_ID)
-
-        assert len(transport.document_create_calls) == 1
-        create_request = transport.document_create_calls[0]
-        part_numbers = [part.part_number for part in create_request.document.parts]
-        assert part_numbers == [1, 2]
-        etags = [part.etag for part in create_request.document.parts]
-        assert etags == ['"etag-p1"', '"etag-p2"']
-
-    async def test_document_create_uses_explicit_library_id(self, make_attachment):
-        """Document creation targets the caller's stable Library id."""
-        att = make_attachment(size=50)
-        transport = _RecordingLibraryTransport(
-            _upload_response(
-                _UPLOAD_LIBRARY_RESOLUTION_ID,
-                [{"part_number": 1, "upload_url": f"{_S3_BASE}/library-id", "offset": 0, "length": 50}],
-            ),
-            library_id=_CALL_SCOPED_LIBRARY_ID,
-        )
-
-        with aioresponses() as mocked:
-            mocked.put(f"{_S3_BASE}/library-id", status=200, headers={"ETag": '"etag-lib"'})
-
-            async with aiohttp.ClientSession() as s3_session:
-                await _upload_single(transport, s3_session, att, _CALL_SCOPED_LIBRARY_ID)
-
-        assert transport.library_paths == []
-        assert len(transport.upload_calls) == 1
-        assert transport.upload_calls[0].model_dump(mode="json") == {"size_bytes": 50}
-        assert len(transport.document_create_calls) == 1
-        create_request = transport.document_create_calls[0]
-        assert str(create_request.library_id) == _CALL_SCOPED_LIBRARY_ID
-        create_body = create_request.document.model_dump(mode="json")
-        assert create_body["upload_id"] == _UPLOAD_LIBRARY_RESOLUTION_ID
-        assert "library_path" not in create_body
-
-
-@pytest.mark.unit
-async def test_upload_batch_bounds_real_object_store_requests(aiohttp_server, make_attachment) -> None:
-    probe = _ObjectStoreProbe(started_target=8, block_successes=True)
-    application = web.Application()
-    application.router.add_put("/{name}", probe.put)
-    server = await aiohttp_server(application)
-    attachments = [
-        make_attachment(name=f"file-{index}.bin", size=index + 1).model_copy(update={"key": f"key-{index}"})
-        for index in range(10)
-    ]
-    upload_urls = {attachment.size: str(server.make_url(f"/{attachment.filename}")) for attachment in attachments}
-    transport = _SizeRoutedLibraryTransport(upload_urls)
-
-    batch = asyncio.create_task(upload_attachments_to_library(transport, attachments, _RECORDED_LIBRARY_ID))
-    try:
-        await asyncio.wait_for(probe.started.wait(), timeout=1.0)
-        assert probe.max_active == 8
-    finally:
-        probe.release.set()
-    receipts = await batch
-
-    assert list(receipts) == [attachment.key for attachment in attachments]
-
-
-@pytest.mark.integration
-async def test_many_parts_keep_pending_upload_tasks_bounded(aiohttp_server, make_attachment) -> None:
-    """One large upload schedules a fixed number of part workers."""
-    part_count = 80
-    probe = _ObjectStoreProbe(started_target=8, block_successes=True)
-    application = web.Application()
-    application.router.add_put("/{name}", probe.put)
-    server = await aiohttp_server(application)
-    attachment = make_attachment(name="many-parts.bin", size=part_count)
-    transport = _RecordingLibraryTransport(
-        _upload_response(
-            _UPLOAD_SORT_ID,
-            [
-                {
-                    "part_number": index + 1,
-                    "upload_url": str(server.make_url(f"/part-{index + 1}")),
-                    "offset": index,
-                    "length": 1,
-                }
-                for index in range(part_count)
-            ],
-        )
-    )
-
-    async with aiohttp.ClientSession() as s3_session:
-        baseline_tasks = len(asyncio.all_tasks())
-        upload = asyncio.create_task(_upload_single(transport, s3_session, attachment, _RECORDED_LIBRARY_ID))
-        try:
-            await asyncio.wait_for(probe.started.wait(), timeout=2)
-            pending_task_growth = len(asyncio.all_tasks()) - baseline_tasks
-            assert probe.max_active == 8
-        finally:
-            probe.release.set()
-        await asyncio.wait_for(upload, timeout=5)
-
-    assert pending_task_growth < 40
-    [create] = transport.document_create_calls
-    assert [part.part_number for part in create.document.parts] == list(range(1, part_count + 1))
-
-
-@pytest.mark.unit
-async def test_upload_batch_cancels_a_blocked_object_store_request(aiohttp_server, make_attachment) -> None:
-    probe = _ObjectStoreProbe(started_target=2, failure_name="failed.bin", block_successes=True)
-    application = web.Application()
-    application.router.add_put("/{name}", probe.put)
-    server = await aiohttp_server(application)
-    failed = make_attachment(name="failed.bin", size=1)
-    sibling = make_attachment(name="sibling.bin", size=2).model_copy(update={"key": "sibling-key"})
-    transport = _SizeRoutedLibraryTransport(
-        {
-            failed.size: str(server.make_url("/failed.bin")),
-            sibling.size: str(server.make_url("/sibling.bin")),
-        }
-    )
-
-    try:
-        with pytest.raises(LibraryUploadError, match="HTTP 403") as raised:
-            await asyncio.wait_for(
-                upload_attachments_to_library(transport, [failed, sibling], _RECORDED_LIBRARY_ID),
-                timeout=1.0,
-            )
-    finally:
-        probe.release.set()
-
-    assert raised.value.attachment_key == failed.key
-    assert transport.document_create_calls == []
-
-
-@pytest.mark.unit
-async def test_upload_batch_reports_receipts_completed_before_real_http_failure(
-    aiohttp_server,
-    make_attachment,
+async def test_a_file_of_the_disk_arrives_whole_with_its_name_and_without_its_folder(
+    platform: Platform, libraries: Libraries, sdk: DualeAISDK, tmp_path: Path
 ) -> None:
-    document_created = asyncio.Event()
-    probe = _ObjectStoreProbe(
-        started_target=2,
-        failure_name="failed.bin",
-        failure_gate=document_created,
+    content = random.randbytes(2 * libraries.part_bytes + 500)
+    path = written(tmp_path, "2025.pdf", content)
+    attachments = await attach(sdk, platform, [(path, "Contract in force"), path])
+    assert libraries.paths == [f"agent/stock-desk/task/{TASK}"]
+    described = {one.description: one for one in libraries.documents}
+    assert {one.filename: one.content for one in libraries.documents} == {"2025.pdf": content}
+    assert attachments == [
+        {"key": described["Contract in force"].document_id, "filename": "2025.pdf", "description": "Contract in force"},
+        {"key": described[None].document_id, "filename": "2025.pdf", "description": ""},
+    ]
+    assert str(tmp_path) not in repr([platform.received, [(one.path, one.headers) for one in platform.outer]])
+
+
+class SlowToMove(io.BytesIO):
+    """Gives another reader the time to move the position before the bytes are read."""
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET, /) -> int:
+        position = super().seek(offset, whence)
+        time.sleep(0.002)
+        return position
+
+
+OPENED: dict[str, Callable[[Path], IO[bytes]]] = {
+    "open": lambda path: path.open("rb"),
+    "unbuffered": lambda path: path.open("rb", buffering=0),
+    "in memory": lambda path: io.BytesIO(path.read_bytes()),
+    "slow to move": lambda path: SlowToMove(path.read_bytes()),
+    "small upload": lambda path: spooled(path, max_size=MEBIBYTE),
+    "large upload": lambda path: spooled(path, max_size=1),
+}
+
+
+def spooled(path: Path, *, max_size: int) -> IO[bytes]:
+    """Give the file that a web framework gives: in memory when it is small, on the disk above `max_size`."""
+    upload = tempfile.SpooledTemporaryFile(max_size=max_size)  # noqa: SIM115 -- the test closes it
+    upload.write(path.read_bytes())
+    return upload
+
+
+@pytest.mark.parametrize("form", OPENED)
+async def test_an_open_file_arrives_whole_from_its_start_and_stays_open(
+    platform: Platform, libraries: Libraries, sdk: DualeAISDK, tmp_path: Path, form: str
+) -> None:
+    content = random.randbytes(9 * libraries.part_bytes + 1)
+    with OPENED[form](written(tmp_path, "scan.pdf", content)) as file:
+        file.seek(17)
+        given = FileData(data=file, filename="/home/me/private/scan.pdf", description="A scan")
+        [attachment] = await attach(sdk, platform, [given])
+        assert not file.closed
+    assert (attachment["filename"], attachment["description"]) == ("scan.pdf", "A scan")
+    assert libraries.content_of(attachment["key"]) == content
+
+
+async def test_one_open_file_that_several_calls_send_at_once_arrives_whole_from_each(
+    libraries: Libraries, sdk: DualeAISDK
+) -> None:
+    content = random.randbytes(3 * MEBIBYTE + 1)
+    libraries.part_bytes = MEBIBYTE
+    upload = FileData(SlowToMove(content), "scan.pdf")
+    await asyncio.gather(*(sdk.libraries.upload(LIBRARY, [upload]) for _ in range(4)))
+    assert [one.content == content for one in libraries.documents] == [True] * 4
+
+
+async def test_a_call_that_is_given_up_reads_no_more_of_a_large_file(libraries: Libraries, sdk: DualeAISDK) -> None:
+    reading, given_up = threading.Event(), threading.Event()
+    pieces = 0
+
+    class Large(io.BytesIO):
+        def read(self, size: int | None = -1, /) -> bytes:
+            nonlocal pieces
+            if size:
+                pieces += 1
+                reading.set()
+                given_up.wait(10)
+            return super().read(size)
+
+    sending = asyncio.create_task(sdk.libraries.upload(LIBRARY, [FileData(Large(bytes(5 * MEBIBYTE)), "film.mov")]))
+    await asyncio.to_thread(reading.wait, 10)
+    sending.cancel()
+    assert isinstance(await settled(sending), asyncio.CancelledError)
+    given_up.set()
+    # Waits for the threads, as the end of the program does.
+    await asyncio.get_running_loop().shutdown_default_executor()
+    assert pieces == 1
+    assert not libraries.documents
+
+
+async def test_a_large_open_file_is_never_read_whole(libraries: Libraries, sdk: DualeAISDK) -> None:
+    asked: list[int] = []
+
+    class Large(io.BytesIO):
+        def read(self, size: int | None = -1, /) -> bytes:
+            asked.append(len(self.getvalue()) if size is None or size < 0 else size)
+            return super().read(size)
+
+    content = random.randbytes(5 * MEBIBYTE)
+    libraries.part_bytes = len(content)
+    await sdk.libraries.upload(LIBRARY, [FileData(Large(content), "film.mov")])
+    assert libraries.documents[0].content == content
+    assert max(asked) <= MEBIBYTE
+
+
+async def test_the_name_is_the_last_part_whichever_computer_wrote_it(
+    platform: Platform, libraries: Libraries, sdk: DualeAISDK
+) -> None:
+    names = ["/home/me/private/scan.pdf", "C:\\Users\\me\\scan.pdf", "scan.pdf/", "relevé été.pdf"]
+    attachments = await attach(sdk, platform, [text_file("x", name) for name in names])
+    assert [one["filename"] for one in attachments] == ["scan.pdf", "scan.pdf", "scan.pdf", "relevé été.pdf"]
+
+
+class AsyncUpload:
+    """What a web framework gives a handler. The file is its attribute `file`."""
+
+    file = io.BytesIO(b"a")
+
+    async def read(self, size: int = -1) -> bytes:
+        return self.file.read(size)
+
+    async def seek(self, offset: int) -> None:
+        self.file.seek(offset)
+
+
+NO_FILES: list[tuple[object, type[Exception], str]] = [
+    ("private.txt", TypeError, 'files[1] is not a file: give Path("…"), (Path("…"), "what it is"), or FileData('),
+    (b"private", TypeError, "files[1] is not a file"),
+    ({"path": "private.txt"}, TypeError, "files[1] is not a file"),
+    (("private.txt", "Private"), TypeError, "files[1] is not a file"),
+    ((FileData(b"a", "a.txt"), "Lost if it were taken"), TypeError, "files[1] is not a file"),
+    (None, TypeError, "files[1] is not a file"),
+    ([], TypeError, "files[1] is not a file"),
+    (io.BytesIO(b"a"), TypeError, "files[1] is not a file"),
+    ((Path("a.txt"), 3), TypeError, '"files[1].description" is refused'),
+    ((Path("a.txt"), "x" * 501), ValueError, "at most 500 characters"),
+    (FileData("private", "a.txt"), TypeError, "files[1].data is not bytes or an open file"),  # ty: ignore[invalid-argument-type] -- the fault itself
+    (FileData(Path("a.txt"), "a.txt"), TypeError, "files[1].data is not bytes or an open file"),  # ty: ignore[invalid-argument-type] -- the fault itself
+    (FileData(AsyncUpload(), "a.txt"), TypeError, 'give the "file" of an upload'),  # ty: ignore[invalid-argument-type] -- the fault itself
+    (FileData(b"a", ""), TypeError, "files[1] has no filename"),
+    (FileData(b"a", "/"), TypeError, "files[1] has no filename"),
+    (FileData(b"a", None), TypeError, "files[1] has no filename"),  # ty: ignore[invalid-argument-type] -- the fault itself
+    (FileData(b"a", "x" * 501), ValueError, '"files[1].filename" is refused: String should have at most 500'),
+    (FileData(b"a", "a.txt", "x" * 501), ValueError, '"files[1].description" is refused: String should have at most'),
+]
+
+
+@pytest.mark.parametrize(("given", "kind", "says"), NO_FILES)
+async def test_what_is_no_file_is_refused_before_anything_leaves_and_says_what_to_write(
+    platform: Platform, sdk: DualeAISDK, given: object, kind: type[Exception], says: str
+) -> None:
+    files = [text_file("good"), given]
+    calls: list[Callable[[], Awaitable[object]]] = [
+        lambda: sdk.ask("Read them.", files=files),  # ty: ignore[invalid-argument-type] -- the fault itself
+        lambda: sdk.libraries.upload(LIBRARY, files),  # ty: ignore[invalid-argument-type] -- the fault itself
+    ]
+    for call in calls:
+        with pytest.raises(kind) as wrong:
+            await call()
+        assert says in str(wrong.value)
+        assert "private" not in str(wrong.value)
+    assert not platform.outer
+
+
+@pytest.mark.parametrize("files", [text_file("a"), Path("a.txt"), "a.txt", {Path("a.txt")}, b"a"])
+async def test_files_takes_a_list(platform: Platform, sdk: DualeAISDK, files: object) -> None:
+    with pytest.raises(TypeError, match='"files" takes a list, such as'):
+        await sdk.libraries.upload(LIBRARY, files)  # ty: ignore[invalid-argument-type] -- the fault itself
+    assert not platform.outer
+
+
+OPENED_AS_TEXT: dict[str, Callable[[Path], IO[str]]] = {
+    "open": lambda path: path.open(encoding="utf-8"),
+    "in memory": lambda path: io.StringIO("text"),
+    "temporary": lambda path: tempfile.NamedTemporaryFile("w+"),  # noqa: SIM115 -- the test closes it
+    "upload": lambda path: tempfile.SpooledTemporaryFile(mode="w+"),  # noqa: SIM115 -- the test closes it
+}
+
+
+@pytest.mark.parametrize("form", OPENED_AS_TEXT)
+async def test_a_file_opened_as_text_is_refused_with_what_to_write(
+    platform: Platform, sdk: DualeAISDK, tmp_path: Path, form: str
+) -> None:
+    # The first bytes of a PDF are no text: reading them that way fails too.
+    path = written(tmp_path, "a.pdf", b"%PDF-1.7\n%\xe2\xe3\xcf\xd3")
+    with OPENED_AS_TEXT[form](path) as file, pytest.raises(TypeError) as wrong:
+        await sdk.libraries.upload(LIBRARY, [FileData(file, "a.pdf")])  # ty: ignore[invalid-argument-type] -- the fault itself
+    assert str(wrong.value).startswith('files[0].data is not bytes or an open file: open it with "rb"')
+    assert not platform.outer
+
+
+async def test_a_path_that_gives_no_file_sends_nothing_and_the_error_names_the_file_alone(
+    platform: Platform, sdk: DualeAISDK, tmp_path: Path
+) -> None:
+    folder = tmp_path / "reports"
+    folder.mkdir()
+    # Whoever opens this one waits until somebody writes in it.
+    os.mkfifo(tmp_path / "pipe")
+    wrong = {
+        tmp_path / "none.pdf": '"none.pdf": the file cannot be read (ENOENT). Check its path, its permissions,',
+        written(tmp_path, "a.txt", b"a") / "b.txt": '"b.txt": the file cannot be read (ENOTDIR). Check its path,',
+        folder: '"reports": this is a folder or a device, not a file.',
+        Path("/dev/null"): '"null": this is a folder or a device, not a file.',
+        tmp_path / "pipe": '"pipe": this is a folder or a device, not a file.',
+        written(tmp_path, "none.txt", b""): '"none.txt": the file is empty.',
+    }
+    for path, says in wrong.items():
+        async with asyncio.timeout(10):
+            error = await refused(attach(sdk, platform, [text_file("good"), path]))
+        assert str(error).startswith(says)
+        assert str(tmp_path) not in "".join(traceback.format_exception(error)).split("Error: ")[-1]
+        assert (error.filename, error.task_id, error.retryable) == (path.name, TASK, False)
+        assert error.completed_receipts == ()
+        assert (error.__cause__, error.__context__) == (None, None)
+    assert not platform.outer
+
+
+async def test_an_open_pipe_or_a_closed_file_is_refused_without_a_wait(
+    platform: Platform, sdk: DualeAISDK, tmp_path: Path
+) -> None:
+    out, into = os.pipe()
+    closed = written(tmp_path, "a.txt", b"a").open("rb")
+    closed.close()
+    with open(out, "rb") as pipe, open(into, "wb"):  # noqa: ASYNC230 -- a pipe opens at once
+        for file in (pipe, closed):
+            async with asyncio.timeout(10):
+                error = await refused(sdk.libraries.upload(LIBRARY, [FileData(file, "a.txt")]))
+            assert str(error).startswith('"a.txt": the file cannot be read. Open it with "rb", give it before')
+    assert not platform.outer
+
+
+async def test_an_empty_list_of_files_creates_no_library(
+    platform: Platform, libraries: Libraries, sdk: DualeAISDK
+) -> None:
+    assert await attach(sdk, platform, []) == []
+    assert [one.path for one in platform.received] == [TASKS]
+    assert await sdk.libraries.upload(LIBRARY, []) == ()
+
+
+async def test_a_file_travels_before_its_task_also_with_next(
+    platform: Platform, libraries: Libraries, sdk: DualeAISDK
+) -> None:
+    first = await sdk.ask("Read it.", task_id=TASK, files=[text_file("one")])
+    await first.next("And this one?", task_id="contract-review-2", files=[text_file("two", "b.txt")])
+    assert libraries.paths == ["agent/stock-desk/task/contract-review-1", "agent/stock-desk/task/contract-review-2"]
+    steps = [(one.method, one.path.partition("?")[0]) for one in platform.received]
+    end = steps.index(("POST", TASKS)) + 1
+    assert steps[:end] == [
+        ("POST", ROOT),
+        ("GET", DOCUMENTS),
+        ("POST", UPLOADS),
+        ("POST", DOCUMENTS),
+        *[("GET", DOCUMENTS)] * 2,
+        ("POST", TASKS),
+    ]
+    assert steps[-1] == ("POST", TASKS)
+
+
+# The parts
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        CUT,
+        OuterReply(408),
+        OuterReply(429),
+        OuterReply(500),
+        OuterReply(503),
+        OuterReply(507),
+        *(
+            OuterReply(400, f"<Error><Code>{word}</Code><Message>x</Message></Error>".encode())
+            for word in ("RequestTimeout", "IncompleteBody", "ClientDisconnect")
+        ),
+    ],
+)
+async def test_a_part_that_is_lost_or_refused_for_a_moment_is_sent_again(
+    platform: Platform, libraries: Libraries, sdk: DualeAISDK, fault: OuterAnswer
+) -> None:
+    answers = iter([fault])
+    platform.intercept(lambda one: next(answers, None) if one.method == "PUT" else None)
+    [receipt] = await sdk.libraries.upload(LIBRARY, [text_file("12 units")])
+    assert libraries.content_of(receipt.document_id) == b"12 units"
+    assert (libraries.uploads, libraries.parts) == (1, 2)
+
+
+async def test_a_part_waits_after_too_many_requests(platform: Platform, libraries: Libraries) -> None:
+    times: list[float] = []
+
+    def crowded(one: OuterRequest) -> OuterAnswer:
+        if one.method != "PUT":
+            return None
+        times.append(time.monotonic())
+        return OuterReply(429) if len(times) == 1 else None
+
+    platform.intercept(crowded)
+    async with sdk_on(platform, replace(WAITS, crowded_wait=timedelta(milliseconds=50))) as sdk:
+        await sdk.libraries.upload(LIBRARY, [text_file("a")])
+    assert times[1] - times[0] >= 0.05
+
+
+async def test_a_part_is_given_up_after_the_last_try(platform: Platform, libraries: Libraries, sdk: DualeAISDK) -> None:
+    platform.intercept(lambda one: OuterReply(503) if one.method == "PUT" else None)
+    error = await refused(sdk.libraries.upload(LIBRARY, [text_file("a")]))
+    assert str(error) == '"a.txt": the file storage answered HTTP 503.'
+    assert (error.retryable, error.code, error.task_id) == (True, None, None)
+    assert libraries.parts == WAITS.attempts
+    assert not platform.bodies(DOCUMENTS)
+
+
+@pytest.mark.parametrize(
+    ("answer", "says"),
+    [
+        (OuterReply(403, b"<Error><Code>AccessDenied</Code></Error>"), "the file storage answered HTTP 403."),
+        (OuterReply(400, b"<Error><Code>InvalidDigest</Code></Error>"), "the file storage answered HTTP 400."),
+        (OuterReply(200), 'the file storage gave no "ETag" for a part. Check any proxy or firewall on the way.'),
+        (OuterReply(200, headers={"ETag": ""}), 'the file storage gave no "ETag" for a part.'),
+    ],
+)
+async def test_a_part_that_is_refused_ends_the_file_at_once_with_the_parts_that_wait(
+    platform: Platform, libraries: Libraries, sdk: DualeAISDK, answer: OuterReply, says: str
+) -> None:
+    platform.intercept(lambda one: answer if one.method == "PUT" else None)
+    large = FileData(bytes(40 * libraries.part_bytes), "a.txt")
+    error = await refused(sdk.libraries.upload(LIBRARY, [large]))
+    assert str(error).startswith(f'"a.txt": {says}')
+    assert not error.retryable
+    # One more request, which gives time to the parts that nothing would have stopped.
+    await sdk.ask("Nothing to read.")
+    assert libraries.parts < 20
+    assert not platform.bodies(DOCUMENTS)
+
+
+async def test_a_storage_that_refuses_a_part_on_its_way_is_heard_at_once(
+    platform: Platform, libraries: Libraries, sdk: DualeAISDK
+) -> None:
+    tries = 0
+
+    async def refuses(reader: StreamReader, size: int) -> OuterReply:
+        nonlocal tries
+        tries += 1
+        await reader.read(1)
+        return OuterReply(403)
+
+    libraries.part_bytes = 16 * MEBIBYTE
+    platform.take = refuses
+    error = await refused(sdk.libraries.upload(LIBRARY, [FileData(bytes(16 * MEBIBYTE), "film.mov")]))
+    assert str(error) == '"film.mov": the file storage answered HTTP 403.'
+    assert tries == 1
+
+
+async def test_no_redirect_of_the_storage_is_followed(
+    platform: Platform, libraries: Libraries, sdk: DualeAISDK
+) -> None:
+    for status in (301, 303, 307, 308):
+        elsewhere = OuterReply(status, headers={"Location": f"{platform.endpoint}/elsewhere", "ETag": '"0"'})
+        platform.intercept(lambda one, answer=elsewhere: answer if one.path.startswith("/storage/") else None)
+        error = await refused(sdk.libraries.upload(LIBRARY, [text_file("a")]))
+        assert str(error) == f'"a.txt": the file storage answered HTTP {status}.'
+    assert [one.path for one in platform.outer if one.path.startswith("/elsewhere")] == []
+    assert not libraries.documents
+
+
+async def test_a_slow_line_has_all_the_time_that_it_needs_while_the_storage_takes_something(
+    platform: Platform, libraries: Libraries
+) -> None:
+    limit = timedelta(seconds=0.4)
+
+    async def slowly(reader: StreamReader, size: int) -> bytes:
+        taken, end = b"", time.monotonic() + 2.5 * limit.total_seconds()
+        while time.monotonic() < end:
+            taken += await reader.readexactly(65536)
+            await asyncio.sleep(0.02)
+        return taken + await reader.readexactly(size - len(taken))
+
+    content = random.randbytes(12 * MEBIBYTE)
+    libraries.part_bytes = len(content)
+    platform.take = slowly
+    async with sdk_on(platform, replace(WAITS, silence=limit, call=limit)) as sdk:
+        [receipt] = await sdk.libraries.upload(LIBRARY, [FileData(content, "film.mov")])
+    assert libraries.content_of(receipt.document_id) == content
+    assert libraries.parts == 1
+
+
+async def test_a_storage_that_takes_nothing_ends_the_part(platform: Platform, libraries: Libraries) -> None:
+    async def takes_nothing(reader: StreamReader, size: int) -> bytes:
+        await asyncio.Event().wait()
+        return b""
+
+    # More than the connection holds by itself.
+    libraries.part_bytes = 16 * MEBIBYTE
+    platform.take = takes_nothing
+    async with (
+        sdk_on(platform, replace(WAITS, attempts=2, silence=timedelta(seconds=0.2))) as sdk,
+        asyncio.timeout(10),
+    ):
+        error = await refused(sdk.libraries.upload(LIBRARY, [FileData(bytes(16 * MEBIBYTE), "film.mov")]))
+    assert "within 0.2 s" in str(error)
+    assert error.retryable
+
+
+async def test_a_storage_that_never_opens_the_connection_ends_the_part(
+    platform: Platform, libraries: Libraries
+) -> None:
+    async def says_nothing(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.read()
+        writer.close()
+
+    server = await asyncio.start_server(says_nothing, "127.0.0.1", 0)
+    libraries.storage = f"https://localhost:{server.sockets[0].getsockname()[1]}/storage"
+    async with (
+        server,
+        sdk_on(platform, replace(WAITS, attempts=2, silence=timedelta(seconds=0.2))) as sdk,
+        asyncio.timeout(10),
+    ):
+        error = await refused(sdk.libraries.upload(LIBRARY, [text_file("a")]))
+    assert "within 0.2 s" in str(error)
+
+
+def rewritten(path: Path) -> None:
+    size = path.stat().st_size
+    path.write_bytes(bytes(size))
+
+
+def longer(path: Path) -> None:
+    with path.open("ab") as file:
+        file.write(b"one more line")
+
+
+CHANGES: dict[str, tuple[Callable[[Path], object], str]] = {
+    "longer": (longer, "the file changed while it was read. Send it again once nothing writes to it."),
+    "shorter": (lambda path: os.truncate(path, 5), "the file changed while it was read. Send it again once nothing"),
+    "rewritten": (rewritten, "the file changed while it was read. Send it again once nothing writes to it."),
+    "gone": (Path.unlink, "the file cannot be read (ENOENT). Check its path, its permissions, and that nothing"),
+}
+
+
+@pytest.mark.parametrize("change", CHANGES)
+async def test_a_file_that_changes_while_a_part_travels_creates_no_document(
+    platform: Platform, libraries: Libraries, sdk: DualeAISDK, tmp_path: Path, change: str
+) -> None:
+    path = written(tmp_path, "sales.csv", random.randbytes(16 * MEBIBYTE))
+    do, says = CHANGES[change]
+
+    async def begins(reader: StreamReader, size: int) -> bytes:
+        await reader.readexactly(1)
+        do(path)
+        await reader.readexactly(size - 1)
+        raise AssertionError("the part arrived whole")
+
+    libraries.part_bytes = 16 * MEBIBYTE
+    platform.take = begins
+    async with asyncio.timeout(20):
+        error = await refused(sdk.libraries.upload(LIBRARY, [path]))
+    assert str(error).startswith(f'"sales.csv": {says}')
+    assert not error.retryable
+    assert not platform.bodies(DOCUMENTS)
+
+
+async def test_an_open_file_that_changes_before_its_first_part_creates_no_document(
+    platform: Platform, libraries: Libraries, sdk: DualeAISDK, tmp_path: Path
+) -> None:
+    path = written(tmp_path, "sales.csv", b"12 units")
+
+    def changed(request: Received) -> Reply:
+        rewritten(path)
+        return libraries.open_upload(request)
+
+    platform.on("libraries", "POST", UPLOADS, changed)
+    with path.open("rb") as file:
+        error = await refused(sdk.libraries.upload(LIBRARY, [FileData(file, "sales.csv")]))
+    assert str(error).startswith('"sales.csv": the file changed while it was read.')
+    assert libraries.parts == 0
+
+
+class Crowd:
+    """Holds whoever comes until nobody else does, and notes how many were there at once."""
+
+    def __init__(self) -> None:
+        self.most = 0
+        self._now = 0
+        self._last = 0.0
+
+    async def pass_through(self) -> None:
+        self._now += 1
+        self.most = max(self.most, self._now)
+        self._last = time.monotonic()
+        while time.monotonic() < self._last + 0.05:  # noqa: ASYNC110 -- nothing says that nobody else comes
+            await asyncio.sleep(0.01)
+        self._now -= 1
+
+
+async def test_one_client_sends_some_parts_at_once_and_never_all_of_them_whatever_it_sends(
+    platform: Platform, libraries: Libraries, sdk: DualeAISDK
+) -> None:
+    crowd = Crowd()
+
+    async def part(one: OuterRequest) -> OuterAnswer:
+        if one.method == "PUT":
+            await crowd.pass_through()
+        return None
+
+    platform.intercept(part)
+    files = [FileData(random.randbytes(5 * libraries.part_bytes), f"{number}.bin") for number in range(4)]
+    async with asyncio.timeout(20):
+        await asyncio.gather(sdk.libraries.upload(LIBRARY, files[:2]), attach(sdk, platform, files[2:]))
+    assert len(libraries.documents) == 4
+    assert 1 < crowd.most < 20
+
+
+async def test_one_call_sends_some_files_at_once_and_never_all_of_them(
+    platform: Platform, libraries: Libraries, sdk: DualeAISDK
+) -> None:
+    crowd = Crowd()
+
+    async def add(request: Received) -> Reply:
+        await crowd.pass_through()
+        return libraries.add(request)
+
+    platform.on("libraries", "POST", DOCUMENTS, add)
+    async with asyncio.timeout(20):
+        await sdk.libraries.upload(LIBRARY, [text_file(str(number)) for number in range(20)])
+    assert len(libraries.documents) == 20
+    assert 1 < crowd.most < 20
+
+
+# The address of the storage
+
+
+async def unreachable_storage() -> str:
+    async with running_platform() as gone:
+        return f"{gone.endpoint}/storage"
+
+
+FAULTS: dict[str, type[Exception]] = {
+    "cut": LibraryUploadError,
+    "refused": LibraryUploadError,
+    "no HTTP": LibraryUploadError,
+    "unreachable": LibraryUploadError,
+    "file changed": LibraryUploadError,
+    "unreadable answer": LibraryUploadError,
+    "no permission": DualeAIAuthError,
+    "closed": LibraryUploadError,
+    "given up": TimeoutError,
+}
+
+
+@pytest.mark.parametrize("fault", FAULTS)
+async def test_the_address_of_the_storage_stands_in_no_error_and_no_log(
+    platform: Platform,
+    libraries: Libraries,
+    sdk: DualeAISDK,
+    *,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    fault: str,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    path = written(tmp_path, "a.txt", b"12 units")
+    arrived = asyncio.Event()
+
+    async def answer(one: OuterRequest) -> OuterAnswer:
+        if one.method != "PUT":
+            return None
+        arrived.set()
+        if fault in ("given up", "closed"):
+            await asyncio.Event().wait()
+        no_http = OuterReply(200, headers={"no name": ""})
+        return {"cut": CUT, "no HTTP": no_http, "no permission": None}.get(fault, OuterReply(403))
+
+    def opened(request: Received) -> Reply:
+        if fault == "file changed":
+            rewritten(path)
+        reply = libraries.open_upload(request)
+        if fault == "unreadable answer" and isinstance(reply.json, dict):
+            return replace(reply, json={**reply.json, "upload_id": 3})
+        return reply
+
+    platform.intercept(answer)
+    platform.on("libraries", "POST", UPLOADS, opened)
+    if fault == "no permission":
+        refusal = Reply(403, problem(403, "AUTHORIZATION_FAILED", "library:write is missing"))
+        platform.on("libraries", "POST", DOCUMENTS, lambda _: refusal)
+    if fault == "unreachable":
+        libraries.storage = await unreachable_storage()
+
+    limit = asyncio.timeout(None)
+
+    async def send() -> None:
+        async with limit:
+            await sdk.libraries.upload(LIBRARY, [path])
+
+    sending = asyncio.create_task(send())
+    if fault in ("given up", "closed"):
+        await arrived.wait()
+    if fault == "given up":
+        limit.reschedule(asyncio.get_running_loop().time())
+    elif fault == "closed":
+        await sdk.close()
+    with pytest.raises(FAULTS[fault]) as caught:
+        await sending
+    # A handler can also read what the text of a record was made of.
+    logged = [one for record in caplog.records for one in (record.args if isinstance(record.args, tuple) else ())]
+    errors = [one for one in (caught.value, *logged) if isinstance(one, BaseException)]
+    shown = "\n".join([*map(shown_by, errors), *(record.getMessage() for record in caplog.records)])
+    assert SIGNATURE not in shown
+    assert not re.search(r"localhost:\d+/storage", shown)
+
+
+# The same request, sent again
+
+
+async def test_the_same_request_sent_again_uploads_nothing_and_says_the_same(
+    platform: Platform, libraries: Libraries, sdk: DualeAISDK, tmp_path: Path
+) -> None:
+    content = random.randbytes(libraries.part_bytes + 1)
+    files = [(written(tmp_path, "2025.pdf", content), "Contract in force"), FileData(content, "copy.pdf")]
+    first = await attach(sdk, platform, files)
+    sent = (libraries.uploads, libraries.parts)
+    assert await attach(sdk, platform, files) == first
+    assert (libraries.uploads, libraries.parts) == sent == (2, 4)
+
+
+async def test_only_the_file_that_is_new_or_different_is_sent_again(
+    platform: Platform, libraries: Libraries, sdk: DualeAISDK
+) -> None:
+    kept, _ = await attach(sdk, platform, [text_file("same", "same.txt"), text_file("old!", "b.txt")])
+    assert libraries.uploads == 2
+    files = [text_file("new!", "b.txt"), text_file("same", "c.txt"), text_file("same", "same.txt")]
+    attachments = await attach(sdk, platform, files)
+    assert libraries.uploads == 4
+    assert attachments[2] == kept
+    assert [libraries.content_of(one["key"]) for one in attachments] == [b"new!", b"same", b"same"]
+
+
+async def test_a_file_that_failed_is_sent_again_only_when_the_same_bytes_can_succeed(
+    platform: Platform, libraries: Libraries, sdk: DualeAISDK
+) -> None:
+    files = [text_file("bytes", "scan.pdf")]
+    libraries.refuse("scan.pdf", "DOCUMENT_PROCESSING_FAILED", "A fault in Duale AI caused it.", retryable=True)
+    assert (await refused(attach(sdk, platform, files))).retryable
+    assert (await refused(attach(sdk, platform, files))).retryable
+    assert libraries.uploads == 2
+    # From now on, the documents that are there say that these bytes will never be read.
+    libraries.refuse("scan.pdf", "ENCRYPTED_DOCUMENT", "It is protected by a password.", retryable=False)
+    error = await refused(attach(sdk, platform, files))
+    assert (error.code, error.retryable) == ("ENCRYPTED_DOCUMENT", False)
+    assert libraries.uploads == 2
+
+
+CONFLICT = Reply(409, problem(409, "CONFLICT", "Document initial upload is terminal; start a new upload session"))
+
+
+async def test_a_document_whose_receipt_was_lost_is_found(
+    platform: Platform, libraries: Libraries, sdk: DualeAISDK
+) -> None:
+    libraries.refuse("a.txt", "DOCUMENT_PROCESSING_FAILED", "A fault in Duale AI caused it.", retryable=True)
+    await refused(attach(sdk, platform, [text_file("a")]))
+    # The document of the first try stays there, failed. The one of this try is read.
+    [old] = libraries.documents
+
+    def look(document: Document) -> None:
+        document.status = "failed" if document is old else "ready"
+
+    libraries.look = look
+    tries = 0
+
+    def lost_then_refused(request: Received) -> Answer:
+        nonlocal tries
+        tries += 1
+        if tries > 1:
+            return CONFLICT
+        libraries.add(request)
+        return CUT
+
+    platform.on("libraries", "POST", DOCUMENTS, lost_then_refused)
+    [attachment] = await attach(sdk, platform, [text_file("a")])
+    assert (tries, libraries.uploads) == (2, 2)
+    assert attachment["key"] == libraries.documents[1].document_id
+
+
+async def test_another_conflict_stays_an_error(platform: Platform, libraries: Libraries, sdk: DualeAISDK) -> None:
+    platform.on("libraries", "POST", DOCUMENTS, lambda _: CONFLICT)
+    for call in (attach(sdk, platform, [text_file("a")]), sdk.libraries.upload(LIBRARY, [text_file("a")])):
+        error = await refused(call)
+        assert error.code == "CONFLICT"
+        assert str(error).startswith('"a.txt": Duale AI refused the request. Document initial upload is terminal;')
+
+
+# Until they are read
+
+
+async def test_the_task_leaves_once_every_document_is_ready(
+    platform: Platform, libraries: Libraries, sdk: DualeAISDK
+) -> None:
+    looks: dict[str, int] = {}
+    last = {"a.txt": 2, "b.txt": 5}
+
+    def look(document: Document) -> None:
+        name = document.filename
+        looks[name] = looks.get(name, 0) + 1
+        document.status = "ready" if looks[name] >= last[name] else "a_word_of_a_later_version"
+
+    libraries.look = look
+    attachments = await attach(sdk, platform, [text_file("a", "a.txt"), text_file("b", "b.txt")])
+    assert [one["filename"] for one in attachments] == ["a.txt", "b.txt"]
+    # One reading of the whole list each time, not one for each document.
+    assert looks == {"a.txt": 5, "b.txt": 5}
+
+
+async def test_a_document_that_cannot_be_read_gives_its_name_its_code_and_the_files_that_arrived(
+    platform: Platform, libraries: Libraries, sdk: DualeAISDK
+) -> None:
+    detail = "The file is protected by a password, so Duale AI cannot read it. Remove the protection."
+    libraries.refuse("scan.pdf", "A_CODE_OF_A_LATER_VERSION", detail, retryable=False)
+    names = ["a.txt", "scan.pdf", "c.txt"]
+    error = await refused(attach(sdk, platform, [text_file(name, name) for name in names]))
+    assert str(error) == f'"scan.pdf": {detail}'
+    assert (error.filename, error.code) == ("scan.pdf", "A_CODE_OF_A_LATER_VERSION")
+    assert (error.task_id, error.retryable, error.trace_id) == (TASK, False, "0af7651916cd43dd8448eb211c80319c")
+    assert isinstance(error.problem_details, ProblemDetails)
+    assert error.problem_details.status == 422
+    ids = {one.filename: one.document_id for one in libraries.documents}
+    assert error.completed_receipts == tuple(
+        LibraryDocumentReceipt(document_id=ids[name], library_id=LIBRARY, filename=name) for name in ("a.txt", "c.txt")
     )
-    application = web.Application()
-    application.router.add_put("/{name}", probe.put)
-    server = await aiohttp_server(application)
-    completed = make_attachment(name="completed.bin", size=1)
-    failed = make_attachment(name="failed.bin", size=2).model_copy(update={"key": "failed-key"})
-    transport = _SizeRoutedLibraryTransport(
-        {
-            completed.size: str(server.make_url("/completed.bin")),
-            failed.size: str(server.make_url("/failed.bin")),
-        },
-        document_created=document_created,
+    assert not platform.bodies(TASKS)
+
+
+async def test_a_document_that_somebody_deletes_in_the_meantime_is_an_error_and_not_an_endless_wait(
+    platform: Platform, libraries: Libraries, sdk: DualeAISDK
+) -> None:
+    libraries.look = lambda _: libraries.documents.clear()
+    async with asyncio.timeout(10):
+        error = await refused(attach(sdk, platform, [text_file("a")]))
+    assert str(error) == '"a.txt": the document was deleted before Duale AI had read it.'
+    assert error.retryable
+
+
+# The end of a call
+
+
+async def test_a_file_that_cannot_be_sent_gives_those_that_arrived_also_the_one_on_its_way(
+    platform: Platform, libraries: Libraries, sdk: DualeAISDK
+) -> None:
+    created, was_refused = asyncio.Event(), asyncio.Event()
+
+    async def slow_receipt(request: Received) -> Reply:
+        receipt = libraries.add(request)
+        created.set()
+        # The other file is refused while this receipt is on its way.
+        await was_refused.wait()
+        await asyncio.sleep(0.03)
+        return receipt
+
+    async def answer(one: OuterRequest) -> OuterAnswer:
+        if one.method != "PUT" or one.body == b"arrives":
+            return None
+        await created.wait()
+        was_refused.set()
+        return OuterReply(403)
+
+    platform.on("libraries", "POST", DOCUMENTS, slow_receipt)
+    platform.intercept(answer)
+    error = await refused(sdk.libraries.upload(LIBRARY, [text_file("arrives", "1.txt"), text_file("no", "2.txt")]))
+    assert error.filename == "2.txt"
+    [document] = libraries.documents
+    assert error.completed_receipts == (
+        LibraryDocumentReceipt(document_id=document.document_id, library_id=LIBRARY, filename="1.txt"),
     )
 
-    with pytest.raises(LibraryUploadError, match="HTTP 403") as raised:
-        await upload_attachments_to_library(transport, [completed, failed], _RECORDED_LIBRARY_ID)
 
-    assert raised.value.attachment_key == failed.key
-    assert list(raised.value.completed_receipts) == [completed.key]
-    assert transport.document_create_calls[0].document.filename == completed.filename
-
-
-@pytest.mark.unit
-async def test_upload_batch_rejects_duplicate_keys_and_changed_files(make_attachment) -> None:
-    attachment = make_attachment(name="mutable.bin", size=1)
-    transport = _RecordingLibraryTransport(
-        _upload_response(
-            _UPLOAD_FAILURE_ID,
-            [{"part_number": 1, "upload_url": f"{_S3_BASE}/unused", "offset": 0, "length": 1}],
-        )
-    )
-
-    with pytest.raises(ValueError, match="Duplicate attachment key"):
-        await upload_attachments_to_library(transport, [attachment, attachment], _RECORDED_LIBRARY_ID)
-
-    attachment.path.write_bytes(b"changed")
-    with pytest.raises(ValueError, match="changed after preparation"):
-        await upload_attachments_to_library(transport, [attachment], _RECORDED_LIBRARY_ID)
-
-    assert transport.upload_calls == []
+async def test_after_a_failure_no_other_file_leaves(platform: Platform, libraries: Libraries, sdk: DualeAISDK) -> None:
+    detail = "Document upload exceeds 524288000 byte limit"
+    refusal = Reply(413, problem(413, "DOCUMENT_UPLOAD_TOO_LARGE", detail))
+    platform.on("libraries", "POST", UPLOADS, lambda _: refusal)
+    names = [f"film-{number}.mov" for number in range(20)]
+    error = await refused(sdk.libraries.upload(LIBRARY, [text_file("a", name) for name in names]))
+    # The first files leave together, and any of them can be the first that is refused.
+    assert error.filename in names
+    assert str(error).startswith(f'"{error.filename}": ')
+    assert detail in str(error)
+    assert error.code == "DOCUMENT_UPLOAD_TOO_LARGE"
+    assert libraries.uploads < len(names)
 
 
-# ============================================================================
-# DualeAISDK.upload_attachments — configured or explicit Agent identity
-# ============================================================================
+async def test_a_call_that_fails_before_a_file_leaves_names_the_task(
+    platform: Platform, libraries: Libraries, sdk: DualeAISDK
+) -> None:
+    platform.on("libraries", "POST", ROOT, lambda _: CUT)
+    with pytest.raises(DualeAIConnectionError) as lost:
+        await attach(sdk, platform, [text_file("a")])
+    assert (lost.value.task_id, lost.value.retryable) == (TASK, True)
 
 
-@pytest.mark.unit
-class TestUploadAttachmentsAgentResolution:
-    """Public uploads route through the configured or per-call Agent ID."""
+async def test_a_refused_permission_stays_an_error_of_access(
+    platform: Platform, libraries: Libraries, sdk: DualeAISDK
+) -> None:
+    refusal = Reply(403, problem(403, "AUTHORIZATION_FAILED", "library:upload is missing"))
+    platform.on("libraries", "POST", UPLOADS, lambda _: refusal)
+    with pytest.raises(DualeAIAuthError, match="library:upload is missing"):
+        await sdk.libraries.upload(LIBRARY, [text_file("a")])
 
-    async def test_uses_configured_agent_id(self, minimal_mock_sdk: DualeAISDK, make_attachment) -> None:
-        """The configured Agent identity selects the Task-scoped Library."""
-        att = make_attachment(size=25)
-        transport = _RecordingLibraryTransport(
-            _upload_response(
-                _UPLOAD_LIBRARY_RESOLUTION_ID,
-                [{"part_number": 1, "upload_url": f"{_S3_BASE}/configured-part", "offset": 0, "length": 25}],
-            )
-        )
-        await _use_attachment_transport(minimal_mock_sdk, transport)
 
-        with aioresponses() as mocked:
-            mocked.put(f"{_S3_BASE}/configured-part", status=200, headers={"ETag": '"etag-configured"'})
+@pytest.mark.parametrize("moment", ["travels", "is read"])
+async def test_the_program_or_the_end_of_the_sdk_stops_a_file(
+    platform: Platform, libraries: Libraries, moment: str
+) -> None:
+    reached = asyncio.Event()
 
-            receipts = await minimal_mock_sdk.upload_attachments("task-single-agent", [att])
+    async def never(one: OuterRequest) -> OuterAnswer:
+        if one.method == "PUT":
+            reached.set()
+            await asyncio.Event().wait()
+        return None
 
-        assert transport.library_paths == ["agent/agent-test-default/task/task-single-agent"]
-        assert list(receipts) == [att.key]
-        assert str(receipts[att.key].document_id) == _RECORDED_DOCUMENT_ID
+    if moment == "travels":
+        platform.intercept(never)
+    else:
+        libraries.look = lambda _: reached.set()
+    files = [FileData(random.randbytes(9 * libraries.part_bytes), "a.bin")]
+    async with sdk_on(platform, replace(WAITS, document_poll=timedelta(minutes=8))) as sdk:
+        given_up = asyncio.create_task(attach(sdk, platform, files))
+        await reached.wait()
+        given_up.cancel("the visitor left")
+        with pytest.raises(asyncio.CancelledError, match="the visitor left"):
+            await given_up
 
-    async def test_explicit_agent_id_overrides_configured_identity(
-        self, minimal_mock_sdk: DualeAISDK, make_attachment
-    ) -> None:
-        """An explicit Agent ID selects the Library for this upload."""
-        att = make_attachment(size=30)
-        transport = _RecordingLibraryTransport(
-            _upload_response(
-                _UPLOAD_LIBRARY_RESOLUTION_ID,
-                [{"part_number": 1, "upload_url": f"{_S3_BASE}/override-agent", "offset": 0, "length": 30}],
-            )
-        )
-        await _use_attachment_transport(minimal_mock_sdk, transport)
-
-        with aioresponses() as mocked:
-            mocked.put(f"{_S3_BASE}/override-agent", status=200, headers={"ETag": '"etag-override"'})
-
-            await minimal_mock_sdk.upload_attachments("task-explicit-agent", [att], agent_id="override-agent")
-
-        assert transport.library_paths == ["agent/override-agent/task/task-explicit-agent"]
-
-    async def test_requires_agent_id_when_unconfigured(self, unstarted_sdk_factory, make_attachment) -> None:
-        """A nonempty upload needs an Agent ID from the SDK or the call."""
-        sdk = unstarted_sdk_factory()
-        att = make_attachment(size=10)
-
-        with pytest.raises(ValueError, match="agent_id is required"):
-            await sdk.upload_attachments("task-missing-agent", [att])
-
-    async def test_upload_attachments_accepts_empty_attachment_list(self, unstarted_sdk_factory) -> None:
-        """Empty attachments need no identity or network access."""
-        sdk = unstarted_sdk_factory()
-
-        assert await sdk.upload_attachments("task-empty", []) == {}
+        reached.clear()
+        closed = asyncio.create_task(attach(sdk, platform, files))
+        await reached.wait()
+        async with asyncio.timeout(10):
+            await sdk.close()
+            with pytest.raises(DualeAIConnectionError if moment == "is read" else LibraryUploadError, match="closed"):
+                await closed
+    assert not platform.bodies(TASKS)

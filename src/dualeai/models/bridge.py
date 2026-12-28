@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime
-from enum import Enum
+from enum import StrEnum
 from re import fullmatch
 from typing import Annotated, Literal, Union
 from uuid import UUID
@@ -161,7 +161,7 @@ class AgentDeregistrationMessage(BaseModel):
     ]
 
 
-class HeartbeatStatus(str, Enum):
+class HeartbeatStatus(StrEnum):
     """Whether this SDK process can serve registered Tool Calls."""
 
     healthy = "healthy"
@@ -385,7 +385,7 @@ class BridgeTaskErrorResponse(BaseModel):
     ]
 
 
-class TaskStopCause(str, Enum):
+class TaskStopCause(StrEnum):
     """Why a Task stopped before it completed or failed."""
 
     stop_request = "stop_request"

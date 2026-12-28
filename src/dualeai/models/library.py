@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime
-from enum import Enum
+from enum import StrEnum
 from re import fullmatch
 from typing import Annotated, Literal, Union
 from uuid import UUID
@@ -277,7 +277,7 @@ class LibraryDocumentDeleteRequest(BaseModel):
     ]
 
 
-class LibraryErrorCode(str, Enum):
+class LibraryErrorCode(StrEnum):
     """Stable code for a document that could not be added. Each code's description says what happened and, when the fix is not obvious, what to change; a failed document's `detail` carries that text."""
 
     expired_upload = "EXPIRED_UPLOAD"
@@ -498,7 +498,7 @@ class LibraryDocumentListRequest(BaseModel):
     ]
 
 
-class LibraryResponseDocumentStatus(str, Enum):
+class LibraryResponseDocumentStatus(StrEnum):
     """Document ingestion status. When it is `failed`, `failure` says why."""
 
     queued = "queued"

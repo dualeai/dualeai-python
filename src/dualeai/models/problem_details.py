@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from enum import Enum
+from enum import StrEnum
 from re import search
 from typing import Annotated, Union
 
@@ -60,7 +60,7 @@ ProblemDetailsDetail = TypeAliasType(
 )
 
 
-class ErrorCategory(str, Enum):
+class ErrorCategory(StrEnum):
     """Broad failure category for diagnostics and application error handling."""
 
     transient = "transient"

@@ -1,217 +1,82 @@
-"""Pydantic settings for the Duale AI SDK.
+"""The settings of a client: the options of `create_sdk()`, then the environment."""
 
-Task and Agent requests use the Bridge hpke-http/3 endpoint derived from the
-HTTPS Gateway base. Library metadata requests use a separate protected
-endpoint; ``tenant_id`` is part of their URL. Both endpoints authenticate with
-the platform token issued for the API token. Hosted-tool lifecycle operations
-require ``agent_id``. Attachment uploads
-use the configured Agent ID unless a per-call ID is supplied.
-"""
+import os
+from dataclasses import dataclass
+from types import EllipsisType
+from typing import Final
 
-from pathlib import Path
-from urllib.parse import urlsplit
+from pydantic import SecretStr
+from yarl import URL
 
-from dotenv import find_dotenv
-from pydantic import BaseModel, Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from dualeai.exceptions import ConfigurationError
 
-from dualeai._platform_token import API_TOKEN_PREFIX
-
-
-class ObservabilityConfig(BaseModel):
-    """OpenTelemetry observability configuration."""
-
-    endpoint: str = Field(
-        description=(
-            "Base OTLP/HTTP endpoint for SDK traces and metrics. The SDK does not "
-            "install an OTLP log exporter; host-application logging remains separate."
-        ),
-    )
-    token: str | None = Field(
-        default=None,
-        description=(
-            "Bearer token sent to the OTLP endpoint. Setting it enables SDK telemetry; "
-            "do not reuse the Duale AI API token."
-        ),
-    )
-
-    def get_headers(self) -> dict[str, str]:
-        """Get OTLP headers with authentication token if available."""
-        if self.token:
-            return {"Authorization": f"Bearer {self.token}"}
-        return {}
+_DEFAULT_ENDPOINT: Final = "https://api.beta.duale.ai"
+_NO_TOKEN: Final = (
+    "No API token. Set DUALEAI_TOKEN, or call create_sdk(token=…). An administrator creates the token with its Agent, "
+    "in the Platform. To write and test a program without one, use create_mock_sdk() from dualeai.testing."
+)
 
 
-class DualeAIConfig(BaseSettings):
-    """Configuration loaded from arguments, environment variables, and ``.env``.
+@dataclass(frozen=True)
+class Config:
+    """Where the requests go, and who sends them."""
 
-    Task operations are encrypted, including their method and path. Discovery
-    GET and encrypted POST requests use /http-bridge/v1/hpke. The encrypted
-    operations use these paths without the /http-bridge service name:
-    - POST /v1/hpke/tasks → 202 (create task, type=create)
-    - POST /v1/hpke/tasks → 202 (continue, type=continue)
-    - POST /v1/hpke/tasks → 202 (tool results, type=tool_results)
-    - GET /v1/hpke/tasks/{task_id} → SSE stream (read and reconnect)
-    - POST /v1/hpke/tasks/{task_id}/stop → acceptance receipt (stop request)
+    endpoint: str
+    token: SecretStr
 
-    ``tenant_id`` and ``agent_id`` are not interchangeable with the API token:
-    Library logical routes need ``tenant_id`` and hosted-tool lifecycle calls
-    need ``agent_id``. Ordinary task requests need only the token and endpoint.
 
-    Environment variables:
-    - DUALEAI_TOKEN: API token identifying the caller to Duale AI [required]
-    - DUALEAI_ENDPOINT: HTTPS Gateway base URL [optional]
-    - DUALEAI_TENANT_ID: Library tenant path segment [required for Library operations]
-    - DUALEAI_AGENT_ID: Provisioned identity [required for hosted Tools unless passed to the SDK]
-    - DUALEAI_REDIS_URL: Redis server URL for caching [optional]
-    - DUALEAI_OBSERVABILITY__ENDPOINT: OTLP endpoint URL [optional]
-    - DUALEAI_OBSERVABILITY__TOKEN: OTLP authentication token [optional]
+class Settings:
+    """The options of one client.
+
+    A wrong one raises at once, except a token without a value: the first call refuses it, so that a program can be
+    imported and built without one. The environment is read at the first call of each event loop.
     """
 
-    model_config = SettingsConfigDict(
-        env_file=find_dotenv(),  # Search for .env file iteratively in parent directories
-        env_nested_delimiter="__",  # Support OBSERVABILITY__ENDPOINT format
-        env_prefix="DUALEAI_",  # Prefix specific to Duale AI SDK
-        extra="ignore",  # Ignore extra env vars
-        use_attribute_docstrings=True,
-    )
+    def __init__(self, *, token: str | EllipsisType | None, endpoint: str | EllipsisType) -> None:
+        # An empty text is how a missing setting often arrives.
+        if token is None or (isinstance(token, str) and not token.strip()):
+            self._token = None
+        else:
+            self._token = token if token is ... else _checked_token(token, '"token"')
+        self._endpoint = None if endpoint is ... else _checked_endpoint(endpoint, '"endpoint"')
 
-    # Protected API authentication.
-    # Default None — pydantic-settings fills from DUALEAI_TOKEN env var.
-    # Validator ensures a valid token is present after all sources are loaded.
-    token: str | None = Field(
-        default=None,
-        max_length=256,
-        description=(
-            f"API token identifying the caller to Duale AI, which exchanges it for the credential "
-            f"that opens every tunnel; starts with {API_TOKEN_PREFIX}. "
-            "Provided through the Duale AI workspace access handoff. "
-            "Set via DUALEAI_TOKEN environment variable."
-        ),
-    )
-
-    @field_validator("token")
-    @classmethod
-    def validate_token_present_and_format(cls, v: str | None) -> str:
-        """Validate the token is present and carries the platform's credential prefix.
-
-        THE PREFIX IS THE ONLY LOCAL RULE, and there is no length floor. This
-        token identifies the caller to Duale AI, which exchanges it for the
-        credential that opens every tunnel; the 32-byte floor RFC 9180 sets is
-        on that derived credential and belongs to the issuer, not here.
-        Everything else about this credential's shape is the issuer's to
-        choose, so a second bound here would go stale unnoticed.
-
-        The prefix holds in both directions: a token the platform mints is
-        accepted, and one carrying the ``duale_`` package prefix instead is
-        refused.
-        """
-        if v is None:
-            raise ValueError(
-                "token is required. Set DUALEAI_TOKEN environment variable or pass token= to DualeAIConfig(). "
-                "Obtain a token through your Duale AI workspace access handoff."
+    def read(self) -> Config:
+        """Give the settings, with those of the environment."""
+        endpoint = self._endpoint or _checked_endpoint(
+            os.environ.get("DUALEAI_ENDPOINT") or _DEFAULT_ENDPOINT, "DUALEAI_ENDPOINT"
+        )
+        if self._token is None:
+            raise ConfigurationError(
+                'The option "token" has no value. The SDK does not take DUALEAI_TOKEN in its place, since a client '
+                "without a token would then act as your own Agent. Leave the option out to use DUALEAI_TOKEN."
             )
-        if not v.startswith(API_TOKEN_PREFIX):
-            raise ValueError(
-                f"token must start with {API_TOKEN_PREFIX!r}. "
-                "Obtain a valid token through your Duale AI workspace access handoff."
-            )
-        return v
+        return Config(endpoint=endpoint, token=_token_of_environment() if self._token is ... else self._token)
 
-    # Gateway base for the two protected service endpoints.
-    endpoint: str = Field(
-        default="https://api.beta.duale.ai",
-        description="HTTPS Gateway base URL for protected Task, Agent, and Library metadata APIs",
+
+def _token_of_environment() -> SecretStr:
+    token = os.environ.get("DUALEAI_TOKEN")
+    if not token:
+        raise ConfigurationError(_NO_TOKEN)
+    return _checked_token(token, "DUALEAI_TOKEN")
+
+
+def _checked_token(value: object, name: str) -> SecretStr:
+    """Refuse a character that a header refuses: its error would quote the token."""
+    # The space, and what comes before it, stand below "!".
+    if isinstance(value, str) and value.startswith("dualeai_") and all("!" <= letter <= "~" for letter in value):
+        return SecretStr(value)
+    raise ConfigurationError(
+        f'{name} is not an API token, which starts with "dualeai_" and has no space or line end. Copy it again.'
     )
 
-    tenant_id: str | None = Field(
-        default=None,
-        min_length=1,
-        description=(
-            "Tenant URL segment required by Library operations; ordinary task requests do not read this field."
-        ),
-    )
 
-    agent_id: str | None = Field(
-        default=None,
-        min_length=3,
-        max_length=50,
-        pattern="^[a-zA-Z][a-zA-Z0-9_-]*$",
-        description=(
-            "Provisioned agent identifier used by hosted-tool lifecycle calls. "
-            "Attachment uploads use it unless an agent_id is supplied for that call."
-        ),
-    )
-
-    @field_validator("endpoint")
-    @classmethod
-    def validate_endpoint(cls, v: str) -> str:
-        """Validate the HTTPS Gateway base URL."""
-        parts = urlsplit(v)
-        if (
-            parts.scheme != "https"
-            or not parts.netloc
-            or parts.username
-            or parts.password
-            or parts.query
-            or parts.fragment
-        ):
-            raise ValueError("endpoint must be an absolute HTTPS URL without credentials, query, or fragment")
-        if parts.path not in ("", "/"):
-            raise ValueError("endpoint must be an HTTPS Gateway base URL without a path")
-        return v.rstrip("/")
-
-    # Cache configuration
-    redis_url: str = Field(
-        default="redis://localhost:8010",
-        description="Redis server URL for caching; use rediss:// for TLS",
-    )
-
-    @field_validator("redis_url")
-    @classmethod
-    def validate_redis_url(cls, v: str) -> str:
-        """Validate Redis URL format."""
-        if not v.startswith(("redis://", "rediss://")):
-            raise ValueError("Redis URL must start with redis:// or rediss://")
-        return v
-
-    sqlite_path: Path | None = Field(
-        default=None,
-        description="SQLite database path for local caching fallback",
-    )
-
-    # SDK configuration
-    debug: bool = Field(
-        default=False,
-        description="Enable debug mode for verbose logging",
-    )
-
-    # Observability configuration (consolidated)
-    observability: ObservabilityConfig = Field(
-        # 4318 is the OTLP/HTTP port; the SDK ships HTTP exporters (4317 is gRPC).
-        default_factory=lambda: ObservabilityConfig(endpoint="http://localhost:4318"),
-        description="OpenTelemetry observability configuration",
-    )
-
-    @property
-    def otel_endpoint(self) -> str:
-        """Shortcut for observability.endpoint."""
-        return self.observability.endpoint
-
-    # The OTLP/HTTP exporters use an explicitly passed endpoint AS-IS (per-signal
-    # paths are appended only to the generic env-var fallback), so the SDK must
-    # hand each exporter its own /v1/<signal> URL.
-    @property
-    def otel_traces_endpoint(self) -> str:
-        """Span exporter URL: base observability endpoint plus /v1/traces."""
-        return f"{self.observability.endpoint.rstrip('/')}/v1/traces"
-
-    @property
-    def otel_metrics_endpoint(self) -> str:
-        """Metric exporter URL: base observability endpoint plus /v1/metrics."""
-        return f"{self.observability.endpoint.rstrip('/')}/v1/metrics"
-
-    @property
-    def otel_headers(self) -> dict[str, str]:
-        """Shortcut for observability headers."""
-        return self.observability.get_headers()
+def _checked_endpoint(value: object, name: str) -> str:
+    if isinstance(value, str):
+        try:
+            address = URL(value)
+            if address.scheme == "https" and address.host and address == address.origin() / "":
+                return str(address.origin())
+        except ValueError:
+            pass
+    # The value can hold a password, so the text does not quote it.
+    raise ConfigurationError(f'{name} takes an https address and nothing after it, such as "{_DEFAULT_ENDPOINT}".')

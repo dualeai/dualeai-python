@@ -1,455 +1,548 @@
-"""Prepare local files and upload them as Library documents for a Task.
-
-Preparation records path, name, description, and size without reading file
-contents. Upload validates the recorded files again, resolves a Task-scoped
-Library, streams object-store parts in 64 KiB chunks, and queues one Library
-document per file.
-
-One batch runs at most eight file pipelines and eight part requests at once.
-Transient client errors, timeouts, and HTTP 500/502/503/504 responses receive up
-to five attempts. Other object-store failures raise ``LibraryUploadError``
-immediately. A batch is not transactional; the error exposes receipts that
-completed before a sibling failed.
-"""
+"""The files of a Task or of a Library: they are opened, sent in parts, and waited for."""
 
 import asyncio
 import hashlib
-from collections.abc import AsyncIterator, Awaitable, Iterator, Sequence
+import inspect
+import io
+import json
+import os
+import re
+import stat
+import threading
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Sequence
+from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass
+from errno import errorcode
+from functools import partial
 from http import HTTPStatus
-from pathlib import Path
-from typing import Protocol, TypeVar
-from uuid import UUID
+from os import PathLike
+from typing import IO, Final, TypeAlias, TypeGuard
+from urllib.parse import quote
+from weakref import WeakValueDictionary
 
-import aiofiles
-import aiohttp
-from pydantic import BaseModel, ConfigDict, Field
-from tenacity import AsyncRetrying, retry_if_exception_type, stop_after_attempt, wait_exponential_jitter
-from uuid_utils import uuid7
+from pydantic import BaseModel, SecretStr, create_model
+from typing_extensions import TypeVar
 
-from dualeai.exceptions import LibraryUploadError
+from dualeai._failures import answer_error, problem_of
+from dualeai._wire import checked_request, read_wire_model
+from dualeai.context import Context, Limit
+from dualeai.events.client import Progress, attempt, call
+from dualeai.events.transport import Caller, Method, OutgoingRequest
+from dualeai.exceptions import BusinessError, DualeAIAuthError, DualeAIError, LibraryUploadError
+from dualeai.models.attachment import Attachment
 from dualeai.models.library import (
-    LibraryDocumentCreateOperationRequest,
+    LibraryCreateRequest,
     LibraryDocumentCreatePartRef,
     LibraryDocumentCreateRequest,
     LibraryDocumentCreateResponse,
-    LibraryDocumentUploadPart,
+    LibraryDocumentPage,
     LibraryDocumentUploadRequest,
     LibraryDocumentUploadResponse,
+    LibraryResponseDocumentStatus,
+    LibraryWithRevision,
+    PublicIndexedDocument,
 )
+from dualeai.models.library import LibraryDocumentFailure as WireDocumentFailure
+from dualeai.types import ErrorCode, FileData, FileInput, LibraryDocumentReceipt
 
-_STREAM_CHUNK_SIZE = 64 * 1024
-"""Sub-chunk size for streaming file reads: 64 KB."""
+T = TypeVar("T")
 
-_MAX_CONCURRENT_UPLOADS = 8
-"""Bound active file pipelines and presigned part PUTs per batch."""
-
-_GatherT = TypeVar("_GatherT")
-
-
-class _LibraryUploadTransport(Protocol):
-    """Library calls required by the attachment upload pipeline."""
-
-    async def create_document_upload(
-        self,
-        request: LibraryDocumentUploadRequest,
-    ) -> LibraryDocumentUploadResponse: ...
-
-    async def create_library_document(
-        self,
-        request: LibraryDocumentCreateOperationRequest,
-    ) -> LibraryDocumentCreateResponse: ...
-
-
-async def _gather_related(awaitables: Sequence[Awaitable[_GatherT]]) -> list[_GatherT]:
-    """Run related work and drain sibling cancellation after any failure."""
-    tasks = [asyncio.ensure_future(awaitable) for awaitable in awaitables]
-    try:
-        return list(await asyncio.gather(*tasks))
-    except BaseException:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
+_AT_ONCE: Final = 6
+"""How many files of one call are sent at once."""
+_HASH_TAG: Final = "sha256"
+"""The tag that `ask()` puts on a document: the SHA-256 of its bytes. The same request, sent again, finds it."""
+_HASHED_AT_ONCE: Final = 1024 * 1024
+_SENT_AT_ONCE: Final = 256 * 1024
+"""How much of a part is in memory. The storage has the time of one silence to take it: a slow line needs it small."""
+_Words: Final = create_model(  # ty: ignore[no-matching-overload] -- types that exist only at run time
+    "_Words",
+    **{
+        name: (field.annotation, field)
+        for name, field in LibraryDocumentCreateRequest.model_fields.items()
+        if name in ("filename", "description")
+    },
+)
+"""What the Agent reads of a file. Checked before anything leaves: Duale AI reads these words after the file."""
+_TURNS: Final[WeakValueDictionary[int, threading.Lock]] = WeakValueDictionary()
+"""One for each open file, by its `id()`: its parts, and the calls that were given the same one, share one position."""
+_PASSING: Final = (b"RequestTimeout", b"IncompleteBody", b"ClientDisconnect")
+"""The words of the storage for a part that did not arrive whole, under the status of a wrong request."""
 
 
-class PreparedAttachment(BaseModel):
-    """Prepared attachment metadata for upload and task submission.
+@dataclass(frozen=True)
+class _Data:
+    """The bytes of one file, read piece by piece: once for their hash, then again when they leave."""
 
-    Created by :func:`prepare_attachments`. Pass the values to
-    :meth:`dualeai.sdk.DualeAISDK.upload_attachments` for upload and then to
-    :meth:`dualeai.sdk.DualeAISDK.submit_task` for Task context.
+    source: "_Source"
+    version: tuple[int, int] | None
+    size: int
+    turn: threading.Lock
 
-    ``key`` correlates the prepared item with its upload receipt and task/cache
-    metadata. The Library assigns the stable ``document_id`` returned by the
-    upload call.
+    def read(self, offset: int, size: int) -> bytes:
+        """Give one piece, or see that the file is no longer the one that was measured."""
+        with self.turn, _opened(self.source) as file:
+            file.seek(offset)
+            piece = file.read(size)
+            if len(piece) != size or _version_of(file) != self.version:
+                raise DualeAIError("the file changed while it was read. Send it again once nothing writes to it.")
+            return piece
+
+
+@dataclass(frozen=True)
+class _File:
+    """One file, hashed."""
+
+    filename: str
+    description: str | None
+    data: _Data
+    hash: str
+    """Its SHA-256."""
+
+
+@dataclass(frozen=True)
+class _Part:
+    """Where one part of a file goes."""
+
+    number: int
+    url: SecretStr
+    """Whoever has this address can write the file."""
+    offset: int
+    length: int
+
+
+@dataclass(frozen=True)
+class _Upload:
+    id: str
+    parts: tuple[_Part, ...]
+
+
+@dataclass(frozen=True)
+class _Destination:
+    """Where the files of one call go."""
+
+    context: Context
+    library_id: str
+    task_id: str | None
+    """`None` for files that belong to no Task."""
+
+
+async def attach_files(context: Context, task_id: str, files: Sequence[FileInput]) -> list[Attachment]:
+    """Send the files of a Task to the Library of that Task, wait until Duale AI has read them all, and name them.
+
+    A file that this Library already holds is not sent again.
     """
+    opened = await _open_files(files, task_id)
+    if not opened:
+        return []
 
-    model_config = ConfigDict(frozen=True)
+    def request(caller: Caller) -> OutgoingRequest:
+        body = LibraryCreateRequest(path=f"agent/{caller.agent_id}/task/{task_id}")
+        return OutgoingRequest("POST", _path_of(caller, []), body.model_dump_json().encode(), None)
 
-    key: str = Field(min_length=1, max_length=128)
-    """SDK-side correlation key, normally a uuid7."""
+    library = await call(
+        context,
+        "libraries",
+        request,
+        read=lambda data: read_wire_model(LibraryWithRevision, data, "a Library"),
+        task_id=task_id,
+        patient=False,
+    )
+    to = _Destination(context, str(library.id), task_id)
+    receipts = await _send_each(opened, await _documents_of(to), to)
 
-    path: Path
-    """Local file path."""
+    async def all_read() -> bool | None:
+        documents = {str(document.document_id): document for document in await _documents_of(to)}
+        for receipt in receipts:
+            failure = _failure_of(documents.get(receipt.document_id))
+            if failure is not None:
+                raise _upload_error(failure, receipt.filename, [one for one in receipts if one != receipt], task_id)
+        ready = LibraryResponseDocumentStatus.ready
+        return True if all(documents[one.document_id].status == ready for one in receipts) else None
 
-    filename: str = Field(min_length=1, max_length=500)
-    """Original filename (from path.name)."""
-
-    description: str = Field(max_length=500)
-    """Functional description for agent orientation."""
-
-    size: int = Field(ge=1)
-    """File size in bytes."""
-
-
-def prepare_attachments(files: list[tuple[Path, str]]) -> list[PreparedAttachment]:
-    """Prepare attachment metadata for upload and task submission.
-
-    Each path must exist and be a regular, non-empty file, and its name and
-    description must fit the ``PreparedAttachment`` bounds. These checks read
-    file metadata only, never file contents. Upload repeats the file checks to
-    detect stale metadata.
-
-    The SDK does not check the file format. Duale AI decides whether it can
-    read a file only after upload: a file that it cannot read becomes a
-    ``failed`` document whose ``failure`` says why.
-
-    Args:
-        files: List of ``(path, description)`` tuples.
-
-    Returns:
-        List of :class:`PreparedAttachment` with key, filename, description, size.
-
-    Raises:
-        FileNotFoundError: If any path does not exist.
-        ValueError: If a path is not a regular, non-empty file.
-        pydantic.ValidationError: If a filename or description violates
-            ``PreparedAttachment`` bounds.
-    """
-    attachments: list[PreparedAttachment] = []
-    for path, description in files:
-        if not path.exists():
-            raise FileNotFoundError(f"File not found: {path}")
-        if not path.is_file():
-            raise ValueError(f"Attachment path is not a regular file: {path}")
-
-        size = path.stat().st_size
-        if size == 0:
-            raise ValueError(f"Attachment file is empty: {path}")
-
-        attachments.append(
-            PreparedAttachment(
-                key=str(uuid7()),
-                path=path,
-                filename=path.name,
-                description=description,
-                size=size,
-            )
-        )
-
-    return attachments
-
-
-def _validate_prepared_attachments(attachments: list[PreparedAttachment]) -> None:
-    """Reject stale or ambiguous prepared inputs before opening a connection."""
-    seen_keys: set[str] = set()
-    for attachment in attachments:
-        if attachment.key in seen_keys:
-            raise ValueError(f"Duplicate attachment key: {attachment.key}")
-        seen_keys.add(attachment.key)
-
-        if not attachment.path.exists():
-            raise FileNotFoundError(f"File not found: {attachment.path}")
-        if not attachment.path.is_file():
-            raise ValueError(f"Attachment path is not a regular file: {attachment.path}")
-        current_size = attachment.path.stat().st_size
-        if current_size == 0:
-            raise ValueError(f"Attachment file is empty: {attachment.path}")
-        if current_size != attachment.size:
-            raise ValueError(
-                f"Attachment changed after preparation: {attachment.path} "
-                f"(expected {attachment.size} bytes, found {current_size})"
-            )
-
-
-async def _stream_file_part(path: Path, offset: int, length: int) -> AsyncIterator[bytes]:
-    """Stream a file part as 64 KB sub-chunks via aiofiles.
-
-    Non-blocking file I/O via threadpool. Peak memory: 64 KB per active stream.
-    Called fresh on each retry attempt (generators are single-use).
-    """
-    async with aiofiles.open(path, "rb") as f:
-        await f.seek(offset)
-        remaining = length
-        while remaining > 0:
-            read_size = min(_STREAM_CHUNK_SIZE, remaining)
-            data = await f.read(read_size)
-            if not data:
-                break
-            yield data
-            remaining -= len(data)
-
-
-async def _compute_content_sha256(path: Path) -> str:
-    """Compute hex SHA-256 of ``path`` streaming 64 KB at a time.
-
-    Single full-file pass via aiofiles — peak memory bounded by sub-chunk size.
-    """
-    digest = hashlib.sha256()
-    async with aiofiles.open(path, "rb") as f:
-        while True:
-            chunk = await f.read(_STREAM_CHUNK_SIZE)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-class S3UploadError(Exception):
-    """Internal retry sentinel for transient object-store status codes."""
-
-    def __init__(self, status: int, message: str) -> None:
-        self.status = status
-        super().__init__(message)
-
-
-async def _upload_part(
-    s3_session: aiohttp.ClientSession,
-    attachment: PreparedAttachment,
-    part: LibraryDocumentUploadPart,
-    semaphore: asyncio.Semaphore,
-) -> LibraryDocumentCreatePartRef:
-    """Upload one presigned part within the batch concurrency bound."""
-    try:
-        async for attempt in AsyncRetrying(
-            retry=retry_if_exception_type((aiohttp.ClientError, TimeoutError, S3UploadError)),
-            wait=wait_exponential_jitter(initial=0.5, max=30.0, jitter=2.0),
-            stop=stop_after_attempt(5),
-            reraise=True,
-        ):
-            with attempt:
-                async with (
-                    semaphore,
-                    s3_session.put(
-                        str(part.upload_url),
-                        data=_stream_file_part(attachment.path, part.offset, part.length),
-                        headers={"Content-Length": str(part.length)},
-                    ) as response,
-                ):
-                    if response.status in {
-                        HTTPStatus.INTERNAL_SERVER_ERROR,
-                        HTTPStatus.BAD_GATEWAY,
-                        HTTPStatus.SERVICE_UNAVAILABLE,
-                        HTTPStatus.GATEWAY_TIMEOUT,
-                    }:
-                        raise S3UploadError(response.status, f"S3 returned {response.status}")
-                    if response.status != HTTPStatus.OK:
-                        raise LibraryUploadError(
-                            f"Object-store upload returned HTTP {response.status}",
-                            attachment_key=attachment.key,
-                            part_number=part.part_number,
-                        )
-                    etag = response.headers.get("ETag")
-                    if etag is None:
-                        raise LibraryUploadError(
-                            "Object-store upload response omitted ETag",
-                            attachment_key=attachment.key,
-                            part_number=part.part_number,
-                        )
-                    return LibraryDocumentCreatePartRef(
-                        part_number=part.part_number,
-                        etag=etag,
-                    )
-    except (aiohttp.ClientError, TimeoutError, S3UploadError) as error:
-        raise LibraryUploadError(
-            "Object-store upload failed after five attempts",
-            attachment_key=attachment.key,
-            part_number=part.part_number,
-        ) from error
-    raise RuntimeError("S3 upload retry loop exited without a result")
-
-
-async def _upload_part_worker(
-    work: Iterator[LibraryDocumentUploadPart],
-    s3_session: aiohttp.ClientSession,
-    attachment: PreparedAttachment,
-    semaphore: asyncio.Semaphore,
-) -> list[LibraryDocumentCreatePartRef]:
-    """Upload parts from a shared iterator without scheduling one task per part."""
-    completed: list[LibraryDocumentCreatePartRef] = []
-    while True:
-        try:
-            part = next(work)
-        except StopIteration:
-            return completed
-        completed.append(await _upload_part(s3_session, attachment, part, semaphore))
-
-
-def _call_scope_library_path(agent_id: str, task_id: str) -> str:
-    """Build the call-scope Library path for flat attachment-helper routing.
-
-    ``agent/{agent_id}/task/{task_id}`` is an SDK convention, not a reserved
-    grammar for arbitrary Library paths. The identifiers select a path; they do
-    not grant permission to it.
-    """
-    return f"agent/{agent_id}/task/{task_id}"
-
-
-async def upload_attachment_to_library(
-    transport: _LibraryUploadTransport,
-    s3_session: aiohttp.ClientSession,
-    attachment: PreparedAttachment,
-    library_id: str,
-    part_semaphore: asyncio.Semaphore,
-) -> LibraryDocumentCreateResponse:
-    """Upload one prepared attachment to an existing Library.
-
-    Flow:
-
-    1. Request an upload id and presigned part URLs using the recorded size.
-    2. Stream each part with an explicit ``Content-Length`` and bounded retries.
-    3. Compute SHA-256 in a separate streaming pass while parts upload.
-    4. Create a queued Library document from the upload id, metadata, digest,
-       size, and returned part ETags.
-
-    File reads use ``_STREAM_CHUNK_SIZE`` (64 KiB) chunks. The batch-wide
-    semaphore limits concurrent presigned PUTs.
-
-    Args:
-        transport: Transport implementing the required Library calls.
-        s3_session: aiohttp session for presigned object-store URLs.
-        attachment: Prepared attachment metadata.
-        library_id: Stable destination Library identifier.
-        part_semaphore: Batch-wide bound for concurrent presigned PUTs.
-
-    Returns:
-        Queued document identifiers, initial status, and polling location.
-
-    Raises:
-        LibraryUploadError: If a file read or object-store upload cannot
-            complete. The exception identifies the attachment and, for part
-            failures, the part number.
-    """
-    # 1. Request presigned URLs through protected Library metadata (size-only payload).
-    upload_request = LibraryDocumentUploadRequest(size_bytes=attachment.size)
-    response = await transport.create_document_upload(upload_request)
-
-    # Compute content sha256 in parallel with part uploads. This adds one
-    # bounded streaming pass without buffering the full file.
-    sha_task = asyncio.create_task(_compute_content_sha256(attachment.path))
-    part_work = iter(response.parts)
-    workers = [
-        _upload_part_worker(part_work, s3_session, attachment, part_semaphore)
-        for _ in range(min(_MAX_CONCURRENT_UPLOADS, len(response.parts)))
+    await poll(context, all_read)
+    return [
+        # A Task that continues another keeps one attachment for each key, so no two Tasks may use the same key.
+        Attachment(key=receipt.document_id, filename=file.filename, description=file.description or "")
+        for receipt, file in zip(receipts, opened, strict=True)
     ]
-    parts_task = asyncio.create_task(_gather_related(workers))
-
-    try:
-        content_sha256, worker_results = await asyncio.gather(sha_task, parts_task)
-    except BaseException as error:
-        # A file-read or part failure stops the sibling work. Draining both
-        # tasks lets aiofiles and aiohttp release their resources first.
-        for task in (sha_task, parts_task):
-            task.cancel()
-        await asyncio.gather(sha_task, parts_task, return_exceptions=True)
-        if isinstance(error, asyncio.CancelledError | LibraryUploadError):
-            raise
-        raise LibraryUploadError(
-            "Could not read the prepared attachment",
-            attachment_key=attachment.key,
-        ) from error
-
-    completed_parts = [part for worker_parts in worker_results for part in worker_parts]
-    # Sort into a local: pydantic's generated `__init__` still admits a mapping
-    # for a nested-model field (validation rejects one under `strict=True`), and
-    # solving `sorted` against that wider target widens the key parameter.
-    ordered_parts: list[LibraryDocumentCreatePartRef] = sorted(completed_parts, key=lambda p: p.part_number)
-    create_request = LibraryDocumentCreateRequest(
-        upload_id=response.upload_id,
-        filename=attachment.filename,
-        description=attachment.description,
-        content_sha256=content_sha256,
-        size_bytes=attachment.size,
-        parts=ordered_parts,
-    )
-    return await transport.create_library_document(
-        LibraryDocumentCreateOperationRequest(
-            library_id=UUID(str(library_id)),
-            document=create_request,
-        )
-    )
 
 
-async def _upload_attachment_worker(
-    work: Iterator[tuple[int, PreparedAttachment]],
-    receipts: list[LibraryDocumentCreateResponse | None],
+async def upload_files(
+    context: Context, library_id: str, files: Sequence[FileInput]
+) -> tuple[LibraryDocumentReceipt, ...]:
+    """Send the files to a Library and give a receipt for each, in the same order."""
+    return tuple(await _send_each(await _open_files(files, None), [], _Destination(context, library_id, None)))
+
+
+async def library_call(
+    context: Context,
+    method: Method,
+    path: Sequence[str],
+    body: BaseModel | None,
     *,
-    transport: _LibraryUploadTransport,
-    s3_session: aiohttp.ClientSession,
-    library_id: str,
-    part_semaphore: asyncio.Semaphore,
-) -> None:
-    """Consume attachment work without allocating one task per file."""
+    read: Callable[[bytes], T],
+    task_id: str | None,
+) -> T:
+    """Send one request about the Libraries. A second one changes nothing, so a lost one is sent again."""
+    written = None if body is None else body.model_dump_json(by_alias=True, exclude_unset=True).encode()
+    return await call(
+        context,
+        "libraries",
+        lambda caller: OutgoingRequest(method, _path_of(caller, path), written, None),
+        read=read,
+        task_id=task_id,
+        patient=False,
+    )
+
+
+def _path_of(caller: Caller, path: Sequence[str]) -> str:
+    return "/".join(["/v1/hpke/tenants", caller.tenant_id, *path])
+
+
+async def poll(context: Context, read: Callable[[], Awaitable[T | None]]) -> T:
+    """Read until `read` gives an answer: often at first, because Duale AI reads a small file in seconds."""
+    longest = context.timing.document_poll
+    delay = longest / 8
     while True:
-        try:
-            index, attachment = next(work)
-        except StopIteration:
-            return
-        receipts[index] = await upload_attachment_to_library(
-            transport,
-            s3_session,
-            attachment,
-            library_id,
-            part_semaphore,
+        answer = await read()
+        if answer is not None:
+            return answer
+        await context.pause(delay)
+        delay = min(delay * 2, longest)
+
+
+async def _documents_of(to: _Destination) -> list[PublicIndexedDocument]:
+    """Give every document of the Library."""
+    documents: list[PublicIndexedDocument] = []
+    query = ""
+    while True:
+        page = await library_call(
+            to.context,
+            "GET",
+            [to.library_id, f"documents{query}"],
+            None,
+            read=lambda data: read_wire_model(LibraryDocumentPage, data, "the documents of a Library"),
+            task_id=to.task_id,
         )
+        documents += page.documents
+        if page.next_cursor is None:
+            return documents
+        query = f"?cursor={quote(page.next_cursor, safe='')}"
 
 
-async def upload_attachments_to_library(
-    transport: _LibraryUploadTransport,
-    attachments: list[PreparedAttachment],
-    library_id: str,
-) -> dict[str, LibraryDocumentCreateResponse]:
-    """Upload a bounded batch and key queued receipts by attachment key.
+def _failure_of(document: PublicIndexedDocument | None) -> DualeAIError | None:
+    if document is None:
+        return DualeAIError("the document was deleted before Duale AI had read it.", retryable=True)
+    if document.failure is None:
+        return None
+    return _document_error(document.failure)
 
-    At most eight attachment workers and eight part requests run concurrently.
-    On ``LibraryUploadError``, sibling work is cancelled and the re-raised error
-    contains ``completed_receipts`` for documents already queued.
-    """
-    if not attachments:
-        return {}
 
-    _validate_prepared_attachments(attachments)
+def _document_error(failure: WireDocumentFailure) -> DualeAIError:
+    error = answer_error(failure.status, problem_of(failure.model_dump_json().encode()))
+    # Its `detail` says why Duale AI cannot read the file, and what to change.
+    error.args = (failure.detail,)
+    return error
 
-    part_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_UPLOADS)
-    receipt_slots: list[LibraryDocumentCreateResponse | None] = [None] * len(attachments)
-    work = iter(enumerate(attachments))
 
-    async with aiohttp.ClientSession() as s3_session:
+# What the developer gives
+
+
+_Source: TypeAlias = PathLike[str] | IO[bytes]
+
+
+def _opened(source: _Source) -> AbstractContextManager[IO[bytes]]:
+    # A path is opened again for each piece: many files can wait for their turn, and the system lets a program open few.
+    return open(source, "rb") if isinstance(source, PathLike) else nullcontext(source)
+
+
+_TAKES_OPEN: Final = 'open it with "rb", or give the "file" of an upload.'
+
+
+def _version_of(file: IO[bytes]) -> tuple[int, int] | None:
+    """Tell one state of a file of the disk from the next one. `None` for data in memory."""
+    if not isinstance(file, io.BufferedReader):
+        return None
+    facts = os.fstat(file.fileno())
+    return facts.st_size, facts.st_mtime_ns
+
+
+async def _from_disk(read: Callable[[], T]) -> T:
+    """Read in a thread. The error of the disk quotes the whole path, so only its word is kept."""
+    try:
+        return await asyncio.to_thread(read)
+    except (OSError, ValueError) as error:
+        number = error.errno if isinstance(error, OSError) else None
+    if number is None:
+        raise DualeAIError(
+            'the file cannot be read. Open it with "rb", give it before you close it, and give a pipe as its bytes.'
+        )
+    word = errorcode.get(number, number)
+    raise DualeAIError(
+        f"the file cannot be read ({word}). Check its path, its permissions, and that nothing writes to it."
+    )
+
+
+async def _open_files(files: Sequence[FileInput], task_id: str | None) -> list[_File]:
+    """Read every file before the first request, so that a wrong one sends nothing."""
+    if not isinstance(files, Sequence) or isinstance(files, str | bytes):
+        raise TypeError('"files" takes a list, such as [Path("report.pdf")].')
+    named = [_named(one, f"files[{index}]") for index, one in enumerate(files)]
+    opened: list[_File] = []
+    for filename, description, source in named:
         try:
-            await _gather_related(
-                [
-                    _upload_attachment_worker(
-                        work,
-                        receipt_slots,
-                        transport=transport,
-                        s3_session=s3_session,
-                        library_id=library_id,
-                        part_semaphore=part_semaphore,
-                    )
-                    for _ in range(min(_MAX_CONCURRENT_UPLOADS, len(attachments)))
-                ]
-            )
-        except LibraryUploadError as error:
-            completed = {
-                attachment.key: receipt
-                for attachment, receipt in zip(attachments, receipt_slots, strict=True)
-                if receipt is not None
-            }
-            raise error.with_completed_receipts(completed) from error
+            turn = _TURNS.setdefault(id(source), threading.Lock())
+            data = await _from_disk(partial(_measured, source, turn))
+            opened.append(_File(filename, description, data, await _hash_of(data)))
+        except DualeAIError as error:
+            failure = error
+        else:
+            continue
+        raise _upload_error(failure, filename, [], task_id)
+    return opened
 
-    completed_receipts: dict[str, LibraryDocumentCreateResponse] = {}
-    for attachment, receipt in zip(attachments, receipt_slots, strict=True):
-        if receipt is None:
-            raise RuntimeError("Attachment worker exited without a receipt")
-        completed_receipts[attachment.key] = receipt
-    return completed_receipts
+
+def _measured(source: _Source, turn: threading.Lock) -> _Data:
+    # Before it is opened: a pipe would wait for whoever writes to it.
+    if isinstance(source, PathLike) and not stat.S_ISREG(os.stat(source).st_mode):
+        raise DualeAIError("this is a folder or a device, not a file.")
+    with turn, _opened(source) as file:
+        size = file.seek(0, os.SEEK_END)
+        if size == 0:
+            raise DualeAIError("the file is empty.")
+        return _Data(source, _version_of(file), size, turn)
+
+
+async def _hash_of(data: _Data) -> str:
+    sha256 = hashlib.sha256()
+
+    def add(offset: int) -> None:
+        sha256.update(data.read(offset, min(_HASHED_AT_ONCE, data.size - offset)))
+
+    for offset in range(0, data.size, _HASHED_AT_ONCE):
+        # A thread for each piece: nothing cancels a thread, and the program would wait for the end of a large file.
+        await _from_disk(partial(add, offset))
+    return sha256.hexdigest()
+
+
+def _named(given: object, where: str) -> tuple[str, str | None, _Source]:
+    """Say what each input is, or how to write it."""
+    description: object = None
+    if isinstance(given, tuple) and len(given) == 2 and isinstance(given[0], PathLike):  # noqa: PLR2004 -- a path and its description
+        given, description = given
+    if isinstance(given, FileData):
+        source, filename, description = given.data, given.filename, given.description
+        if not (isinstance(source, bytes) or _is_open(source)):
+            raise TypeError(f"{where}.data is not bytes or an open file: {_TAKES_OPEN}")
+    elif isinstance(given, PathLike):
+        source = given
+        filename = os.fspath(given)
+    else:
+        raise TypeError(
+            f'{where} is not a file: give Path("…"), (Path("…"), "what it is"), or '
+            'FileData(data=…, filename="…"). A text is not a path here: a name that a visitor typed must not read your '
+            "disk."
+        )
+    # Its last part, whichever computer wrote it: a folder never leaves the program.
+    parts = [part for part in re.split(r"[\\/]", filename) if part] if isinstance(filename, str) else []
+    if not parts:
+        raise TypeError(f"{where} has no filename.")
+    words = {"filename": parts[-1], "description": description}
+    checked_request(_Words, words, {name: f"{where}.{name}" for name in words})
+    opened = io.BytesIO(source) if isinstance(source, bytes) else source
+    return parts[-1], description if isinstance(description, str) else None, opened
+
+
+def _is_open(source: object) -> TypeGuard[IO[bytes]]:
+    read, seek = getattr(source, "read", None), getattr(source, "seek", None)
+    # The upload of a web framework is not the file, which it holds: its `read()` must be awaited.
+    if not callable(read) or not callable(seek) or inspect.iscoroutinefunction(read):
+        return False
+    try:
+        # A file opened as text gives a `str`. This reads nothing, so a pipe does not wait.
+        return isinstance(read(0), bytes)
+    except (OSError, ValueError):
+        # A closed file, for example: the error of its first reading names it.
+        return True
+
+
+# What leaves
+
+
+async def _send_each(
+    files: Sequence[_File], held: Sequence[PublicIndexedDocument], to: _Destination
+) -> list[LibraryDocumentReceipt]:
+    """Send each file that is not among the `held` documents. After a failure, no other file starts."""
+    turns = asyncio.Semaphore(_AT_ONCE)
+    failures: list[tuple[str, DualeAIError]] = []
+
+    async def send(file: _File) -> LibraryDocumentReceipt | None:
+        async with turns:
+            if failures:
+                return None
+            try:
+                document_id = _document_with(file, held) or await _send_file(file, to)
+            except DualeAIError as error:
+                failures.append((file.filename, error))
+                return None
+            return LibraryDocumentReceipt(document_id=document_id, library_id=to.library_id, filename=file.filename)
+
+    arrived = [receipt for receipt in await _at_once(map(send, files)) if receipt is not None]
+    if not failures:
+        return arrived
+    filename, error = failures[0]
+    # A refused token or permission says nothing about one file: it stays the error that it is.
+    raise error if isinstance(error, DualeAIAuthError) else _upload_error(error, filename, arrived, to.task_id)
+
+
+def _document_with(file: _File, documents: Iterable[PublicIndexedDocument]) -> str | None:
+    """Give the ID of the document of a Task that holds this file.
+
+    One that failed for good counts too: the same bytes would fail again.
+    """
+    for one in documents:
+        same = one.filename == file.filename and one.tags.get(_HASH_TAG) == file.hash
+        if same and not (one.failure and one.failure.retryable):
+            return str(one.document_id)
+    return None
+
+
+async def _send_file(file: _File, to: _Destination) -> str:
+    """Send one file, then add it to the Library. Gives the ID of the document."""
+    upload = await library_call(
+        to.context,
+        "POST",
+        ["document-uploads"],
+        LibraryDocumentUploadRequest(size_bytes=file.data.size),
+        read=_read_upload,
+        task_id=to.task_id,
+    )
+    parts = await _at_once(_send_part(part, file.data, to) for part in upload.parts)
+    fields: dict[str, object] = {
+        "upload_id": upload.id,
+        "filename": file.filename,
+        "content_sha256": file.hash,
+        "size_bytes": file.data.size,
+        "parts": parts,
+    }
+    if file.description is not None:
+        fields["description"] = file.description
+    if to.task_id is not None:
+        fields["tags"] = {_HASH_TAG: file.hash}
+    try:
+        created = await library_call(
+            to.context,
+            "POST",
+            [to.library_id, "documents"],
+            checked_request(LibraryDocumentCreateRequest, fields, {}),
+            read=lambda data: read_wire_model(LibraryDocumentCreateResponse, data, "the receipt of a file"),
+            task_id=to.task_id,
+        )
+    except BusinessError as error:
+        details = error.problem_details
+        # Only the tag of a Task's file tells which document it is.
+        if to.task_id is None or details is None or details.status != HTTPStatus.CONFLICT:
+            raise
+        refused = error
+    else:
+        return str(created.document_id)
+    # When the answer was lost and Duale AI has read the file since, it refuses the second request: the file is there.
+    document_id = _document_with(file, await _documents_of(to))
+    if document_id is None:
+        raise refused
+    return document_id
+
+
+def _read_upload(data: bytes) -> _Upload:
+    answer = read_wire_model(LibraryDocumentUploadResponse, data, "where to send a file")
+    return _Upload(
+        id=str(answer.upload_id),
+        parts=tuple(
+            _Part(part.part_number, SecretStr(str(part.upload_url)), part.offset, part.length) for part in answer.parts
+        ),
+    )
+
+
+async def _send_part(part: _Part, data: _Data, to: _Destination) -> LibraryDocumentCreatePartRef:
+    """Send one part to the file storage, again when it is lost: a part that arrives twice is stored once."""
+    context = to.context
+
+    async def once(limit: Limit, _: Progress) -> str:
+        limit.within(context.timing.silence)
+        broken: DualeAIError | None = None
+
+        async def pieces() -> AsyncIterator[bytes]:
+            nonlocal broken
+            end = part.offset + part.length
+            for offset in range(part.offset, end, _SENT_AT_ONCE):
+                try:
+                    piece = await _from_disk(partial(data.read, offset, min(_SENT_AT_ONCE, end - offset)))
+                except DualeAIError as error:
+                    # The HTTP library would replace it with an error of its own.
+                    broken = error
+                    raise
+                yield piece
+                # The storage took it.
+                limit.within(context.timing.silence)
+
+        try:
+            answer = await context.transport.put(part.url.get_secret_value(), part.length, pieces())
+        except DualeAIError as error:
+            failure = broken or error
+        else:
+            if not HTTPStatus.OK <= answer.status < HTTPStatus.MULTIPLE_CHOICES:
+                failure = _storage_error(answer.status, answer.body)
+            elif answer.etag:
+                return answer.etag
+            else:
+                failure = DualeAIError(
+                    'the file storage gave no "ETag" for a part. Check any proxy or firewall on the way.'
+                )
+        raise failure
+
+    async with context.part_turns:
+        etag = await attempt(context, once, task_id=to.task_id, patient=False)
+    return LibraryDocumentCreatePartRef(part_number=part.number, etag=etag)
+
+
+def _storage_error(status: int, body: bytes) -> DualeAIError:
+    crowded = status == HTTPStatus.TOO_MANY_REQUESTS
+    passes = (
+        crowded
+        or status == HTTPStatus.REQUEST_TIMEOUT
+        or status >= HTTPStatus.INTERNAL_SERVER_ERROR
+        or (status == HTTPStatus.BAD_REQUEST and any(b"<Code>" + word in body for word in _PASSING))
+    )
+    return DualeAIError(
+        f"the file storage answered HTTP {status}.",
+        code=ErrorCode.rate_limit_exceeded if crowded else None,
+        retryable=passes,
+    )
+
+
+async def _at_once(works: Iterable[Coroutine[object, object, T]]) -> list[T]:
+    """Do all of them at the same time. The first that fails ends the others, and its error is the one that leaves."""
+    try:
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(work) for work in works]
+    except* DualeAIError as errors:
+        failure = errors.exceptions[0]
+    else:
+        return [task.result() for task in tasks]
+    raise failure
+
+
+def _upload_error(
+    cause: DualeAIError, filename: str, arrived: Sequence[LibraryDocumentReceipt], task_id: str | None
+) -> LibraryUploadError:
+    """Give the public error of one file: what went wrong, after its name."""
+    return LibraryUploadError(
+        f"{json.dumps(filename, ensure_ascii=False)}: {cause}",
+        filename=filename,
+        completed_receipts=arrived,
+        code=cause.code,
+        retryable=cause.retryable,
+        task_id=task_id,
+        trace_id=cause.trace_id,
+        problem_details=cause.problem_details,
+    )

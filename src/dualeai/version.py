@@ -1,22 +1,9 @@
-"""Version information for the Duale AI SDK package."""
+"""The version of this package."""
 
-import importlib.metadata
+from importlib.metadata import PackageNotFoundError, version
 
-
-def get_version(package_name: str = "dualeai", fallback: str = "0.0.0-unknown") -> str:
-    """Get the version of a package using importlib.metadata.
-
-    Args:
-        package_name: The name of the package to get the version for.
-        fallback: The fallback version if the package is not found.
-
-    Returns:
-        The version string of the package.
-    """
-    try:
-        return importlib.metadata.version(package_name)
-    except (importlib.metadata.PackageNotFoundError, ValueError):
-        return fallback
-
-
-__version__ = get_version("dualeai", fallback="0.0.0-unknown")
+try:
+    __version__ = version("dualeai")
+except PackageNotFoundError:
+    # Such as a program that was packed into one file without what pip knows of its packages.
+    __version__ = "0.0.0-unknown"

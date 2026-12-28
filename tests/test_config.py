@@ -1,203 +1,139 @@
-"""Tests for configuration management with Pydantic Settings."""
+"""The settings: what is given wins, what is wrong is refused, and no secret is quoted."""
 
-import os
-from unittest.mock import patch
+import traceback
 
 import pytest
 
-from dualeai.config import DualeAIConfig
+from dualeai import ConfigurationError, DualeAIConnectionError, DualeAISDK, create_sdk
+from tests.support.libraries import ROOT
+from tests.support.platform import Platform, Reply
+from tests.support.proxy import running_proxy
+
+TOKEN = "dualeai_test-token"
 
 
-@pytest.mark.unit
-class TestObservabilityEndpoints:
-    """Per-signal OTLP/HTTP endpoint construction.
-
-    OTLP exporter spec: an endpoint passed explicitly to an exporter is used
-    AS-IS (no per-signal path appended), per the
-    opentelemetry-exporter-otlp-proto-http source. The SDK must therefore build
-    ``{base}/v1/<signal>`` itself.
-    """
-
-    def test_default_observability_endpoint_uses_otlp_http_port(self):
-        """Default endpoint targets the OTLP/HTTP port 4318, not gRPC 4317."""
-        config = DualeAIConfig(token="dualeai_test_token_12345_padded_to_32bytes")
-        assert config.observability.endpoint == "http://localhost:4318"
-
-    def test_otel_traces_endpoint_appends_v1_traces(self):
-        """Span exporter URL is the base endpoint plus /v1/traces."""
-        config = DualeAIConfig(token="dualeai_test_token_12345_padded_to_32bytes")
-        config.observability.endpoint = "https://telemetry.example.com"
-        assert config.otel_traces_endpoint == "https://telemetry.example.com/v1/traces"
-
-    def test_otel_metrics_endpoint_appends_v1_metrics(self):
-        """Metric exporter URL is the base endpoint plus /v1/metrics."""
-        config = DualeAIConfig(token="dualeai_test_token_12345_padded_to_32bytes")
-        config.observability.endpoint = "https://telemetry.example.com/"
-        # Trailing slash on the base must not produce a double slash.
-        assert config.otel_metrics_endpoint == "https://telemetry.example.com/v1/metrics"
+async def caller_of(platform: Platform, sdk: DualeAISDK) -> str:
+    """Whom a client acts for, as the platform sees it."""
+    platform.on("libraries", "GET", ROOT, lambda _: Reply(200, {"libraries": []}))
+    async with sdk:
+        await sdk.libraries.list()
+    return platform.received[-1].identity
 
 
-@pytest.mark.unit
-class TestConfigLoading:
-    """Test configuration loading from various sources."""
-
-    def test_a_token_alone_targets_the_hosted_api_origin_with_debug_off(self):
-        """An unset endpoint is the documented hosted API origin, and debug is off."""
-        config = DualeAIConfig(token="dualeai_test_token_12345_padded_to_32bytes")
-        assert config.endpoint == "https://api.beta.duale.ai"
-        assert config.debug is False
-
-    def test_a_config_without_a_token_is_refused(self):
-        """A token is required; no default stands in for it."""
-        with pytest.raises(ValueError, match="token is required"):
-            DualeAIConfig()
-
-    @patch.dict(
-        os.environ,
-        {
-            "DUALEAI_TOKEN": "dualeai_test_dev_token_12345_padded_to_32bytes",
-            "DUALEAI_ENDPOINT": "https://test-bridge:8080",
-            "DUALEAI_DEBUG": "true",
-            "DUALEAI_TENANT_ID": "test-tenant",
-        },
-    )
-    def test_environment_variable_loading(self):
-        """Test that configuration loads from environment variables."""
-        # Create config with mocked environment
-        test_config = DualeAIConfig()
-        assert test_config.token == "dualeai_test_dev_token_12345_padded_to_32bytes"
-        assert test_config.endpoint == "https://test-bridge:8080"
-        assert test_config.debug is True
-
-    def test_environment_variable_override(self, tmp_path):
-        """Test that environment variables override .env file values."""
-        # Real .env says debug=true; the env var says false and must win.
-        env_file = tmp_path / ".env"
-        env_file.write_text("DUALEAI_DEBUG=true\n")
-        original_env_file = DualeAIConfig.model_config.get("env_file")
-        DualeAIConfig.model_config["env_file"] = str(env_file)
-        try:
-            with patch.dict(
-                os.environ,
-                {
-                    "DUALEAI_TOKEN": "dualeai_test_token_12345_padded_to_32bytes",
-                    "DUALEAI_DEBUG": "false",
-                    "DUALEAI_TENANT_ID": "test-tenant",
-                },
-            ):
-                override_config = DualeAIConfig()
-                assert override_config.debug is False  # Env var beats .env
-
-            # Control: without the env var the .env value is loaded (proves
-            # the .env source was active, so the override above was real).
-            with patch.dict(
-                os.environ,
-                {
-                    "DUALEAI_TOKEN": "dualeai_test_token_12345_padded_to_32bytes",
-                    "DUALEAI_TENANT_ID": "test-tenant",
-                },
-            ):
-                dotenv_config = DualeAIConfig()
-                assert dotenv_config.debug is True
-        finally:
-            DualeAIConfig.model_config["env_file"] = original_env_file
-
-    def test_case_insensitive_env_vars(self):
-        """Test that environment variables are case-insensitive."""
-        with patch.dict(
-            os.environ,
-            {
-                "DUALEAI_TOKEN": "dualeai_test_token_12345_padded_to_32bytes",
-                # Lowercase var with a NON-default value: only case-insensitive
-                # loading can flip debug to True (default is False).
-                "dualeai_debug": "true",
-                "DUALEAI_TENANT_ID": "test-tenant",
-            },
-        ):
-            test_config = DualeAIConfig()
-            assert test_config.debug is True
-
-    def test_nested_delimiter_support(self):
-        """Test that nested delimiter works for nested configs (observability)."""
-        with patch.dict(
-            os.environ,
-            {
-                "DUALEAI_TOKEN": "dualeai_test_token_12345_padded_to_32bytes",
-                "DUALEAI_OBSERVABILITY__ENDPOINT": "http://otel:4317",
-                "DUALEAI_TENANT_ID": "test-tenant",
-            },
-        ):
-            test_config = DualeAIConfig()
-            # Verify nested config works
-            assert test_config.model_config.get("env_nested_delimiter") == "__"
-            assert test_config.observability.endpoint == "http://otel:4317"
+async def host_of(monkeypatch: pytest.MonkeyPatch, sdk: DualeAISDK) -> str:
+    """Where a client goes, as the proxy of a company sees it."""
+    async with running_proxy() as proxy, sdk:
+        proxy.refusal = "407 Proxy Authentication Required"
+        monkeypatch.setenv("HTTPS_PROXY", f"http://{proxy.address}")
+        with pytest.raises(DualeAIConnectionError, match="HTTP 407"):
+            await sdk.libraries.list()
+    [host] = {head.split()[1] for head in proxy.heads}
+    return host
 
 
-@pytest.mark.unit
-class TestConfigValidation:
-    """Test configuration validation rules."""
+async def refused(sdk: DualeAISDK) -> ConfigurationError:
+    async with sdk:
+        with pytest.raises(ConfigurationError) as caught:
+            await sdk.libraries.list()
+    return caught.value
 
-    @pytest.mark.parametrize(("raw_value", "expected"), [("true", True), ("false", False)])
-    def test_debug_validation(self, raw_value: str, expected: bool):
-        """Test that debug field accepts boolean values."""
-        with patch.dict(
-            os.environ,
-            {
-                "DUALEAI_TOKEN": "dualeai_test_token_12345_padded_to_32bytes",
-                "DUALEAI_DEBUG": raw_value,
-                "DUALEAI_TENANT_ID": "test-tenant",
-            },
-        ):
-            config = DualeAIConfig()
-            assert config.debug is expected
 
-    def test_token_format_validation(self):
-        """Test that token must start with dualeai_."""
-        with (
-            patch.dict(
-                os.environ,
-                {
-                    "DUALEAI_TOKEN": "invalid-token-format",
-                    "DUALEAI_TENANT_ID": "test-tenant",
-                },
-            ),
-            pytest.raises(ValueError, match="token must start with 'dualeai_'"),
-        ):
-            DualeAIConfig()
+async def test_without_an_option_the_environment_is_read_at_the_first_call(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DUALEAI_ENDPOINT", "not an address")
+    sdk = create_sdk()
+    monkeypatch.setenv("DUALEAI_ENDPOINT", platform.endpoint)
+    monkeypatch.setenv("DUALEAI_TOKEN", platform.token)
+    assert await caller_of(platform, sdk) == "agent:stock-desk"
 
-    def test_endpoint_format_validation(self):
-        """The Gateway base is an HTTPS origin, without an operation path."""
-        with (
-            patch.dict(
-                os.environ,
-                {
-                    "DUALEAI_TOKEN": "dualeai_test_token_12345_padded_to_32bytes",
-                    "DUALEAI_ENDPOINT": "ftp://invalid-protocol",
-                    "DUALEAI_TENANT_ID": "test-tenant",
-                },
-            ),
-            pytest.raises(ValueError, match="endpoint must be an absolute HTTPS URL"),
-        ):
-            DualeAIConfig()
 
-        with pytest.raises(ValueError, match="absolute HTTPS URL"):
-            DualeAIConfig(token="dualeai_test_token_12345_padded_to_32bytes", endpoint="http://localhost/hpke")
-        with pytest.raises(ValueError, match="absolute HTTPS URL"):
-            DualeAIConfig(token="dualeai_test_token_12345_padded_to_32bytes", endpoint="https://host/hpke?x=1")
-        with pytest.raises(ValueError, match="HTTPS Gateway base URL"):
-            DualeAIConfig(token="dualeai_test_token_12345_padded_to_32bytes", endpoint="https://host/hpke/")
-        assert (
-            DualeAIConfig(token="dualeai_test_token_12345_padded_to_32bytes", endpoint="https://host/").endpoint
-            == "https://host"
-        )
+async def test_the_options_win_over_the_environment(platform: Platform, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DUALEAI_ENDPOINT", "not an address")
+    monkeypatch.setenv("DUALEAI_TOKEN", platform.token_of("another-desk"))
+    sdk = create_sdk(token=platform.token, endpoint=platform.endpoint)
+    assert await caller_of(platform, sdk) == "agent:stock-desk"
 
-    @pytest.mark.parametrize("redis_url", ["redis://cache.example:6379/0", "rediss://cache.example:6380/0"])
-    def test_redis_url_accepts_plain_and_tls_schemes(self, redis_url: str):
-        """Redis configuration accepts both redis-py connection schemes."""
-        config = DualeAIConfig(token="dualeai_test_token_12345_padded_to_32bytes", redis_url=redis_url)
-        assert config.redis_url == redis_url
 
-    def test_redis_url_rejects_other_schemes(self):
-        """Redis configuration rejects URLs that redis-py must not receive."""
-        with pytest.raises(ValueError, match="redis:// or rediss://"):
-            DualeAIConfig(token="dualeai_test_token_12345_padded_to_32bytes", redis_url="http://cache.example:6379/0")
+@pytest.mark.parametrize("token", [None, "", " \n"])
+async def test_a_token_option_without_a_value_is_refused_and_never_replaced(
+    monkeypatch: pytest.MonkeyPatch, token: str | None
+) -> None:
+    monkeypatch.setenv("DUALEAI_TOKEN", TOKEN)
+    assert '"token" has no value' in str(await refused(create_sdk(token=token)))
+
+
+async def test_without_any_token_the_first_call_says_what_to_set() -> None:
+    text = str(await refused(create_sdk()))
+    assert "Set DUALEAI_TOKEN" in text
+    assert "create_mock_sdk" in text
+
+
+@pytest.mark.parametrize(
+    "token", ["sk-another-product", "dualeai_two words", "dualeai_line-end\n", "dualeai_clé", 998877665544, {}]
+)
+async def test_a_value_that_is_no_api_token_is_refused_at_once_and_never_quoted(
+    monkeypatch: pytest.MonkeyPatch, token: str
+) -> None:
+    with pytest.raises(ConfigurationError, match=r'^"token" is not an API token') as caught:
+        create_sdk(token=token)
+    assert str(token) not in "".join(traceback.format_exception(caught.value))
+    monkeypatch.setenv("DUALEAI_TOKEN", str(token))
+    error = await refused(create_sdk())
+    assert str(error).startswith("DUALEAI_TOKEN is not an API token")
+    assert str(token) not in "".join(traceback.format_exception(error))
+
+
+@pytest.mark.parametrize(
+    ("given", "host"),
+    [
+        ("https://duale.example.com", "duale.example.com:443"),
+        ("https://duale.example.com:8443", "duale.example.com:8443"),
+        ("https://[::1]:8443", "[::1]:8443"),
+    ],
+)
+async def test_an_endpoint_is_an_https_address(monkeypatch: pytest.MonkeyPatch, given: str, host: str) -> None:
+    assert await host_of(monkeypatch, create_sdk(token=TOKEN, endpoint=given)) == host
+
+
+async def test_the_last_slash_of_an_endpoint_changes_no_address(platform: Platform) -> None:
+    sdk = create_sdk(token=platform.token, endpoint=f"{platform.endpoint}/")
+    assert await caller_of(platform, sdk) == "agent:stock-desk"
+
+
+@pytest.mark.parametrize("setting", [None, ""])
+async def test_without_an_endpoint_the_service_of_duale_ai_answers(
+    monkeypatch: pytest.MonkeyPatch, setting: str | None
+) -> None:
+    # A setting without a value often arrives as an empty text.
+    if setting is not None:
+        monkeypatch.setenv("DUALEAI_ENDPOINT", setting)
+    # The address that the README gives.
+    assert await host_of(monkeypatch, create_sdk(token=TOKEN)) == "api.beta.duale.ai:443"
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://duale.example.com",
+        "duale.example.com",
+        "",
+        "https://user:password@duale.example.com",
+        "https://duale.example.com/password",
+        "https://duale.example.com/?password",
+        "https://duale.example.com/#password",
+        "https://[duale.example.com",
+        12,
+    ],
+)
+async def test_an_endpoint_with_anything_after_it_is_refused_and_never_quoted(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str
+) -> None:
+    with pytest.raises(ConfigurationError, match=r'^"endpoint" takes an https address') as caught:
+        create_sdk(token=TOKEN, endpoint=endpoint)
+    texts = [str(caught.value)]
+    if endpoint:
+        monkeypatch.setenv("DUALEAI_ENDPOINT", str(endpoint))
+        texts.append(str(await refused(create_sdk(token=TOKEN))))
+        assert texts[1].startswith("DUALEAI_ENDPOINT takes an https address")
+    assert not any(word in text for text in texts for word in ("password", "duale.example"))

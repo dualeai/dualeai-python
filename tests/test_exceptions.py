@@ -1,153 +1,176 @@
-"""Active SDK exception hierarchy and structured context behavior."""
+"""The errors: what they say, what they hold, and which of them a program can try again."""
+
+import copy
+import pickle
+from collections.abc import AsyncIterator
+from dataclasses import replace
 
 import pytest
 
-import dualeai.exceptions as sdk_exceptions
+from dualeai import DualeAISDK
 from dualeai.exceptions import (
     BusinessError,
     ConfigurationError,
     DualeAIAuthError,
     DualeAIConnectionError,
     DualeAIError,
+    ErrorFacts,
     LibraryUploadError,
-    MessagingError,
+    ResultValidationError,
+    TaskFailedError,
     TaskStoppedError,
-    ValidationError,
 )
-from dualeai.messages import ErrorContext
+from dualeai.types import ErrorCode, LibraryDocumentReceipt, ProblemDetails, ProblemError, ResultIssue
+from tests.support.libraries import ROOT
+from tests.support.live_task import LiveTask
+from tests.support.platform import Platform, Reply
+from tests.support.shared import QUICK, sdk_on
+
+TRACE = "0123456789abcdef0123456789abcdef"
+DETAILS = ProblemDetails(
+    status=409,
+    title="Conflict",
+    detail="Busy",
+    error_code=ErrorCode.conflict,
+    errors=(ProblemError(message="m", details="d", field=None),),
+    retryable=True,
+    retry_after_seconds=3,
+    owner_action_required=None,
+    error_category=None,
+    trace_id=TRACE,
+)
+FACTS: ErrorFacts = {"code": "NEW", "retryable": True, "task_id": "t", "trace_id": TRACE, "problem_details": DETAILS}
 
 
-@pytest.mark.unit
-def test_inactive_compatibility_errors_are_absent() -> None:
-    inactive = {
-        "RoutingError",
-        "TaskTimeoutError",
-        "ActivityTimeoutError",
-        "CacheError",
-        "CacheConnectionError",
-        "CacheSerializationError",
-        "StreamingError",
-        "MessagingConnectionError",
-        "TransportUnavailableError",
-        "DualeAITimeoutError",
-        "AgentRegistrationError",
-        "TaskSubmissionError",
-    }
-    assert not {name for name in inactive if hasattr(sdk_exceptions, name)}
+@pytest.mark.parametrize(
+    "error",
+    [
+        *(
+            kind("What happened.", **FACTS)
+            for kind in (DualeAIError, DualeAIAuthError, BusinessError, DualeAIConnectionError)
+        ),
+        ConfigurationError("What happened."),
+        TaskFailedError("What happened.", **FACTS),
+        TaskStoppedError("What happened.", cause="stop_request", reason="Enough.", **FACTS),
+        ResultValidationError("What happened.", issues=[ResultIssue(path=("a", 0), message="m")], result={"a": [1]}),
+        LibraryUploadError(
+            "What happened.",
+            filename="a.pdf",
+            completed_receipts=[LibraryDocumentReceipt(document_id="d", library_id="l", filename="b.pdf")],
+            **FACTS,
+        ),
+    ],
+    ids=lambda error: type(error).__name__,
+)
+def test_an_error_crosses_a_process_whole(error: DualeAIError) -> None:
+    error.add_note("said by the program")
+    for other in (pickle.loads(pickle.dumps(error)), copy.copy(error), copy.deepcopy(error)):
+        assert type(other) is type(error)
+        assert (str(other), vars(other)) == (str(error), vars(error))
 
 
-@pytest.mark.unit
-class TestExceptionHierarchy:
-    """Inheritance contract that SDK consumers rely on for ``except`` clauses."""
-
-    def test_all_sdk_errors_inherit_from_dualeai_error(self):
-        """Every named SDK exception must be a subclass of DualeAIError."""
-        assert issubclass(DualeAIError, Exception)
-        for exc_class in (
-            BusinessError,
-            ConfigurationError,
-            DualeAIAuthError,
-            DualeAIConnectionError,
-            LibraryUploadError,
-            MessagingError,
-            TaskStoppedError,
-            ValidationError,
-        ):
-            assert issubclass(exc_class, DualeAIError), f"{exc_class.__name__} must inherit from DualeAIError"
+def problem(**more: object) -> dict[str, object]:
+    return {"title": "Refused", "status": 422, "detail": "It is wrong", "error_code": "VALIDATION_ERROR", **more}
 
 
-@pytest.mark.unit
-class TestDualeAIErrorBase:
-    """Behavior of the ``DualeAIError`` base class itself."""
-
-    def test_message_is_exposed_on_args_and_attribute(self):
-        """``message`` attribute and ``args`` both carry the raw message."""
-        error = DualeAIError("boom")
-        assert error.message == "boom"
-        assert error.args == ("boom",)
-
-    def test_default_context_when_none_provided(self):
-        """When no context is passed, a default ``ErrorContext`` is materialised."""
-        error = DualeAIError("boom")
-        assert isinstance(error.context, ErrorContext)
-        assert error.context.error_code == "UNKNOWN_ERROR"
-        assert error.context.operation == "unknown_operation"
-
-    def test_dict_context_is_coerced_to_error_context(self):
-        """A plain dict ``context=`` is validated into an ``ErrorContext`` instance."""
-        error = DualeAIError("boom", context={"error_code": "E1", "operation": "save"})
-        assert isinstance(error.context, ErrorContext)
-        assert error.context.error_code == "E1"
-        assert error.context.operation == "save"
-
-    def test_typed_context_is_kept_as_is(self):
-        """An ``ErrorContext`` instance passed through is preserved (no copy)."""
-        ctx = ErrorContext(error_code="E1", operation="op")
-        error = DualeAIError("boom", context=ctx)
-        assert error.context is ctx
-
-    def test_str_includes_context_fields(self):
-        """``__str__`` appends a structured ``context: ...`` segment when context exists."""
-        error = DualeAIError("boom", context={"error_code": "E1", "operation": "save"})
-        rendered = str(error)
-        assert rendered.startswith("boom (context: ")
-        # Both fields visible in the structured trailer
-        assert "error_code='E1'" in rendered
-        assert "operation='save'" in rendered
-
-    def test_str_with_empty_message_still_shows_context(self):
-        """Even with empty ``message``, the default context trailer is rendered."""
-        error = MessagingError("")
-        rendered = str(error)
-        assert "context:" in rendered
-
-    def test_problem_details_initialised_to_none(self):
-        """Client-side errors carry no RFC 9457 ProblemDetails by default."""
-        error = DualeAIError("boom")
-        assert error.problem_details is None
+@pytest.fixture
+async def sdk(platform: Platform) -> AsyncIterator[DualeAISDK]:
+    """A client that tries once: its first failure is the one that the program gets."""
+    async with sdk_on(platform, replace(QUICK, attempts=1)) as one:
+        yield one
 
 
-@pytest.mark.unit
-class TestConfigurationError:
-    """ConfigurationError lifts ``config_key`` and ``config_value``."""
-
-    def test_attributes_round_trip(self):
-        error = ConfigurationError("invalid timeout", config_key="timeout", config_value=-1)
-        assert error.config_key == "timeout"
-        assert error.config_value == -1
+async def refusal(platform: Platform, sdk: DualeAISDK, status: int, answer: object) -> DualeAIError:
+    platform.on("libraries", "GET", ROOT, lambda _: Reply(status, answer))
+    with pytest.raises(DualeAIError) as caught:
+        await sdk.libraries.list()
+    return caught.value
 
 
-@pytest.mark.unit
-class TestValidationError:
-    """ValidationError lifts ``field_name``, ``field_value`` and ``validation_rule``."""
+@pytest.mark.parametrize(
+    ("status", "answer", "text"),
+    [
+        (404, problem(error_code="NOT_FOUND"), "Duale AI refused the request. It is wrong. (NOT_FOUND)"),
+        (
+            422,
+            problem(trace_id=TRACE, errors=[{"message": "Too long.", "details": "d", "field": "body.objective"}]),
+            "Duale AI refused the request. It is wrong. body.objective: Too long. "
+            f"(VALIDATION_ERROR, trace ID {TRACE})",
+        ),
+        (
+            400,
+            problem(errors=[{"message": "It is wrong.", "details": "Two.", "field": None, "ai_hints": "Send one."}]),
+            "Duale AI refused the request. It is wrong. Two. Send one. (VALIDATION_ERROR)",
+        ),
+        (
+            503,
+            problem(error_code="LATER_WORD", retry_after_seconds=7),
+            "Duale AI could not answer. It is wrong. Try again in 7 s. (LATER_WORD)",
+        ),
+        (
+            413,
+            None,
+            "Duale AI refused the request. It is too large (HTTP 413). "
+            'Send large content as "files", and return less from a Tool.',
+        ),
+        (415, None, "Duale AI refused the request. HTTP 415."),
+        (429, None, "Duale AI received too many requests at once. HTTP 429."),
+    ],
+)
+async def test_a_refusal_says_each_thing_once(
+    platform: Platform, sdk: DualeAISDK, status: int, answer: dict[str, object] | None, text: str
+) -> None:
+    error = await refusal(platform, sdk, status, answer)
+    assert str(error) == text
+    assert error.code == (answer["error_code"] if answer else "RATE_LIMIT_EXCEEDED" if status == 429 else None)
 
-    def test_attributes_round_trip(self):
-        error = ValidationError(
-            "invalid",
-            field_name="email",
-            field_value="bad-email",
-            validation_rule="must_contain_at",
-        )
-        assert error.field_name == "email"
-        assert error.field_value == "bad-email"
-        assert error.validation_rule == "must_contain_at"
 
-    def test_typed_context_round_trips(self):
-        """ValidationError accepts a typed ``ErrorContext`` and exposes its fields."""
-        ctx = ErrorContext(error_code="E_VAL", operation="ingest", request_id="req-123")
-        error = ValidationError("invalid", context=ctx)
-        # ``context`` is preserved as typed object — fields accessible directly
-        assert error.context.request_id == "req-123"
-        assert error.context.error_code == "E_VAL"
-        assert error.context.operation == "ingest"
+@pytest.mark.parametrize(
+    ("status", "said", "kind", "retryable"),
+    [
+        (401, None, DualeAIAuthError, False),
+        (403, None, DualeAIAuthError, False),
+        (404, None, BusinessError, False),
+        (409, True, BusinessError, True),
+        (422, None, BusinessError, False),
+        # It passes with time, even when the answer says that it does not.
+        (429, False, DualeAIConnectionError, True),
+        (500, None, DualeAIConnectionError, True),
+        (500, False, DualeAIConnectionError, False),
+        (503, None, DualeAIConnectionError, True),
+    ],
+)
+async def test_what_can_be_tried_again(
+    platform: Platform, sdk: DualeAISDK, status: int, said: bool | None, kind: type[DualeAIError], *, retryable: bool
+) -> None:
+    error = await refusal(platform, sdk, status, problem(retryable=said))
+    assert (type(error), error.retryable) == (kind, retryable)
 
 
-@pytest.mark.unit
-class TestBusinessError:
-    """BusinessError merges arbitrary ``context`` fields into ``ErrorContext``."""
+async def test_a_refusal_keeps_the_public_facts_of_the_answer(platform: Platform, sdk: DualeAISDK) -> None:
+    more = {"errors": [{"message": "m", "details": "d", "field": None}], "retryable": False, "trace_id": TRACE}
+    error = await refusal(platform, sdk, 422, problem(**more, added_later=1))
+    assert (error.code, error.trace_id) == (ErrorCode.validation_error, TRACE)
+    assert error.problem_details == ProblemDetails(
+        status=422,
+        title="Refused",
+        detail="It is wrong",
+        error_code=ErrorCode.validation_error,
+        errors=(ProblemError(message="m", details="d", field=None),),
+        retryable=False,
+        retry_after_seconds=None,
+        owner_action_required=None,
+        error_category=None,
+        trace_id=TRACE,
+    )
 
-    def test_context_fields_round_trip(self):
-        ctx = ErrorContext(error_code="PAYMENT_DECLINED", operation="charge")
-        error = BusinessError("payment declined", context=ctx)
-        assert error.context.error_code == "PAYMENT_DECLINED"
-        assert error.context.operation == "charge"
+
+async def test_a_task_that_failed_says_how_to_try_again(platform: Platform, sdk: DualeAISDK) -> None:
+    data = problem(error_code="LLM_NO_PROGRESS", detail="No answer", retryable=True, trace_id=TRACE)
+    LiveTask(platform, "order-1042").send({"type": "task.error", "data": data})
+    with pytest.raises(TaskFailedError) as failed:
+        await sdk.open_task("order-1042").result()
+    assert str(failed.value) == (
+        f"The Task order-1042 failed. No answer. A new try needs a new task_id. (LLM_NO_PROGRESS, trace ID {TRACE})"
+    )
+    assert failed.value.retryable

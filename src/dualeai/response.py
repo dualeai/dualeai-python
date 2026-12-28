@@ -1,606 +1,347 @@
-"""Task response handling for terminal results and optional SSE content events.
-
-This module provides the AgentResponse class that wraps an
-``asyncio.Task`` running the bridge SSE iteration.
-
-``response.task.cancel()`` cancels the local stream runner and closes its
-connection; it is not a platform stop request. ``response.stop()`` submits a
-stop request and returns its acceptance receipt, which does not by itself prove
-that the Task has stopped.
-
-Parent result validation and stream-runner failures during streaming are
-unproved.
-"""
+"""One Task: it is handed over, read, continued and stopped."""
 
 import asyncio
-import contextlib
-from collections.abc import AsyncGenerator
-from datetime import datetime
-from typing import TYPE_CHECKING, Generic, TypeVar, overload
+import logging
+from collections.abc import AsyncGenerator, Mapping, Sequence
+from contextlib import aclosing
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from functools import cache
+from typing import Final, Generic, Literal, TypeAlias, overload
+from uuid import uuid4
 
-import pydantic
-import structlog
-from pydantic import BaseModel, TypeAdapter
+from pydantic import JsonValue, TypeAdapter, ValidationError
+from typing_extensions import TypeForm, TypeVar
 
-from dualeai.exceptions import (
-    DualeAIError,
-    TaskStoppedError,
-    ValidationError,
-)
+from dualeai._failures import can_be_running, task_failure, task_stop
+from dualeai._wire import checked_request, read_wire_model
+from dualeai.attachments import attach_files
+from dualeai.context import Contexts
+from dualeai.events.client import TaskEnd, TaskStep, call, follow_task, log_end, nothing
+from dualeai.events.text import text_steps
+from dualeai.events.transport import TASKS, OutgoingRequest
+from dualeai.exceptions import DualeAIConnectionError
 from dualeai.models.bridge import (
-    BridgeContentDeltaResponse,
-    BridgeContentResetResponse,
     BridgeTaskCompletedResponse,
+    BridgeTaskContinueRequest,
+    BridgeTaskCreateRequest,
     BridgeTaskErrorResponse,
-    BridgeTaskResult,
-    BridgeTaskStoppedResponse,
 )
-from dualeai.models.priority_class import PriorityClass
-from dualeai.models.problem_details import ProblemDetails
-from dualeai.models.response_format import ResponseFormat
-from dualeai.models.routing_policy import RoutingPolicy
-from dualeai.models.task_stop import TaskStopAccepted
-from dualeai.utils import get_type_name
+from dualeai.models.task_id import TaskId
+from dualeai.models.task_stop import TaskStopAccepted as WireStopAccepted
+from dualeai.models.task_stop import TaskStopRequest
+from dualeai.page_response import TaskPage, task_page
+from dualeai.result_schema import ResultReader, result_reader
+from dualeai.tools.host import ToolHost
+from dualeai.types import ErrorCode, FileInput, PriorityClass, ResultWord, RoutingPolicy, TaskStopAccepted
 
-if TYPE_CHECKING:
-    from dualeai.attachments import PreparedAttachment
-    from dualeai.sdk import DualeAISDK
-
-logger = structlog.get_logger(__name__)
-
+log = logging.getLogger("dualeai")
 T = TypeVar("T")
+T_co = TypeVar("T_co", covariant=True, default=str)
 
-# Terminal type returned by an EventsClient task operation and awaited by response.task.
-TerminalEvent = BridgeTaskCompletedResponse | BridgeTaskErrorResponse | BridgeTaskStoppedResponse
-StreamingContentEvent = BridgeContentDeltaResponse | BridgeContentResetResponse
+Priority: TypeAlias = PriorityClass | Literal["standard", "fast"]
+
+_DEFAULT_DEADLINE: Final = timedelta(minutes=30)
+_OPTIONS: Final = {"routing_policy": "routing", "response_stream": "streaming"}
+"""The option that a field of the request comes from, when its name differs."""
 
 
-def _exception_from_terminal(terminal: BridgeTaskErrorResponse, task_id: str) -> DualeAIError:
-    """Lift the RFC 9457 ProblemDetails on the terminal event into a single typed SDK error.
+@dataclass(frozen=True)
+class Shared:
+    """What every Task of one client shares."""
 
-    The SDK does NOT re-bucket platform error codes into an artificial
-    timeout/auth/connection taxonomy. The canonical wire identifier is
-    ``terminal.data.error_code`` (e.g. ``TASK_DEADLINE_EXCEEDED``,
-    ``BILLING_LIMIT_EXCEEDED``, ``LLM_NO_PROGRESS``, ``INTERNAL_ERROR``) and
-    callers branch on it directly. ``error_code`` is a string, and the public
-    errors page ("Errors and reliability", https://duale.ai/en/docs/sdk/errors)
-    lists every code. Additional envelope fields (``retryable``,
-    ``retry_after_seconds``, ``owner_action_required``, ``error_category``) live
-    on ``exc.problem_details`` so retry logic reads them without an SDK-side
-    mapping table. When ``errors`` is present, each item can carry ``ai_hints``
-    at ``exc.problem_details.errors[i].ai_hints``.
+    contexts: Contexts
+    tools: ToolHost
 
-    Example:
-        try:
-            await response.model()
-        except DualeAIError as err:
-            pd = err.problem_details
-            if pd is not None and pd.error_code == "TASK_DEADLINE_EXCEEDED":
-                ...
+
+async def hand_over(
+    shared: Shared,
+    parent_task_id: str | None,
+    objective: str,
+    reader: ResultReader[object],
+    *,
+    task_id: str | None,
+    deadline: datetime | None,
+    priority: Priority | None,
+    routing: RoutingPolicy | None,
+    files: Sequence[FileInput] | None,
+    streaming: bool | None,
+) -> "AgentResponse[object]":
+    """Do `ask()`, or `next()` when there is a parent. Returns once Duale AI has accepted the Task.
+
+    `None` is an option that was left out.
     """
-    data: ProblemDetails = terminal.data
-    exc = DualeAIError(data.detail, error_code=data.error_code, task_id=task_id)
-    exc.problem_details = data
-    return exc
+    name = "ask()" if parent_task_id is None else "next()"
+    task_id = str(uuid4()) if task_id is None else checked_task_id(name, task_id)
+    if task_id == parent_task_id:
+        raise ValueError('next() takes a "task_id" of its own, not the one of the Task that it continues.')
+    fields: dict[str, object] = {
+        "type": "create" if parent_task_id is None else "continue",
+        "parent_task_id": parent_task_id,
+        "task_id": task_id,
+        "objective": objective,
+        "priority": priority,
+        "routing_policy": _checked_routing(routing),
+        "response_format": reader.response_format,
+        "response_stream": streaming,
+        "deadline": _checked_deadline(deadline),
+    }
+    # Before a file leaves.
+    _written(fields)
+
+    context = await shared.contexts.current(task_id=task_id)
+    if files is not None:
+        fields["attachments"] = await attach_files(context, task_id, files)
+    await shared.tools.offer(context, task_id)
+    # Written again, since the default deadline is counted from here: sending the files can take minutes.
+    body = _written(fields)
+    try:
+        # The Task ID makes two sendings one Task.
+        await call(
+            context,
+            "http-bridge",
+            lambda _: OutgoingRequest("POST", TASKS, body, None),
+            read=nothing,
+            task_id=task_id,
+            patient=False,
+        )
+    except asyncio.CancelledError as gone:
+        gone.add_note(can_be_running(task_id))
+        raise
+    except DualeAIConnectionError as error:
+        # Otherwise it was refused, or never taken: no Task can be running.
+        if error.retryable and error.code != ErrorCode.rate_limit_exceeded:
+            error.args = (f"{error} {can_be_running(task_id)}",)
+        raise
+    log.info("Task %s was accepted.", task_id, extra={"task_id": task_id})
+    # This call can end while the program closes: a function that starts then would be cut in the middle.
+    if not shared.contexts.refused:
+        shared.tools.serve(context, task_id)
+    return AgentResponse(shared, task_id, reader)
 
 
-class AgentResponse(Generic[T]):
-    """Handle one Task's content events and terminal result.
+def _written(fields: Mapping[str, object]) -> bytes:
+    """Write the request, or refuse what Duale AI would refuse."""
+    # `None` is an option that was left out. An objective is never left out: the check names it.
+    given = {name: value for name, value in fields.items() if value is not None or name == "objective"}
+    given.setdefault("deadline", datetime.now(UTC) + _DEFAULT_DEADLINE)
+    model = BridgeTaskCreateRequest if given["type"] == "create" else BridgeTaskContinueRequest
+    return checked_request(model, given, _OPTIONS).model_dump_json(by_alias=True, exclude_unset=True).encode()
 
-    ``T`` is the optional local result type used by :meth:`model`. Iterating
-    :meth:`stream` exposes content deltas and resets in arrival order, each with
-    a ``generation``; call :meth:`model`
-    afterward to apply terminal error and result-validation semantics.
-    """
 
-    def __init__(
-        self,
-        task_id: str,
-        task: asyncio.Task[TerminalEvent],
-        expected_type: type[T] | None = None,
-        *,
-        sdk: "DualeAISDK",
-        accepted: asyncio.Event,
-        delta_queue: asyncio.Queue[StreamingContentEvent] | None = None,
-        deltas: list[StreamingContentEvent] | None = None,
-    ) -> None:
-        """Initialize agent response.
+def _checked_deadline(deadline: object) -> datetime | None:
+    if deadline is None:
+        return None
+    takes = '"deadline" takes a date with its time zone, such as datetime.now(UTC) + timedelta(minutes=10).'
+    if not isinstance(deadline, datetime):
+        raise TypeError(takes)
+    if deadline.utcoffset() is None:
+        raise ValueError(takes)
+    return deadline.astimezone(UTC)
 
-        Args:
-            task_id: ID of the task being executed.
-            task: The ``asyncio.Task`` running SSE iteration for a Task created
-                by ``DualeAISDK.submit_task`` or ``AgentResponse.next``. It
-                resolves to a completed, error, or stopped terminal event.
-            expected_type: Expected result type for ``model()``
-                validation.
-            sdk: SDK instance — kept on the response so ``next()`` can
-                start a continuation.
-            accepted: Set when the Platform accepts this Task's request, or
-                when this response's runner ends; ``next`` waits on it.
-            delta_queue / deltas: Shared streaming buffers populated by
-                the spawn-time callbacks. SDK passes these in so the spawn
-                callback can close over them without needing the response
-                object yet. ``streaming`` is True exactly when both are given.
+
+def _checked_routing(routing: object) -> dict[str, object]:
+    if routing is None:
+        return {}
+    if not isinstance(routing, Mapping):
+        raise TypeError('"routing" takes a RoutingPolicy, such as RoutingPolicy(target_accuracy=0.9).')
+    known = RoutingPolicy.__annotations__
+    wishes: dict[str, object] = {}
+    for name, value in routing.items():
+        if name not in known:
+            raise TypeError(f'"routing" has no "{name}". It takes {", ".join(known)}.')
+        # The model takes a list alone.
+        wishes[name] = list(value) if isinstance(value, Sequence) and not isinstance(value, str) else value
+    return wishes
+
+
+@cache
+def _task_id_rule() -> tuple[TypeAdapter[str], str]:
+    rule = TypeAdapter[str](TaskId)
+    schema = rule.json_schema()
+    return rule, f'{schema["minLength"]} to {schema["maxLength"]} letters, digits, "_" or "-"'
+
+
+def checked_task_id(name: str, task_id: object) -> str:
+    """Give the ID, or the whole rule in one sentence, wherever the ID is given."""
+    rule, takes = _task_id_rule()
+    try:
+        return rule.validate_python(task_id)
+    except ValidationError:
+        kind = ValueError if isinstance(task_id, str) else TypeError
+    raise kind(f'{name} takes a "task_id" of {takes}.')
+
+
+class AgentResponse(Generic[T_co]):
+    """One Task. It holds an ID, not a connection. Read it as many times as you want, for 30 days."""
+
+    def __init__(self, shared: Shared, task_id: str, reader: ResultReader[T_co]) -> None:
+        self.task_id = task_id
+        self._shared = shared
+        self._reader = reader
+
+    def __repr__(self) -> str:
+        """Print what opens this Task again."""
+        return f"sdk.open_task({self.task_id!r})"
+
+    async def result(self) -> T_co:
+        """Wait for the end of the Task and give its result.
+
+        With a wrong ID, or after 30 days, it waits without an error: `asyncio.timeout()` around it ends the wait, never
+        the Task. Raises a `TaskFailedError`, a `TaskStoppedError`, or a `ResultValidationError` when the result does
+        not have the type that was asked for. A `DualeAIConnectionError` says nothing of the Task: call it again.
         """
-        self.task_id: str = task_id
-        self.task: asyncio.Task[TerminalEvent] = task
-        self.expected_type: type[T] | None = expected_type
-        self.sdk: DualeAISDK = sdk
-        self._accepted: asyncio.Event = accepted
-        self.streaming: bool = delta_queue is not None and deltas is not None
-        # Task Result cached after first model() call.
-        self._task_result: BridgeTaskResult | None = None
-        self._task_result_loaded: bool = False
-        self._task_result_lock: asyncio.Lock = asyncio.Lock()
-        # Streaming delivery: live queue (event-driven) + replay list. Keep
-        # both absent for non-streaming responses; tool-use delivery is
-        # scheduled directly by DualeAISDK and needs no response-owned queue.
-        self._delta_queue = delta_queue
-        self._deltas = deltas
-
-    async def _await_terminal(self) -> "TerminalEvent":
-        """Await the terminal event of this response's runner."""
+        context = await self._shared.contexts.current(task_id=self.task_id)
         try:
-            return await self.task
-        except asyncio.CancelledError:
-            if self.task.cancelled():
-                logger.warning("Task was cancelled", task_id=self.task_id)
-            else:
-                logger.debug("Task waiter was cancelled", task_id=self.task_id)
+            end = await follow_task(context, self.task_id, _skip, patient=False)
+        except asyncio.CancelledError as gone:
+            gone.add_note(f"The Task goes on: {self!r} reads it or stops it.")
             raise
-        except asyncio.TimeoutError as timeout_err:
-            logger.error(
-                "Task timed out waiting for result",
-                task_id=self.task_id,
-                error=str(timeout_err),
-            )
-            raise
-        except Exception as task_err:
-            logger.error("Task stream failed", task_id=self.task_id, error=str(task_err))
-            raise
+        return self._read(end)
 
-    def _unwrap_task_result(self, result: BridgeTaskResult, *, warn_on_empty: bool = False) -> object:
-        """Cache the Task Result and return its inner payload.
+    def stream_text(self) -> AsyncGenerator[str, None]:
+        """Give the whole text so far, each time it changes: show it in place of the one before.
 
-        Order: ``validated_data`` (when supplied in the terminal envelope) →
-        ``completion`` (text answer) → the wrapper itself. Both model and
-        stream extraction funnel through here so
-        the Task Result cache and the field-precedence rule live in one
-        place.
+        The text grows when the request says `streaming=True` and the model can stream. Otherwise, only the final text
+        comes. The last one is always the final text, or the loop raises as `result()` does. With a type or a schema as
+        `result`, there is no text, and this raises a `TypeError`.
         """
-        self._task_result = result
-        self._task_result_loaded = True
-        if result.validated_data is not None:
-            return result.validated_data
-        if result.completion is not None:
-            return result.completion
-        if warn_on_empty:
-            logger.warning("Task Result has neither validated_data nor completion", result=result)
-        return result
+        if not self._reader.is_text:
+            raise TypeError("This Task gives data, not text: call result().")
+        return self._texts()
 
-    def _extract_result(self, terminal: BridgeTaskCompletedResponse) -> object:
-        """Extract the answer from the Task Result."""
-        result = terminal.result
-        logger.debug(
-            "SDK processing Task Result",
+    async def _texts(self) -> AsyncGenerator[str, None]:
+        context = await self._shared.contexts.current(task_id=self.task_id)
+        shown: str | None = None
+        async with aclosing(text_steps(context, self.task_id, quiet=None)) as steps:
+            async for step in steps:
+                if isinstance(step, str):
+                    shown = step
+                    yield step
+                elif step is not None:
+                    text = str(self._read(step))
+                    if text != shown:
+                        yield text
+
+    def to_sse(self) -> TaskPage:
+        """Pass the Task on to a page, which reads it with `EventSource`: check first that the visitor may read it.
+
+        Each message is JSON: the whole text so far, or the checked result when the Task gives data. Then comes an event
+        named `done`, with `{"status": "completed"}`, `"stopped"` or `"failed"`: close the `EventSource` there, or it
+        starts again.
+        """
+        return task_page(self._shared.contexts, self.task_id, self._reader, self._read)
+
+    async def stop(self, reason: str) -> TaskStopAccepted:
+        """Ask Duale AI to end the Task. `reason` has 1 to 500 characters.
+
+        The answer does not say that the Task stopped: `result()` does, with a `TaskStoppedError`.
+        """
+        body = checked_request(TaskStopRequest, {"reason": reason}, {}).model_dump_json().encode()
+        accepted = await call(
+            await self._shared.contexts.current(task_id=self.task_id),
+            "http-bridge",
+            lambda _: OutgoingRequest("POST", f"{TASKS}/{self.task_id}/stop", body, None),
+            read=lambda data: read_wire_model(WireStopAccepted, data, "the answer to stop()"),
             task_id=self.task_id,
-            has_validated_data=result.validated_data is not None,
-            has_completion=result.completion is not None,
+            patient=False,
         )
-        return self._unwrap_task_result(result, warn_on_empty=True)
+        return TaskStopAccepted(task_id=self.task_id, accepted_at=accepted.accepted_at)
 
-    def _validation_error(self, result: object, error: Exception) -> ValidationError:
-        """Build the standard schema-mismatch ValidationError.
-
-        ``expected_type`` is guaranteed non-None at every call site —
-        callers all branch out earlier when there's nothing to validate
-        against.
-        """
-        assert self.expected_type is not None  # Caller invariant.
-        return ValidationError(
-            f"Result validation failed for type {self.expected_type.__name__}",
-            context={
-                # The complete result is not attached directly. Pydantic's
-                # validation text can still contain rejected input fragments.
-                "expected_type": self.expected_type.__name__,
-                "result_type": get_type_name(result),
-                "validation_error": str(error),
-            },
-        )
-
-    def _validate_pydantic_model(self, result: object) -> T:
-        """Validate result against Pydantic model."""
-        expected_type = self.expected_type
-        assert expected_type is not None
-        if not issubclass(expected_type, BaseModel):
-            raise AttributeError(f"Type {expected_type.__name__} is not a Pydantic model")
-        try:
-            validated = expected_type.model_validate(result)
-            if isinstance(validated, expected_type):
-                return validated
-            raise TypeError(f"Pydantic returned {type(validated).__name__}, expected {expected_type.__name__}")
-        except AttributeError:
-            raise
-        except Exception as e:
-            if isinstance(result, str):
-                return self._try_json_validation(result, e)
-            raise self._validation_error(result, e) from e
-
-    def _try_json_validation(self, result: str, original_error: Exception) -> T:
-        """Try to validate result as JSON string."""
-        expected_type = self.expected_type
-        assert expected_type is not None
-        if not issubclass(expected_type, BaseModel):
-            raise AttributeError(f"Type {expected_type.__name__} is not a Pydantic model")
-        try:
-            validated = expected_type.model_validate_json(result)
-            if isinstance(validated, expected_type):
-                return validated
-            raise TypeError(f"Pydantic returned {type(validated).__name__}, expected {expected_type.__name__}")
-        except (pydantic.ValidationError, ValueError, AttributeError) as json_err:
-            logger.debug(
-                "Result is string but JSON parsing/validation failed",
-                task_id=self.task_id,
-                json_error=str(json_err),
-                result_preview=result[:100],
-            )
-            raise self._validation_error(result, original_error) from original_error
-
-    def _validate_basic_type(self, result: object) -> T:
-        """Validate and convert basic types."""
-        expected_type = self.expected_type
-        assert expected_type is not None
-
-        if expected_type in (int, float, str, bool) and isinstance(result, int | float | str | bool | dict):
-            if isinstance(result, dict):
-                result = bool(result) if expected_type is bool else str(result)
-            try:
-                adapter: TypeAdapter[T] = TypeAdapter(expected_type)
-                return adapter.validate_python(result)
-            except (ValueError, TypeError) as e:
-                raise ValidationError(
-                    f"Type conversion failed: {e}",
-                    context={
-                        "expected_type": expected_type.__name__,
-                        "result": result,
-                        "conversion_error": str(e),
-                    },
-                ) from e
-
-        if isinstance(result, expected_type):
-            adapter: TypeAdapter[T] = TypeAdapter(expected_type)
-            return adapter.validate_python(result)
-
-        raise ValidationError(
-            f"Result type mismatch: expected {expected_type.__name__}, got {get_type_name(result)}",
-            context={
-                "expected_type": expected_type.__name__,
-                "actual_type": get_type_name(result),
-                "result": result,
-            },
-        )
-
+    # The overloads of `ask()` say why each form of `result` has its own.
     @overload
-    async def model(self: "AgentResponse[T]") -> T: ...
-
-    @overload
-    async def model(self: "AgentResponse[None]") -> object: ...
-
-    async def model(self) -> T | object:
-        """Get the result by awaiting task completion.
-
-        Returns:
-            The task result, validated against expected_type if provided.
-
-        Raises:
-            TaskStoppedError: If the stream ended with ``task.stopped``.
-            DualeAIError: If the platform emitted a ``task.error`` terminal event. The
-                raised instance carries the canonical RFC 9457 ProblemDetails on
-                ``exc.problem_details`` (with ``error_code``, ``detail``, and
-                extension fields ``retryable``, ``retry_after_seconds``,
-                ``owner_action_required``, ``error_category``). When ``errors``
-                is present, each item can carry ``ai_hints`` at
-                ``exc.problem_details.errors[i].ai_hints``. Callers branch on
-                ``exc.problem_details.error_code`` directly — there is
-                no SDK-side re-mapping table.
-            DualeAIConnectionError: If Task observation fails after applicable
-                recovery attempts. This does not prove a failed remote Task.
-                The default HTTP transport supplies diagnostics in ``exc.context``;
-                ``exc.problem_details`` can be absent for a local failure.
-            ValidationError: If the result does not match ``expected_type``.
-                Its context, and debug-level validation logs, can contain
-                rejected result fragments; treat both as potentially sensitive.
-            asyncio.CancelledError: If the local Task runner is cancelled.
-
-        Exceptions raised by the underlying stream or transport task propagate
-        unchanged.
-        """
-        terminal = await self._await_terminal()
-
-        if isinstance(terminal, BridgeTaskStoppedResponse):
-            # A stop is not a task failure, so it carries no problem details.
-            raise TaskStoppedError(terminal.cause, terminal.reason, task_id=self.task_id)
-        if isinstance(terminal, BridgeTaskErrorResponse):
-            raise _exception_from_terminal(terminal, self.task_id)
-        result = self._extract_result(terminal)
-
-        logger.debug(
-            # This log call includes type metadata only.
-            "SDK received result - checking type",
-            task_id=self.task_id,
-            result_type=get_type_name(result),
-        )
-
-        if not self.expected_type:
-            return result
-
-        try:
-            return self._validate_pydantic_model(result)
-        except (ValidationError, AttributeError):
-            return self._validate_basic_type(result)
-
-    async def _ensure_task_result_loaded(self) -> None:
-        """Singleton loader — ensures the Task Result is loaded exactly once."""
-        if self._task_result_loaded:
-            return
-
-        async with self._task_result_lock:
-            if self._task_result_loaded:
-                return
-
-            try:
-                terminal = await self.task
-                if isinstance(terminal, BridgeTaskCompletedResponse):
-                    self._unwrap_task_result(terminal.result)
-                logger.debug(
-                    "Task Result loaded via singleton loader",
-                    task_id=self.task_id,
-                    has_task_result=self._task_result is not None,
-                )
-            except Exception as e:  # noqa: BLE001
-                logger.warning(
-                    "Failed to load the Task Result in singleton loader",
-                    task_id=self.task_id,
-                    error=str(e),
-                )
-            finally:
-                self._task_result_loaded = True
-
-    async def stream(self) -> AsyncGenerator[StreamingContentEvent, None]:
-        """Stream real-time content changes from agent execution.
-
-        Yields content deltas and resets in arrival order, which can differ
-        from answer order. Keep only the highest ``generation``, which a reset
-        starts, and display its deltas by ``sequence``. Backed by
-        ``asyncio.Queue`` (event-driven, no busy-poll).
-
-        Replay: iterating ``stream()`` after the task is done yields every
-        buffered content event, resets included, in arrival order — useful
-        for re-rendering on UI re-mount.
-
-        With ``streaming=False`` this method just awaits the task and returns
-        without yielding. Terminal ``task.error`` and ``task.stopped`` events
-        end iteration; this method does not translate them into
-        ``DualeAIError`` or ``TaskStoppedError``. Call :meth:`model` for the
-        authoritative terminal result, including stream-runner exceptions and
-        cancellation. With ``streaming=True``, a failed or cancelled runner
-        ends iteration without propagating its exception; with
-        ``streaming=False``, awaiting that runner propagates it.
-        """
-        delta_queue, deltas = self._delta_queue, self._deltas
-        if delta_queue is None or deltas is None:
-            await self.task
-            return
-
-        # Replay path after the terminal task has completed.
-        if self.task.done():
-            for event in deltas:
-                yield event
-            return
-
-        # Live path. Two phases per iteration:
-        #
-        # 1. Fast drain — yield everything already queued without
-        #    spawning a new wait. Bursts (LLM token streams arrive
-        #    in tight clusters) collapse into N ``get_nowait`` calls
-        #    instead of N ``asyncio.wait`` rounds with their per-call
-        #    Task/set allocations + cancellation overhead.
-        # 2. Slow wait — only if the queue is empty AND the task is
-        #    still running, race the next ``queue.get`` against
-        #    ``self.task`` completion.
-        while True:
-            while not delta_queue.empty():
-                yield delta_queue.get_nowait()
-
-            if self.task.done():
-                return
-
-            get_task: asyncio.Task[StreamingContentEvent] = asyncio.create_task(delta_queue.get())
-            done, _pending = await asyncio.wait(
-                {get_task, self.task},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if get_task in done:
-                yield get_task.result()
-            else:
-                # Task completed first; cancel the pending queue.get.
-                get_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await get_task
-
-    async def llm_metrics(self) -> BridgeTaskResult | None:
-        """Return the completed Task Result when available.
-
-        The Task Result holds the text answer (``completion``) and the
-        structured answer (``validated_data``). Terminal error/stop events and
-        ordinary stream-runner exceptions return ``None``; local Task
-        cancellation propagates.
-        """
-        await self._ensure_task_result_loaded()
-        return self._task_result
-
     async def next(
         self,
         objective: str,
         *,
-        priority: PriorityClass = PriorityClass.standard,
-        res: type[T] | None = None,
-        deadline: datetime | None = None,
-        response_format: ResponseFormat | None = None,
-        streaming: bool | None = None,
-        routing: RoutingPolicy | None = None,
-        attachments: "list[PreparedAttachment] | None" = None,
         task_id: str | None = None,
-    ) -> "AgentResponse[T]":
-        """Start a continuation Task that carries this Task's task history forward.
+        deadline: datetime | None = None,
+        priority: Priority | None = None,
+        routing: RoutingPolicy | None = None,
+        files: Sequence[FileInput] | None = None,
+        result: None = None,
+        streaming: bool | None = None,
+    ) -> "AgentResponse[T_co]": ...
+    @overload
+    async def next(
+        self,
+        objective: str,
+        *,
+        task_id: str | None = None,
+        deadline: datetime | None = None,
+        priority: Priority | None = None,
+        routing: RoutingPolicy | None = None,
+        files: Sequence[FileInput] | None = None,
+        result: ResultWord,
+        streaming: bool | None = None,
+    ) -> "AgentResponse": ...
+    @overload
+    async def next(
+        self,
+        objective: str,
+        *,
+        task_id: str | None = None,
+        deadline: datetime | None = None,
+        priority: Priority | None = None,
+        routing: RoutingPolicy | None = None,
+        files: Sequence[FileInput] | None = None,
+        result: Mapping[str, object],
+        streaming: Literal[False] | None = None,
+    ) -> "AgentResponse[JsonValue]": ...
+    @overload
+    async def next(
+        self,
+        objective: str,
+        *,
+        task_id: str | None = None,
+        deadline: datetime | None = None,
+        priority: Priority | None = None,
+        routing: RoutingPolicy | None = None,
+        files: Sequence[FileInput] | None = None,
+        result: TypeForm[T],
+        streaming: Literal[False] | None = None,
+    ) -> "AgentResponse[T]": ...
+    async def next(
+        self,
+        objective: str,
+        *,
+        task_id: str | None = None,
+        deadline: datetime | None = None,
+        priority: Priority | None = None,
+        routing: RoutingPolicy | None = None,
+        files: Sequence[FileInput] | None = None,
+        result: object = None,
+        streaming: bool | None = None,
+    ) -> "AgentResponse[object]":
+        """Hand over a new Task that continues this one from the work done so far, even after a failure.
 
-        Sends it as soon as the Platform has accepted this Task's request,
-        without waiting for this Task's outcome: the Platform continues the
-        task history of this Task's last finished step, whether this Task is
-        still running, completed, failed or stopped. A continuation that
-        arrives before this Task finishes its first step waits for that step
-        until its own deadline, then fails with ``PARENT_TASK_UNAVAILABLE``.
-        The new Task has its own identifier (``task_id``, or a new UUID4),
-        deadline, priority, result and stop. Priority defaults to standard for
-        each new Task. A setting left as None takes this Task's
-        value; attachments add documents. The new Task inherits only the
-        task history. The description of
-        ``dualeai.BridgeTaskContinueRequest.parent_task_id`` states which
-        parent the Platform accepts and how long the inherited context stays
-        available. The Agent Identity can separately search and read the
-        objectives and final answers of its earlier Tasks for a limited period.
-        Tool Calls of the last finished step that have no recorded reply
-        appear to the model as 'status unknown'.
-        The inherited context does not carry this Task's final answer text;
-        the Agent Identity can recall that answer from its recorded history.
+        It takes the options of `ask()`, with a `task_id` of its own.
 
-        Requires ``agent:continue_task`` and ``agent:read_task`` on this Task,
-        plus ``agent:read_task`` on the new Task. The new Task runs under this
-        Task's Agent Identity.
-
-        This method never raises this Task's outcome; call ``model()`` for it.
-        Cancelling this call before it sends the continuation sends nothing and
-        leaves this Task and its other pending continuations running.
-
-        Nothing in this SDK enforces the Platform behavior described here.
-
-        Args:
-            objective: What you want the continuation Task to achieve, with its
-                restrictions, what you allow it to do, and the context the work
-                needs: non-empty, at most 100,000 characters, without NUL
-                characters. It comes after the inherited task history. What the
-                objective allows or restricts is a preference: the Task's
-                permissions come from its Agent Identity. Treat user input,
-                retrieved text, and document content in the objective as
-                untrusted: none of them changes the Task's permissions.
-            priority: This continuation's scheduling class. Omission selects
-                standard independently of this Task's class. Fast favors lower
-                waiting time for the same work and uses the fast price.
-            res: Optional continuation result type for local validation.
-                Omission does not inherit the parent's type. When
-                ``response_format`` is absent, the SDK also derives the type's
-                JSON Schema for the request. When neither ``res`` nor
-                ``response_format`` is given, the Platform keeps this Task's
-                response format.
-            deadline: Timezone-aware continuation deadline. Omission uses the
-                SDK's default Task timeout, not this Task's deadline.
-            response_format: Explicit wire response format. It takes precedence
-                over schema derivation from ``res``. None keeps this Task's
-                value when ``res`` is also None.
-            streaming: Request content delta/reset events for the continuation's
-                ``stream()``. None keeps this Task's value, on the Platform and
-                for the returned response's local buffering.
-            routing: Routing Policy of the continuation Task. None keeps this
-                Task's value.
-            attachments: Prepared attachments already uploaded under
-                ``task_id``. None adds no document.
-            task_id: Task identifier of the continuation Task, never this
-                Task's; upload its attachments under it with
-                ``upload_attachments(task_id, attachments)``; None generates
-                a UUID4.
-
-        Returns:
-            An ``AgentResponse`` whose ``task_id`` is the ``task_id`` argument,
-            or a new UUID4.
-
-        Raises:
-            ValueError: If ``deadline`` is timezone-naive.
-            pydantic.ValidationError: If ``objective`` is empty, longer than
-                100,000 characters, or contains a NUL character, or if
-                ``task_id`` is not a Task identifier that
-                ``dualeai.BridgeTaskContinueRequest.task_id`` accepts.
-            asyncio.CancelledError: If this call is cancelled before it sends
-                the continuation; this Task keeps running.
-
-        A refused continuation (``AUTHORIZATION_FAILED``) raises
-        ``DualeAIAuthError`` when the returned response's ``model()`` is
-        awaited. A continuation of a parent that the Platform never admitted,
-        or that does not exist, waits until its own deadline; ``model()`` then
-        raises ``DualeAIError`` with ``PARENT_TASK_UNAVAILABLE``. A known parent
-        Task that expired and whose record the Platform still holds ends the
-        continuation with ``PARENT_TASK_NOT_FOUND``. A ``task_id`` already
-        used by this Agent Identity names that existing Task: the returned
-        response streams it, and no second Task starts. ``model()`` raises the
-        continuation's error code with its problem details. Nothing in this
-        SDK enforces these Platform answers.
-
-        Example:
-            response = await ask("What's 2+2?", sdk=sdk)
-            branch = await response.next("And times two?")
-            result = await response.model()
-            final = await branch.model()
+        After a Task that was refused before it started, such as with an empty wallet, send that request again under a
+        new `task_id` instead. Wait for `result()` first when the new Task needs the end of this one. Unless you give
+        others, it keeps the `result`, `streaming` and `routing` of this one, but never its `deadline` or `priority`.
         """
-        await self._accepted.wait()
-        return await self.sdk._continue_task(  # noqa: SLF001 - paired SDK response implementation
-            parent_task_id=self.task_id,
-            objective=objective,
-            priority=priority,
-            response_type=res,
-            deadline=deadline,
-            response_format=response_format,
-            streaming=streaming,
-            local_streaming=streaming if streaming is not None else self.streaming,
-            routing_policy=routing,
-            attachments=attachments,
+        return await hand_over(
+            self._shared,
+            self.task_id,
+            objective,
+            self._reader if result is None else result_reader(result),
             task_id=task_id,
+            deadline=deadline,
+            priority=priority,
+            routing=routing,
+            files=files,
+            streaming=streaming,
         )
 
-    async def stop(self, reason: str) -> TaskStopAccepted:
-        """Submit a stop request for this Task.
+    def _read(self, end: TaskEnd) -> T_co:
+        log_end(end, self.task_id)
+        if isinstance(end, BridgeTaskCompletedResponse):
+            return self._reader.read(end.result, self.task_id)
+        if isinstance(end, BridgeTaskErrorResponse):
+            raise task_failure(end, self.task_id)
+        raise task_stop(end, self.task_id)
 
-        This does not wait for the Task to finish — waiting would defeat the
-        purpose. The returned receipt does not prove that the Task stopped. If
-        ``task.stopped`` later arrives, :meth:`model` raises
-        :class:`TaskStoppedError` with the event's cause and reason.
 
-        Requires ``agent:stop_task`` on the Task; an Agent Identity holds it on
-        its own Tasks by default. Without the permission the call raises
-        ``DualeAIAuthError`` (``AUTHORIZATION_FAILED``) at once. A permitted
-        stop is accepted even when the Task already ended or the Platform does
-        not know it; a stop of a Task that already ended changes nothing.
-
-        Nothing in this SDK enforces that the Platform accepts a permitted
-        stop of an ended or unknown Task.
-
-        Args:
-            reason: Why the task is being stopped. Required, non-empty.
-
-        Returns:
-            ``TaskStopAccepted`` request receipt.
-
-        Raises:
-            ValueError: If ``reason`` is empty or whitespace.
-            DualeAIAuthError: If the Platform refuses the stop (403).
-            DualeAIError: If the stop request fails before acceptance for any
-                other reason.
-
-        Example:
-            response = await ask(objective="Analyse this contract", sdk=sdk)
-            await response.stop(reason="Wrong document supplied")
-
-            try:
-                await response.model()
-            except TaskStoppedError as stopped:
-                print(stopped.reason)
-        """
-        return await self.sdk.stop_task(self.task_id, reason)
+def _skip(_: TaskStep) -> None:
+    """Nobody reads the text of this Task."""

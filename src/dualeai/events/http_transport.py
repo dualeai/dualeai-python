@@ -1,960 +1,299 @@
-"""Protected Task, Agent, and Library metadata transport.
+"""Every encrypted request, and every file, leaves the program here.
 
-Task and Agent calls use the Bridge hpke-http/3 endpoint. Library metadata
-uses the Library endpoint. Both authenticate with the issued platform token.
-Presigned object-store uploads are separate.
+What a service reads travels inside an encrypted request (HPKE, RFC 9180), so that whoever stands on the way sees
+neither its path nor its content. Files use HTTPS alone. So does the exchange of the credential, which leaves from
+`_platform_token.py` with the session and the proxy of this module.
 """
 
 import asyncio
-import json
-import ssl
-from collections.abc import AsyncGenerator, Callable, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
-from datetime import timedelta
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from http import HTTPStatus
-from time import monotonic
-from typing import TypeVar
-from urllib.parse import quote, urlsplit
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Final
+from urllib.request import getproxies_environment, proxy_bypass
 
 import aiohttp
-from hpke_http.middleware.aiohttp import DiscoveredEndpoint, HPKEClientSession, HPKEResponse
-from hpke_http.protocol import ProtocolError, StateError
-from hpke_http.transport import TransportError
-from pydantic import BaseModel, ValidationError
-from structlog import get_logger
-from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt, wait_exponential_jitter
 
-from dualeai._platform_token import PlatformToken, PlatformTokenIssueError, PlatformTokenProvider
-from dualeai._wire import dump_wire_model
-from dualeai.constants import HTTPDefaults
-from dualeai.events.sse_parser import SSEParseError, parse_sse_stream
-from dualeai.events.transport import BridgeTaskRequest
-from dualeai.exceptions import ConfigurationError
-from dualeai.messages import ErrorContext
-from dualeai.models.bridge import (
-    AgentDeregistrationMessage,
-    AgentHeartbeatMessage,
-    AgentHeartbeatResponse,
-    AgentRegistrationMessage,
-    BridgeSSEEvent,
-    BridgeTaskCompletedResponse,
-    BridgeTaskErrorResponse,
-    BridgeTaskStoppedResponse,
-    BridgeToolResultsRequest,
+# NOTE: Duale AI speaks version 4 of this encryption, and another version changes the bytes on the wire. Only this
+# module imports the package.
+from hpke_http.middleware.aiohttp import (  # noqa: TID251 -- this is the module
+    DiscoveredEndpoint,
+    HPKEClientSession,
+    HPKEStreamResponse,
 )
-from dualeai.models.library import (
-    LibraryCreateRequest,
-    LibraryDeleteRequest,
-    LibraryDocumentCreateOperationRequest,
-    LibraryDocumentCreateResponse,
-    LibraryDocumentDeleteRequest,
-    LibraryDocumentGetRequest,
-    LibraryDocumentListRequest,
-    LibraryDocumentPage,
-    LibraryDocumentUploadRequest,
-    LibraryDocumentUploadResponse,
-    LibraryGetRequest,
-    LibraryListResponse,
-    LibraryUpdateRequest,
-    LibraryWithRevision,
-    PublicIndexedDocument,
+from hpke_http.protocol import ProtocolError  # noqa: TID251 -- this is the module
+from hpke_http.transport import TransportError  # noqa: TID251 -- this is the module
+from yarl import URL
+
+from dualeai._failures import (
+    SEND_LESS,
+    clock_error,
+    connection_lost,
+    foreign_answer,
+    lost,
+    outer_failure,
+    system_word,
+    unreachable,
 )
-from dualeai.models.problem_details import ProblemDetails
-from dualeai.models.task_stop import TaskStopAccepted, TaskStopRequest
-from dualeai.observability import inject_trace_context
+from dualeai.events.transport import Caller, OutgoingRequest, Service, StorageAnswer
+from dualeai.exceptions import BusinessError, ConfigurationError, DualeAIError
+from dualeai.types import ErrorCode
+from dualeai.version import __version__
 
-logger = get_logger(__name__)
-_LibraryModelT = TypeVar("_LibraryModelT", bound=BaseModel)
-# Public HTTP paths, appended to the configured Gateway URL.
-# GET fetches the service's public encryption key; POST sends an encrypted message.
-_BRIDGE_ENDPOINT_PATH = "/http-bridge/v1/hpke"
-_LIBRARY_ENDPOINT_PATH = "/libraries/v1/hpke"
+if TYPE_CHECKING:
+    from dualeai._platform_token import Credentials, PlatformToken
 
-_OPERATION_PREFIX = "/v1/hpke"
-"""Prefix for the request path inside the encrypted message.
+USER_AGENT: Final = f"dualeai-python/{__version__}"
 
-Task submission:
-- HTTP request sent by the SDK: POST /http-bridge/v1/hpke.
-- Request inside the encrypted message: POST /v1/hpke/tasks.
+_MAX_REQUEST_BYTES: Final = 8 * 1024 * 1024
+"""Above it, the encryption answers as for a revoked credential. A service that accepts less answers 413."""
 
-Library list request:
-- HTTP request sent by the SDK: POST /libraries/v1/hpke.
-- Request inside the encrypted message: GET /v1/hpke/tenants/{tenant_id}.
+_FAILURES: Final = (TransportError, ProtocolError, aiohttp.ClientError, OSError)
+"""What the encryption, the HTTP library and the system raise. A timeout is an `OSError`."""
 
-Each service decrypts the message, then runs the request it contains.
-"""
 
+@dataclass
+class _Outer:
+    """What one HTTP answer says outside the encryption. The encryption library keeps only its status."""
 
-def _endpoint_origin(endpoint: str) -> str:
-    """Validate and return the HTTPS Gateway base origin."""
-    parts = urlsplit(endpoint)
-    if (
-        parts.scheme != "https"
-        or not parts.netloc
-        or parts.username
-        or parts.password
-        or parts.query
-        or parts.fragment
-        or parts.path not in ("", "/")
-    ):
-        raise ValueError("endpoint must be an HTTPS Gateway base URL")
-    return f"https://{parts.netloc}"
+    clock_gap: timedelta | None = None
+    """How far Duale AI is ahead. `None` when the answer has no date."""
+    retry_after: str | None = None
+    replayed: bool = False
+    """A 409 says that the request was already received."""
 
 
-def _library_path(tenant_id: str, *segments: str) -> str:
-    """Build the encrypted Library operation path with escaped identifiers."""
-    values = ["tenants", tenant_id, *segments]
-    return _OPERATION_PREFIX + "/" + "/".join(quote(value, safe="") for value in values)
+_OUTER: ContextVar[_Outer] = ContextVar("dualeai_outer")
+"""Filled by the trace below, for the request that runs in this context."""
 
 
-class HTTPTransportError(Exception):
-    """Base error for protected API operations.
+@dataclass
+class _ServiceKey:
+    """The public key of one service, which holds for some minutes, with the requests that use its session."""
 
-    `status_code` is the received HTTP status, independent of the optional
-    authenticated `problem_details.status`. `code` can describe a local or HPKE
-    failure even when no ProblemDetails body exists.
+    source: DiscoveredEndpoint
+    users: int = 0
 
-    On final stream failure, `_stream_request` attaches `context` with the Task
-    ID, a zero-based `retry_attempt` below `HTTPTransport._MAX_RETRIES`, and, in
-    `metadata`, the known HTTP status, the logical method (POST until the
-    submission's 202, GET after it) and the last checked event ID. The method
-    does not prove that the request was sent: credential renewal can fail first.
-    The client supplies `context.operation` during translation. Other operations
-    can leave `context` unset.
-    """
 
-    def __init__(
-        self,
-        message: str,
-        *,
-        problem_details: ProblemDetails | None = None,
-        status_code: int | None = None,
-        code: str | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.problem_details = problem_details
-        self.status_code = status_code
-        self.code = code
-        self.context: ErrorContext | None = None
+class HttpTransport:
+    """The real way out. It belongs to the event loop that makes it."""
 
-
-class HTTPTransportConnectionError(HTTPTransportError):
-    """Network, outer endpoint, or protected finite reply failure."""
-
-
-class HTTPTransportResponseError(HTTPTransportError):
-    """An authenticated logical client request was rejected."""
-
-
-class HTTPTransportAuthError(HTTPTransportError):
-    """An authenticated logical request was denied."""
-
-
-class HTTPTransportStreamError(HTTPTransportError):
-    """A protected Task stream failed."""
-
-
-def _problem_details(body: bytes) -> ProblemDetails | None:
-    """Parse a complete, authenticated logical error body when it has the schema."""
-    try:
-        value = json.loads(body)
-        if isinstance(value, dict):
-            return ProblemDetails.model_validate(value)
-    except (ValueError, TypeError, ValidationError):
-        pass
-    return None
-
-
-def _check_status(status: int, body: bytes, *, path: str) -> None:
-    """Classify an authenticated logical status and body."""
-    if HTTPStatus.OK <= status < HTTPStatus.MULTIPLE_CHOICES:
-        return
-    if status < HTTPStatus.BAD_REQUEST:
-        raise HTTPTransportConnectionError(f"Unexpected logical HTTP {status}: {path}", status_code=status)
-    problem = _problem_details(body)
-    message = f"HTTP {status}: {path}"
-    if status in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN):
-        raise HTTPTransportAuthError(message, problem_details=problem, status_code=status)
-    if status < HTTPStatus.INTERNAL_SERVER_ERROR:
-        raise HTTPTransportResponseError(message, problem_details=problem, status_code=status)
-    raise HTTPTransportConnectionError(message, problem_details=problem, status_code=status)
-
-
-def _is_expired_lease(error: BaseException) -> bool:
-    """Whether a service's discovery lease ended before the request could start.
-
-    `hpke_http` checks the cached key record's remaining life at the instant it
-    seals the first protected record, so the window is only the gap between that
-    check and the POST. The next attempt fetches a fresh record. One owner for
-    the code string, because a stream and a finite request must classify this
-    fault the same way.
-    """
-    return isinstance(error, TransportError) and error.code == "discovery_expired"
-
-
-def _transient_network_error(error: BaseException | None) -> bool:
-    """Separate connection loss from permanent TLS failures in network wrappers."""
-    if isinstance(error, (aiohttp.ClientConnectorCertificateError, aiohttp.ServerFingerprintMismatch)):
-        return False
-    if isinstance(error, aiohttp.ClientConnectorSSLError):
-        error = error.os_error
-    if isinstance(error, ssl.SSLError):
-        return isinstance(error, (ssl.SSLEOFError, ssl.SSLZeroReturnError))
-    return isinstance(
-        error,
-        (
-            aiohttp.ClientConnectionError,
-            aiohttp.ClientPayloadError,
-            ConnectionError,
-            # Python 3.10 has distinct timeout classes; 3.11 aliases them.
-            asyncio.TimeoutError,
-            TimeoutError,
-        ),
-    )
-
-
-def _retryable_stream_error(error: BaseException, *, stream_established: bool) -> bool:
-    """Select HTTP 5xx, explicit retry hints, and typed interruptions for retry.
-
-    `HTTPTransport._stream_request` owns the shared attempt budget. A problem
-    body's status or false retry hint never overrides a received HTTP 5xx status.
-    """
-    if isinstance(error, (HTTPTransportError, TransportError)):
-        if error.status_code in range(HTTPStatus.INTERNAL_SERVER_ERROR, 600):
-            return True
-        if isinstance(error, HTTPTransportError):
-            if error.problem_details is not None and error.problem_details.retryable is True:
-                return True
-            if error.code == "stream_incomplete":
-                return True
-            return _transient_network_error(error.__cause__)
-        if error.code in {"network_error", "discovery_network"}:
-            # HPKEClientSession._open_stream can raise network_error without a
-            # cause when the request ends before its protected END.
-            return error.__cause__ is None or _transient_network_error(error.__cause__)
-    # NOTE: no application checksum, so no CRC32 handling or mismatch retry:
-    # hpke-http verifies block integrity, and authentication failures stay terminal.
-    return (
-        _is_expired_lease(error)
-        or _transient_network_error(error)
-        or (stream_established and isinstance(error, ProtocolError) and error.code == "malformed_envelope")
-    )
-
-
-def _final_stream_failure(
-    error: BaseException,
-    *,
-    task_id: str,
-    retry_attempt: int,
-    logical_method: str,
-    last_event_id: str | None,
-) -> HTTPTransportError:
-    """Return the error a Task stream raises after its last attempt, with its context attached."""
-    failure = (
-        error
-        if isinstance(error, HTTPTransportError)
-        else HTTPTransportStreamError(
-            f"Protected Task stream failed: {task_id}",
-            status_code=error.status_code if isinstance(error, TransportError) else None,
-            code=error.code if isinstance(error, (TransportError, ProtocolError, StateError)) else type(error).__name__,
-        )
-    )
-    metadata: dict[str, str | int | float | bool] = {"logical_method": logical_method}
-    if failure.status_code is not None:
-        metadata["http_status"] = failure.status_code
-    if last_event_id is not None:
-        metadata["last_event_id"] = last_event_id
-    failure.context = ErrorContext(
-        error_code=(failure.problem_details.error_code if failure.problem_details else None)
-        or failure.code
-        or type(failure).__name__,
-        task_id=task_id,
-        retry_attempt=retry_attempt,
-        metadata=metadata,
-    )
-    return failure
-
-
-def _is_refused_credential(error: BaseException) -> bool:
-    """Whether this failure MIGHT be the tunnel refusing our platform token.
-
-    A service resolves the presented identifier before it decrypts anything. An
-    identifier it cannot resolve — revoked, or expired earlier than its stamped
-    instant — ends the exchange at the outer HTTP layer with 400, so the client
-    never sees a decrypted body to read a reason from. That status is the whole
-    signal. For `TransportError.code == "outer_status"`, `status_code` identifies
-    that outer response; discovery failures can also carry a status.
-
-    IT IS NOT A CERTAIN SIGNAL, AND CANNOT BE MADE ONE. `hpke_http`'s FastAPI
-    middleware answers a malformed envelope, an over-limit body and a recipient
-    key the client no longer shares with the same 400 and the byte-identical
-    body `b"invalid protected request"`, so nothing on the wire separates them
-    from a withdrawn credential. `HTTPTransport._refuse_held_token` carries the
-    floor that makes acting on an uncertain signal safe.
-    """
-    return (
-        isinstance(error, TransportError)
-        and error.code == "outer_status"
-        and error.status_code == HTTPStatus.BAD_REQUEST
-    )
-
-
-def make_connector() -> aiohttp.TCPConnector:
-    """The one pool :meth:`HTTPTransport.connect` hands to every session.
-
-    A function rather than an inline call because it is a substitution seam:
-    patching it hands the transport a connector that the patching code owns.
-    """
-    return aiohttp.TCPConnector()
-
-
-class HTTPTransport:
-    """Protected Bridge and Library sessions with per-service discovery leases."""
-
-    _MAX_RETRIES = 5  # Total attempts, including the initial attempt; see _stream_request.
-    _CONNECT_TIMEOUT = timedelta(seconds=5)
-    _SOCK_READ_TIMEOUT = timedelta(minutes=1)
-    _FINITE_TIMEOUT = timedelta(minutes=1)
-    _REISSUE_FLOOR = timedelta(minutes=1)
-    """Shortest interval between two issuances a refused request may trigger.
-
-    A floor on the rate, not a cap on the count: a month-long process is
-    entitled to every replacement a revocation actually calls for, and a count
-    would eventually refuse one. See `_refuse_held_token` for what it buys.
-    """
-
-    def __init__(self, endpoint: str, token: str, tenant_id: str | None = None) -> None:
-        self._endpoint = endpoint.rstrip("/")
-        self._origin = _endpoint_origin(self._endpoint)
-        self._token = token
-        self._tenant_id = tenant_id
-        # THE CREDENTIAL IS OBTAINED, NOT DERIVED FROM THE API TOKEN. The API
-        # token identifies this agent when the platform token is issued. Key
-        # agreement derives that token's key on both sides, so issuance never
-        # transmits the key, and the platform token opens every tunnel.
-        self._tokens: PlatformTokenProvider | None = None
-        self._held: PlatformToken | None = None
-        self._bridge_source: DiscoveredEndpoint | None = None
-        self._library_source: DiscoveredEndpoint | None = None
-        self._bridge_session: HPKEClientSession | None = None
-        self._library_session: HPKEClientSession | None = None
-        # TWO LIFETIMES, TWO STACKS. The connector, the issuance session and each
-        # service's discovery lease live on `_resources`, as long as the transport.
-        # The tunnels live on `_tunnels`, as long as one token, because
-        # `HPKEClientSession` binds the key at construction, so rotation rebuilds
-        # `_tunnels` alone.
-        self._resources: AsyncExitStack | None = None
-        self._tunnels: AsyncExitStack | None = None
-        # A replaced client remains open only while a request still uses it.
-        self._retired: set[AsyncExitStack] = set()
-        self._tunnel_users: dict[AsyncExitStack, int] = {}
-        self._reissued_at: float | None = None
-        self._rotating = asyncio.Lock()
-
-    @property
-    def is_connected(self) -> bool:
-        return (
-            self._bridge_session is not None
-            and not self._bridge_session.closed
-            and self._library_session is not None
-            and not self._library_session.closed
-        )
-
-    @property
-    def endpoint(self) -> str:
-        return self._endpoint
-
-    def _url(self, path: str) -> str:
-        return f"{self._origin}{path}"
-
-    async def connect(self) -> None:
-        """Open the transport: one pool, one credential owner, one lease per service."""
-        if self.is_connected:
-            return
-        if self._resources is not None:
-            await self.disconnect()
-
-        resources = AsyncExitStack()
-        timeout = aiohttp.ClientTimeout(
-            total=self._FINITE_TIMEOUT.total_seconds(),
-            connect=self._CONNECT_TIMEOUT.total_seconds(),
-            sock_read=self._SOCK_READ_TIMEOUT.total_seconds(),
-        )
-        # ONE CONNECTOR FOR EVERY CALL TO THIS ORIGIN, issuance included. Each
-        # session would otherwise open its own pool and its own TLS handshakes to
-        # the same host.
-        #
-        # `connector_owner=False` is what makes sharing safe: `aiohttp` has a
-        # session close the connector it was given unless told otherwise, so the
-        # first session to exit would take the pool away from the others. The
-        # stack closes the connector itself, after every session that uses it.
-        connector = make_connector()
-        resources.push_async_callback(connector.close)
-        pooled: dict[str, object] = {"connector": connector, "connector_owner": False}
-
-        try:
-            # Issuance is TLS-only and outside every tunnel, so it uses a plain
-            # session. Its own, because the protected clients must not share a
-            # session with a pre-credential call.
-            issuance = await resources.enter_async_context(
-                aiohttp.ClientSession(timeout=timeout, **pooled)  # ty: ignore[invalid-argument-type]
-            )
-            self._tokens = PlatformTokenProvider(issuance, self._endpoint, self._token)
-            # THE DISCOVERY LEASE OUTLIVES THE TOKEN. It caches the service's own
-            # HPKE key, which has nothing to do with our credential, so keeping it
-            # on this stack means a rotation costs no re-discovery.
-            self._bridge_source = await resources.enter_async_context(
-                DiscoveredEndpoint(f"{self._endpoint}{_BRIDGE_ENDPOINT_PATH}", timeout=timeout, **pooled)  # ty: ignore[invalid-argument-type]
-            )
-            self._library_source = await resources.enter_async_context(
-                DiscoveredEndpoint(f"{self._endpoint}{_LIBRARY_ENDPOINT_PATH}", timeout=timeout, **pooled)  # ty: ignore[invalid-argument-type]
-            )
-        except BaseException:
-            await resources.aclose()
-            raise
-
-        self._resources = resources
-        try:
-            await self._bind_tunnels()
-        except BaseException:
-            await self.disconnect()
-            raise
-        logger.debug("Protected HTTP transport initialized", endpoint=self._endpoint)
-
-    async def _bind_tunnels(self) -> None:
-        """Make both tunnels speak for the current token, rebuilding if it rotated.
-
-        Called before every request, and free in the ordinary case: nothing is
-        retired, the provider answers from the token it holds, and the identity
-        check below returns at once. Only a replaced token reaches the rebuild.
-        """
-        if await self._current_token() is self._held and self._tunnels is not None:
-            return
-
-        async with self._rotating:
-            token = await self._current_token()
-            if token is self._held and self._tunnels is not None:
-                return
-
-            resources, bridge_source, library_source = self._resources, self._bridge_source, self._library_source
-            assert resources is not None and bridge_source is not None and library_source is not None
-
-            tunnels = AsyncExitStack()
-            try:
-                # NO CONNECTOR HERE, AND THAT IS HOW THE POOL STAYS SHARED. A
-                # client built on a `DiscoveredEndpoint` speaks over that
-                # source's own session, so it already holds the connector the
-                # source was given; `hpke_http` refuses transport options here
-                # outright — "the shared source owns the outer transport
-                # options".
-                bridge = await tunnels.enter_async_context(HPKEClientSession(bridge_source, token.psk, token.psk_id))
-                library = await tunnels.enter_async_context(HPKEClientSession(library_source, token.psk, token.psk_id))
-            except BaseException:
-                await tunnels.aclose()
-                raise
-
-            retired = self._tunnels
-            self._tunnels = tunnels
-            self._bridge_session = bridge
-            self._library_session = library
-            self._held = token
-            if retired is not None:
-                self._retired.add(retired)
-            logger.debug("Platform token rotated", endpoint=self._endpoint)
-        await self._close_idle_tunnels()
-
-    async def _current_token(self) -> PlatformToken:
-        """Translate issuance failures before binding a tunnel.
-
-        Initial and mandatory renewal errors share one public contract.
-        """
-        assert self._tokens is not None, "connect() did not run"
-        try:
-            return await self._tokens.get()
-        except PlatformTokenIssueError as error:
-            error_type = (
-                HTTPTransportAuthError
-                if error.status in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN)
-                else HTTPTransportConnectionError
-            )
-            raise error_type(
-                str(error), problem_details=error.problem_details, status_code=error.status, code="platform_token_error"
-            ) from error
-        except (aiohttp.ClientError, ConnectionError, asyncio.TimeoutError, TimeoutError, ValueError) as error:
-            raise HTTPTransportConnectionError("Platform token issuance failed", code="platform_token_error") from error
-
-    async def _close_idle_tunnels(self) -> None:
-        """Close replaced clients after their last request or stream releases them.
-
-        Token expiry constrains admission, not an admitted stream's lifetime.
-        Closing a client also closes its active responses, so `_session_for`
-        retains it until completion, iterator close, or cancellation. Idle
-        replacements close immediately, without retaining credential history.
-        """
-        idle = self._retired.difference(self._tunnel_users)
-        self._retired.difference_update(idle)
-        async with AsyncExitStack() as closing:
-            for stack in idle:
-                closing.push_async_callback(stack.aclose)
-
-    async def disconnect(self) -> None:
-        """Close every tunnel, live and retired, then the resources under them.
-
-        Explicit disconnect ends active responses too. Clients must close
-        before the discovery sources and shared connector they use.
-        """
-        tunnels, resources = self._tunnels, self._resources
-        retired = self._retired
-        self._bridge_session = None
-        self._library_session = None
-        self._bridge_source = None
-        self._library_source = None
-        self._tunnels = None
-        self._tokens = None
-        self._held = None
-        self._retired = set()
-        self._resources = None
-        try:
-            # One stack, so a tunnel that fails to close still leaves the others
-            # closed. The live tunnels close before the retired ones.
-            async with AsyncExitStack() as closing:
-                for stack in retired:
-                    closing.push_async_callback(stack.aclose)
-                if tunnels is not None:
-                    closing.push_async_callback(tunnels.aclose)
-        finally:
-            if resources is not None:
-                await resources.aclose()
-        logger.debug("Protected HTTP transport disconnected")
+    def __init__(self, endpoint: str, credentials: "Credentials") -> None:
+        self._endpoint = endpoint
+        self._credentials = credentials
+        # Without a limit: each reader of a Task holds one connection.
+        self._connector = aiohttp.TCPConnector(limit=0)
+        self._keys: dict[Service, _ServiceKey] = {}
+        self._clock_gap = timedelta(0)
+        """How far this computer's clock is from the one of Duale AI, which an encrypted answer alone can tell."""
 
     @asynccontextmanager
-    async def _session_for(self, *, library: bool = False) -> AsyncGenerator[HPKEClientSession, None]:
-        """Hold a current tunnel through one request's complete response lifetime."""
-        if self._resources is None:
-            raise HTTPTransportConnectionError("HTTP transport not connected. Call connect() first.")
-        await self._bind_tunnels()
-        session = self._library_session if library else self._bridge_session
-        tunnels = self._tunnels
-        assert session is not None and tunnels is not None
-        self._tunnel_users[tunnels] = self._tunnel_users.get(tunnels, 0) + 1
+    async def send(
+        self, service: Service, request: Callable[[Caller], OutgoingRequest]
+    ) -> AsyncGenerator[HPKEStreamResponse, None]:
+        """Give the answer of the service, whatever its status. Renews a refused credential once by itself."""
+        outer = _Outer()
+        _OUTER.set(outer)
+        answered = False
         try:
-            yield session
+            for last in (False, True):
+                async with self._key_of(service) as key:
+                    # At the same time: the first request needs both, and the next ones have them.
+                    token, _ = await asyncio.gather(self._credentials.get(), key.source.get_key())
+                    try:
+                        async with self._exchange(key, token, request(token.caller)) as answer:
+                            if last or not _refuses_credential(answer) or not self._credentials.refused(token.psk_id):
+                                if outer.clock_gap is not None:
+                                    self._clock_gap = outer.clock_gap
+                                answered = True
+                                yield answer
+                                return
+                    except TransportError as error:
+                        if answered or last or not _is_unopened(error):
+                            raise
+                        # The credential is revoked, or the key of the service changed: it does not say which. Another
+                        # call may have replaced each of them already.
+                        if self._keys.get(service) is key:
+                            del self._keys[service]
+                        self._credentials.refused(token.psk_id)
+        except _FAILURES as error:
+            # Raised after the `except`, not in it, nor `from None`: Python would keep the error of the library on ours,
+            # and a crash reporter would show the address that it quotes.
+            failure = _failure(error, outer, answered=answered)
+        raise failure
+
+    @asynccontextmanager
+    async def _exchange(
+        self, key: _ServiceKey, token: "PlatformToken", request: OutgoingRequest
+    ) -> AsyncGenerator[HPKEStreamResponse, None]:
+        headers = {}
+        if request.body is not None:
+            headers["content-type"] = "application/json"
+            if len(request.body) > _MAX_REQUEST_BYTES:
+                raise BusinessError(
+                    f"The request has {len(request.body)} bytes, which is too large. {SEND_LESS}",
+                    code=ErrorCode.request_body_too_large,
+                )
+        if request.last_event_id is not None:
+            headers["last-event-id"] = request.last_event_id
+        url = self._endpoint + request.path
+        async with (
+            # One for each request: the credential is a value of it, so a renewal never disturbs an open stream.
+            HPKEClientSession(key.source, token.psk.get_secret_value(), token.psk_id) as client,
+            client.stream(request.method, url, headers=headers, data=request.body) as answer,
+        ):
+            yield answer
+
+    @asynccontextmanager
+    async def _key_of(self, service: Service) -> AsyncGenerator[_ServiceKey, None]:
+        key = self._keys.get(service)
+        if key is None:
+            url = f"{self._endpoint}/{service}/v1/hpke"
+            source = DiscoveredEndpoint(
+                url, connector=self._connector, connector_owner=False, trace_configs=[_trace()], proxy=_proxy_of(url)
+            )
+            key = self._keys[service] = _ServiceKey(source)
+        key.users += 1
+        try:
+            yield key
         finally:
-            remaining = self._tunnel_users[tunnels] - 1
-            if remaining:
-                self._tunnel_users[tunnels] = remaining
-            else:
-                del self._tunnel_users[tunnels]
-                await self._close_idle_tunnels()
+            key.users -= 1
+            # A key that was replaced leaves with its last request.
+            if key.users == 0 and self._keys.get(service) is not key:
+                await key.source.close()
 
-    def _refuse_held_token(self) -> None:
-        """Invalidate a possibly refused credential, at most once a minute.
-
-        The provider owns the reusable credential; `_held` identifies the token
-        bound to the current clients. When the floor permits invalidation, the
-        next `_session_for` asks for a fresh token. `_bind_tunnels` replaces the
-        clients when that token object changes; clearing `_held` also marks the
-        current binding for replacement. Admitted responses retain their clients
-        until release, as `_close_idle_tunnels` describes.
-
-        THE FLOOR IS WHAT KEEPS THAT FROM BEING A LOOP. The signal it acts on is
-        uncertain: `_is_refused_credential` reads an outer 400, which the service
-        also returns for a malformed envelope and for an over-limit body. Without
-        a floor, a caller posting one oversized body per request mints one
-        platform token per request — one issuance, one record at the issuer and a
-        full tunnel rebuild each time — in a loop no new token can break.
-        The floor bounds refusal-driven issuance by time instead of by request,
-        and costs a genuine revocation nothing, because the first refusal after a
-        quiet minute always reissues.
-
-        A successful request does not reset the floor. Resetting would let a
-        caller alternating one good request with one malformed one reopen the
-        very loop this closes.
-
-        `_request_finite` retries once whether or not the floor let an issuance
-        through. That retry is what lets a burst of concurrent requests refused
-        on the same withdrawn token finish on the single replacement the first
-        of them obtained.
-        """
-        now = monotonic()
-        if self._reissued_at is not None and now - self._reissued_at < self._REISSUE_FLOOR.total_seconds():
-            return
-        self._reissued_at = now
-        if self._tokens is not None:
-            self._tokens.invalidate()
-        self._held = None
-
-    def _require_library_tenant_id(self) -> str:
-        if not self._tenant_id:
-            raise ConfigurationError(
-                "Library operations require tenant_id in DualeAIConfig or DUALEAI_TENANT_ID",
-                config_key="tenant_id",
-            )
-        return self._tenant_id
-
-    async def _request_finite(
-        self,
-        method: str,
-        path: str,
-        *,
-        request: BaseModel | None = None,
-        params: Mapping[str, str] | None = None,
-        library: bool = False,
-    ) -> HPKEResponse:
-        """Return a complete authenticated response, including its checked body."""
-        headers: dict[str, str] = {}
-        inject_trace_context(headers)
-        body = dump_wire_model(request) if request is not None else None
-
-        # ONE FURTHER ATTEMPT PER FAULT, NEVER A LOOP. Proactive replacement
-        # covers expiry, so a refusal here means the credential was withdrawn,
-        # the clocks disagree, or the request itself is malformed; one fresh
-        # token either resolves or does not, and a third would only make the
-        # refusal slower. An expired discovery lease is retried for the same
-        # reason `_retryable_stream_error` retries it on a stream: the window is
-        # the gap between the lease check and the POST, and the next attempt
-        # fetches a fresh key record. A finite call that raised instead made one
-        # transient fault behave two ways.
-        retried_credential = False
-        retried_lease = False
-        while True:
-            try:
-                async with self._session_for(library=library) as session:
-                    response = await session.request(
-                        method,
-                        self._url(path),
-                        params=params,
-                        headers=headers,
-                        json=body,
-                    )
-            except (TransportError, ProtocolError, StateError, aiohttp.ClientError, TimeoutError) as error:
-                if not retried_credential and _is_refused_credential(error):
-                    retried_credential = True
-                    self._refuse_held_token()
-                    continue
-                if not retried_lease and _is_expired_lease(error):
-                    retried_lease = True
-                    continue
-                raise HTTPTransportConnectionError(f"Protected request failed: {method} {path}") from error
-            break
-        _check_status(response.status, await response.read(), path=path)
-        return response
-
-    async def _request_model(
-        self,
-        method: str,
-        path: str,
-        response_model: type[_LibraryModelT],
-        *,
-        request: BaseModel | None = None,
-        params: Mapping[str, str] | None = None,
-        library: bool = False,
-        schema_error: str,
-    ) -> _LibraryModelT:
-        response = await self._request_finite(method, path, request=request, params=params, library=library)
+    async def put(self, url: str, size: int, pieces: AsyncIterator[bytes]) -> StorageAnswer:
+        """Send one part of a file to the address that Duale AI signed. No error quotes that address."""
         try:
-            return response_model.model_validate_json(await response.read())
-        except ValidationError as error:
-            raise HTTPTransportConnectionError(schema_error) from error
-
-    def run_task(
-        self,
-        request: BridgeTaskRequest,
-        *,
-        accepted_callback: Callable[[], None] | None = None,
-    ) -> AsyncGenerator[BridgeSSEEvent, None]:
-        return self._stream_request(request, last_event_id=None, accepted_callback=accepted_callback)
-
-    async def stop_task(self, task_id: str, request: TaskStopRequest) -> TaskStopAccepted:
-        return await self._request_model(
-            "POST",
-            f"{_OPERATION_PREFIX}/tasks/{quote(task_id, safe='')}/stop",
-            TaskStopAccepted,
-            request=request,
-            schema_error="Task stop response did not match its schema",
-        )
-
-    def submit_tool_results(
-        self,
-        request: BridgeToolResultsRequest,
-        *,
-        last_event_id: str | None = None,
-    ) -> AsyncGenerator[BridgeSSEEvent, None]:
-        return self._stream_request(request, last_event_id=last_event_id, accepted_callback=None)
-
-    async def _post_bridge_accepted(
-        self, path: str, request: AgentRegistrationMessage | AgentDeregistrationMessage
-    ) -> None:
-        response = await self._request_finite("POST", path, request=request)
-        if response.status != HTTPStatus.ACCEPTED:
-            raise HTTPTransportConnectionError(f"Bridge accepted response returned HTTP {response.status}: POST {path}")
-        if await response.read():
-            raise HTTPTransportConnectionError(f"Bridge accepted response contained an unexpected body: POST {path}")
-
-    async def register_agent_manifest(self, request: AgentRegistrationMessage) -> None:
-        await self._post_bridge_accepted(f"{_OPERATION_PREFIX}/agent/registration", request)
-
-    async def send_agent_heartbeat(self, request: AgentHeartbeatMessage) -> AgentHeartbeatResponse:
-        response = await self._request_finite("POST", f"{_OPERATION_PREFIX}/agent/heartbeat", request=request)
-        if response.status != HTTPStatus.ACCEPTED:
-            raise HTTPTransportConnectionError(f"Bridge heartbeat response returned HTTP {response.status}")
-        try:
-            return AgentHeartbeatResponse.model_validate_json(await response.read())
-        except ValidationError as error:
-            raise HTTPTransportConnectionError("Heartbeat response did not match schema") from error
-
-    async def deregister_agent_process(self, request: AgentDeregistrationMessage) -> None:
-        await self._post_bridge_accepted(f"{_OPERATION_PREFIX}/agent/deregistration", request)
-
-    async def create_library(self, request: LibraryCreateRequest) -> LibraryWithRevision:
-        return await self._request_model(
-            "POST",
-            _library_path(self._require_library_tenant_id()),
-            LibraryWithRevision,
-            request=request,
-            library=True,
-            schema_error="Library create response did not match schema",
-        )
-
-    async def list_libraries(self) -> LibraryListResponse:
-        return await self._request_model(
-            "GET",
-            _library_path(self._require_library_tenant_id()),
-            LibraryListResponse,
-            library=True,
-            schema_error="Library list response did not match schema",
-        )
-
-    async def get_library(self, request: LibraryGetRequest) -> LibraryWithRevision:
-        path = _library_path(self._require_library_tenant_id(), str(request.library_id))
-        return await self._request_model(
-            "GET",
-            path,
-            LibraryWithRevision,
-            library=True,
-            schema_error="Library get response did not match schema",
-        )
-
-    async def update_library(self, request: LibraryUpdateRequest) -> LibraryWithRevision:
-        path = _library_path(self._require_library_tenant_id(), str(request.library_id))
-        return await self._request_model(
-            "PATCH",
-            path,
-            LibraryWithRevision,
-            request=request.patch,
-            library=True,
-            schema_error="Library update response did not match schema",
-        )
-
-    async def _request_no_content(self, method: str, path: str) -> None:
-        response = await self._request_finite(method, path, library=True)
-        if response.status != HTTPStatus.NO_CONTENT:
-            raise HTTPTransportConnectionError(
-                f"Library no-content response returned HTTP {response.status}: {method} {path}"
-            )
-        if await response.read():
-            raise HTTPTransportConnectionError(f"Library no-content response contained a body: {method} {path}")
-
-    async def delete_library(self, request: LibraryDeleteRequest) -> None:
-        await self._request_no_content(
-            "DELETE", _library_path(self._require_library_tenant_id(), str(request.library_id))
-        )
-
-    async def list_library_documents(self, request: LibraryDocumentListRequest) -> LibraryDocumentPage:
-        params = {"limit": str(request.limit)}
-        if request.cursor is not None:
-            params["cursor"] = request.cursor
-        path = _library_path(self._require_library_tenant_id(), str(request.library_id), "documents")
-        return await self._request_model(
-            "GET",
-            path,
-            LibraryDocumentPage,
-            params=params,
-            library=True,
-            schema_error="Library document page response did not match schema",
-        )
-
-    async def get_library_document(self, request: LibraryDocumentGetRequest) -> PublicIndexedDocument:
-        path = _library_path(
-            self._require_library_tenant_id(), str(request.library_id), "documents", str(request.document_id)
-        )
-        return await self._request_model(
-            "GET",
-            path,
-            PublicIndexedDocument,
-            library=True,
-            schema_error="Library document get response did not match schema",
-        )
-
-    async def delete_library_document(self, request: LibraryDocumentDeleteRequest) -> None:
-        path = _library_path(
-            self._require_library_tenant_id(), str(request.library_id), "documents", str(request.document_id)
-        )
-        await self._request_no_content("DELETE", path)
-
-    async def create_document_upload(self, request: LibraryDocumentUploadRequest) -> LibraryDocumentUploadResponse:
-        path = _library_path(self._require_library_tenant_id(), "document-uploads")
-        return await self._request_model(
-            "POST",
-            path,
-            LibraryDocumentUploadResponse,
-            request=request,
-            library=True,
-            schema_error="Document upload response did not match schema",
-        )
-
-    async def create_library_document(
-        self, request: LibraryDocumentCreateOperationRequest
-    ) -> LibraryDocumentCreateResponse:
-        path = _library_path(self._require_library_tenant_id(), str(request.library_id), "documents")
-        return await self._request_model(
-            "POST",
-            path,
-            LibraryDocumentCreateResponse,
-            request=request.document,
-            library=True,
-            schema_error="Document create response did not match schema",
-        )
-
-    async def _submit(self, session: HPKEClientSession, body: Mapping[str, object]) -> None:
-        """POST one Task submission to the tasks route; return only when the Platform accepted it with an empty 202."""
-        path = f"{_OPERATION_PREFIX}/tasks"
-        headers: dict[str, str] = {}
-        inject_trace_context(headers)
-        response = await session.request("POST", self._url(path), headers=headers, json=body)
-        content = await response.read()
-        _check_status(response.status, content, path=path)
-        if response.status != HTTPStatus.ACCEPTED:
-            raise HTTPTransportConnectionError(
-                f"Task submission returned HTTP {response.status}: POST {path}", status_code=response.status
-            )
-        if content:
-            raise HTTPTransportConnectionError(
-                f"Task submission returned an unexpected body: POST {path}", status_code=response.status
-            )
-
-    async def _stream_request(
-        self,
-        request: BridgeTaskRequest | BridgeToolResultsRequest,
-        *,
-        last_event_id: str | None,
-        accepted_callback: Callable[[], None] | None,
-    ) -> AsyncGenerator[BridgeSSEEvent, None]:
-        """Submit one request, then read its Task's stream until a terminal.
-
-        The submission is a POST of ``request`` to the tasks route; the
-        Platform accepts it with an empty 202. The stream is a GET on the Task
-        the body names, with ``last_event_id`` as its first cursor: none for a
-        new Task, whose stream is read from its first event, and the triggering
-        ``tool.use`` cursor for Tool Results.
-
-        Each invocation shares `_MAX_RETRIES` total attempts across recoverable failures,
-        including credential renewal failures before a request is sent.
-        Progress does not reset the budget, and the count does not bound elapsed
-        time. Initial connection bootstrap is outside this loop.
-
-        Until the 202, an attempt repeats the same POST; the Task identifier in
-        its body makes a repeat the same submission. After the 202, every
-        attempt is a GET with the last checked event ID when one is known. EOF
-        without a Task terminal is recoverable; completed, error, and stopped
-        terminals end consumption.
-
-        `accepted_callback` runs once, at the 202; a refused or failed
-        submission never calls it, and neither does a later read.
-
-        A terminal ends recovery even when its problem is retryable.
-        """
-        task_id = request.task_id
-        path = f"{_OPERATION_PREFIX}/tasks/{quote(task_id, safe='')}"
-        body = dump_wire_model(request)
-        current_last_event_id = last_event_id
-        accepted = False
-        stream_established = False
-        attempt_number = 1
-
-        def retry_after_failure(error: BaseException) -> bool:
-            return _retryable_stream_error(error, stream_established=stream_established)
-
-        try:
-            async for attempt in AsyncRetrying(
-                stop=stop_after_attempt(self._MAX_RETRIES),
-                wait=wait_exponential_jitter(initial=1.0, max=10.0),
-                retry=retry_if_exception(retry_after_failure),
-                reraise=True,
+            async with (
+                http_session(url, self._connector) as session,
+                session.put(
+                    # The signature covers the address as it is written.
+                    URL(url, encoded=True),
+                    data=pieces,
+                    headers={"Content-Length": str(size)},
+                    # aiohttp would add a type of its own, and the address is signed without one.
+                    skip_auto_headers=("Content-Type",),
+                    # After a 307, aiohttp would announce a body that is already read, and wait for ever. After a 303,
+                    # the answer to its `GET` would pass for a stored part.
+                    allow_redirects=False,
+                    # The caller counts the time in which nothing moves. A large part can take long.
+                    timeout=aiohttp.ClientTimeout(total=None),
+                ) as answer,
             ):
-                with attempt:
-                    attempt_number = attempt.retry_state.attempt_number
-                    async with self._session_for() as session:
-                        if not accepted:
-                            await self._submit(session, body)
-                            accepted = True
-                            if accepted_callback is not None:
-                                accepted_callback()
-                        headers = {"Accept": HTTPDefaults.ACCEPT_SSE}
-                        if current_last_event_id is not None:
-                            headers["Last-Event-ID"] = current_last_event_id
-                        inject_trace_context(headers)
-                        async with session.stream(
-                            "GET",
-                            self._url(path),
-                            headers=headers,
-                            timeout=aiohttp.ClientTimeout(
-                                total=None,
-                                connect=self._CONNECT_TIMEOUT.total_seconds(),
-                                sock_read=self._SOCK_READ_TIMEOUT.total_seconds(),
-                            ),
-                        ) as response:
-                            if response.mode == "finite":
-                                content = await response.read()
-                                _check_status(response.status, content, path=path)
-                                raise HTTPTransportStreamError(
-                                    f"Task stream returned finite HTTP {response.status}: {path}",
-                                    status_code=response.status,
-                                )
-                            if response.mode != "sse" or response.status != HTTPStatus.OK:
-                                raise HTTPTransportStreamError(
-                                    f"Task stream returned HTTP {response.status} in mode {response.mode}: {path}",
-                                    status_code=response.status,
-                                )
-                            stream_established = True
-                            try:
-                                async for event in parse_sse_stream(response.iter_sse()):
-                                    current_last_event_id = event.id
-                                    yield event
-                                    if isinstance(
-                                        event.data,
-                                        (
-                                            BridgeTaskCompletedResponse,
-                                            BridgeTaskErrorResponse,
-                                            BridgeTaskStoppedResponse,
-                                        ),
-                                    ):
-                                        return
-                            except SSEParseError as error:
-                                raise HTTPTransportStreamError(
-                                    f"SSE parse error: {error}", code="sse_parse_error"
-                                ) from error
-                            raise HTTPTransportStreamError(
-                                f"Task stream ended without a terminal event: {task_id}", code="stream_incomplete"
-                            )
-        except (
-            HTTPTransportError,
-            TransportError,
-            ProtocolError,
-            StateError,
-            aiohttp.ClientError,
-            ConnectionError,
-            asyncio.TimeoutError,
-            TimeoutError,
-            ssl.SSLError,
-        ) as error:
-            failure = _final_stream_failure(
-                error,
-                task_id=task_id,
-                retry_attempt=attempt_number - 1,
-                logical_method="GET" if accepted else "POST",
-                last_event_id=current_last_event_id,
-            )
-            if failure is error:
-                raise
-            raise failure from error
+                return StorageAnswer(answer.status, answer.headers.get("ETag"), await answer.read())
+        except _FAILURES as error:
+            # Raised after the `except`, as in `send()`: the error of the library quotes the signed address.
+            failure = lost(f"The file storage of Duale AI could not be reached ({system_word(error)}).")
+        raise failure
+
+    def now(self) -> datetime:
+        """Give the time at Duale AI."""
+        # The header has whole seconds: a gap that small says nothing.
+        return datetime.now(UTC) + (self._clock_gap if abs(self._clock_gap) > timedelta(seconds=2) else timedelta(0))
+
+    async def close(self) -> None:
+        """Close every connection."""
+        for key in self._keys.values():
+            await key.source.close()
+        await self._connector.close()
+
+
+def http_session(url: str, connector: aiohttp.BaseConnector | None) -> aiohttp.ClientSession:
+    """Open a session for one address outside the encryption, without a cookie. Without a connector, it has its own."""
+    return aiohttp.ClientSession(
+        connector=connector,
+        connector_owner=connector is None,
+        cookie_jar=aiohttp.DummyCookieJar(),
+        proxy=_proxy_of(url),
+    )
+
+
+def _proxy_of(url: str) -> URL | None:
+    """Read the proxy for an address: `HTTPS_PROXY`, unless `NO_PROXY` names its host.
+
+    The proxies of the system stay out: to ask macOS for them kills a process that was forked after its parent did. The
+    password stays in the address: no error of the HTTP library, which would quote it, leaves this package.
+    """
+    proxy = getproxies_environment().get("https")
+    # With one of these variables set, Python too reads `NO_PROXY` alone.
+    if not proxy or proxy_bypass(URL(url).host or ""):
+        return None
+    address = URL(proxy if "://" in proxy else f"http://{proxy}")
+    if address.scheme not in ("http", "https"):
+        raise ConfigurationError(
+            f'HTTPS_PROXY names a proxy of the kind "{address.scheme}", which the SDK cannot use. Give one that starts '
+            'with "http://".'
+        )
+    return address
+
+
+def _gap_to(date: str) -> timedelta | None:
+    """Say how far this computer's clock is from the header `Date`, unless something on the way wrote no date there."""
+    try:
+        told = parsedate_to_datetime(date)
+    except ValueError:
+        return None
+    # Without a zone, it is in UTC, as every date of HTTP.
+    return told.replace(tzinfo=told.tzinfo or UTC) - datetime.now(UTC)
+
+
+def _trace() -> aiohttp.TraceConfig:
+    """Do what the encryption library does not: name this program, and keep what an answer says outside."""
+
+    async def on_start(_: aiohttp.ClientSession, __: SimpleNamespace, sent: aiohttp.TraceRequestStartParams) -> None:
+        sent.headers["User-Agent"] = USER_AGENT
+
+    async def on_end(_: aiohttp.ClientSession, __: SimpleNamespace, got: aiohttp.TraceRequestEndParams) -> None:
+        outer = _OUTER.get()
+        headers = got.response.headers
+        outer.retry_after = headers.get("Retry-After")
+        # The answer that gives a key can come from a cache, with the date of another day.
+        if got.method == "POST" and "Date" in headers:
+            outer.clock_gap = _gap_to(headers["Date"])
+        if got.response.status == HTTPStatus.CONFLICT:
+            outer.replayed = b"replay" in await got.response.content.read(1024)
+
+    trace = aiohttp.TraceConfig()
+    trace.on_request_start.append(on_start)
+    trace.on_request_end.append(on_end)
+    return trace
+
+
+def _is_unopened(error: TransportError) -> bool:
+    return error.code == "outer_status" and error.status_code == HTTPStatus.BAD_REQUEST
+
+
+def _refuses_credential(answer: HPKEStreamResponse) -> bool:
+    """A route that asks for a stronger sign-in also answers 401, and a new credential does not repair that."""
+    challenge = answer.headers.get("www-authenticate", "")
+    return answer.status == HTTPStatus.UNAUTHORIZED and "insufficient_user_authentication" not in challenge
+
+
+def _failure(error: BaseException, outer: _Outer, *, answered: bool) -> DualeAIError:
+    """Give the public error of any failure of a request."""
+    if answered:
+        return connection_lost(error)
+    if isinstance(error, TransportError) and error.status_code is not None:
+        return _status_failure(error, error.status_code, outer)
+    # An answer came that the library cannot use: it then gives neither its status nor a cause.
+    if isinstance(error, TransportError) and error.__cause__ is None:
+        return foreign_answer()
+    if isinstance(error.__cause__, aiohttp.ClientHttpProxyError):
+        return outer_failure(error.__cause__.status, None)
+    return unreachable(error)
+
+
+def _status_failure(error: TransportError, status: int, outer: _Outer) -> DualeAIError:
+    if _is_unopened(error):
+        return lost("Duale AI could not open an encrypted request.")
+    if error.code == "outer_status" and status == HTTPStatus.CONFLICT:
+        # The encryption answers 409 for two reasons: the request was already received, when something on the way sent
+        # it twice, or its time is too far from the clock of Duale AI. The next try is another request.
+        return lost("Duale AI received a request twice.") if outer.replayed else clock_error(outer.clock_gap)
+    return outer_failure(status, outer.retry_after)

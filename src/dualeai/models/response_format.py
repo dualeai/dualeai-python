@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from enum import Enum
+from enum import StrEnum
 from typing import Annotated, Union
 
 from pydantic import BaseModel, ConfigDict, Field, GetJsonSchemaHandler, StrictStr
@@ -15,7 +15,7 @@ from dualeai.models import json_value as json_value_module
 __all__: list[str] = ["JsonSchemaResponseFormat", "PredefinedResponseFormat", "ResponseFormat"]
 
 
-class PredefinedResponseFormat(str, Enum):
+class PredefinedResponseFormat(StrEnum):
     """Predefined format for a common response structure."""
 
     text = "text"

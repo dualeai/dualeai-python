@@ -58,15 +58,10 @@ A test must fail when the implementation it covers is broken. Reproduce a defect
 a failing test before fixing it. Use the smallest assertion that proves the public
 contract.
 
-The suite registers these markers:
-
-- `unit` for tests with mocked dependencies;
-- `integration` for local multi-component tests; and
-- `benchmark` for CodSpeed benchmarks run through `make test-bench`.
-
-Tests must not require a Duale AI account, live credentials, or external network
-access. `pytest-socket` blocks external egress. Integration fixtures may use loopback
-services owned by the test process.
+Tests run against a platform of their own, in `tests/support/`, which speaks the real
+encryption over the loopback. They must not require a Duale AI account, live
+credentials, or external network access: `pytest-socket` blocks it. `tests/types.py` never
+runs: ty reads it, as the editors of our customers do.
 
 Do not use `pytest.skip` to hide a missing dependency or broken environment. Use
 `xfail(strict=True)` only for a known defect that remains intentionally unfixed.

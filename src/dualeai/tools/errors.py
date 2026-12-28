@@ -1,70 +1,33 @@
-"""Model-facing tool-error rendering, bounded by the bridge wire schema.
+"""What the model reads when a function fails."""
 
-Pure functions: a raised exception → the truncated ``message`` string the language
-model sees. The truncation length is read from the bridge
-``BridgeToolResultError.message`` ``maxLength`` (the wire contract), never a
-hand-picked literal.
-"""
-
-from __future__ import annotations
-
-from collections.abc import Callable
+from typing import Final
 
 from annotated_types import MaxLen
 
 from dualeai.models.bridge import BridgeToolResultError
 
-
-def _bridge_error_message_max_length() -> int:
-    """Return the wire-declared max length of a tool error message.
-
-    The size bound comes from the generated ``BridgeToolResultError.message``
-    field metadata, so the SDK does not use a hand-picked literal.
-    """
-    for meta in BridgeToolResultError.model_fields["message"].metadata:
-        if isinstance(meta, MaxLen):
-            return meta.max_length
-    raise RuntimeError("BridgeToolResultError.message is missing its schema max_length")
+_LONGEST: Final = next(
+    rule.max_length for rule in BridgeToolResultError.model_fields["message"].metadata if isinstance(rule, MaxLen)
+)
+"""The bound of Duale AI, in characters."""
 
 
-TOOL_ERROR_MESSAGE_MAX_CHARS = _bridge_error_message_max_length()
+def format_tool_error(error: BaseException) -> str:
+    """Write the name and the message of the error. Never the cause nor the traceback, which can hold secrets."""
+    name = type(error).__name__
+    try:
+        message = str(error)
+    except Exception:  # noqa: BLE001 -- the author of the function wrote it: the model still needs an answer
+        message = ""
+    return shortened(f"{name}: {message}" if message else name)
 
 
-def truncate_to_wire_max(text: str) -> str:
-    """Truncate to the bridge error ``message`` maxLength; an ellipsis marks the cut."""
-    if len(text) > TOOL_ERROR_MESSAGE_MAX_CHARS:
-        return text[: TOOL_ERROR_MESSAGE_MAX_CHARS - 1] + "…"
-    return text
+def shortened(text: str) -> str:
+    """Give the text as Duale AI accepts it from a function that failed."""
+    text = whole_characters(text)
+    return text if len(text) <= _LONGEST else f"{text[: _LONGEST - 1]}…"
 
 
-def format_registered_tool_error(exc: BaseException) -> str:
-    """Render a tool failure as ``<module>.<qualname>: <message>`` for the wire result.
-
-    The model receives a stable, typed-looking prefix instead of a bare
-    message; the rendered string is truncated to the schema-declared maximum so an
-    oversized exception string cannot exceed the wire contract. No error enum and no
-    retryable flag are added — the Tool error stays a free-form ``message`` string.
-    """
-    qualified_name = f"{type(exc).__module__}.{type(exc).__qualname__}"
-    message = str(exc)
-    rendered = f"{qualified_name}: {message}" if message else qualified_name
-    return truncate_to_wire_max(rendered)
-
-
-def apply_tool_error(exc: Exception, transform: Callable[[Exception], str] | None) -> str:
-    """Render the model-facing tool error, applying an optional redaction transform.
-
-    Without a transform the default ``<module>.<qualname>: <message>`` is used. With
-    one (a per-@tool ``error_transform``), the customer controls the model-facing text
-    and the result is still truncated to the schema-declared maximum. Use the
-    transform to remove secrets and internal details before they cross the wire.
-    """
-    if transform is None:
-        return format_registered_tool_error(exc)
-    rendered = transform(exc)
-    if not isinstance(rendered, str):
-        # A non-str return (e.g. ``return [str(e)]``) would otherwise reach the wire
-        # model and raise on construction inside an except block, crashing the task
-        # runner. Reject it here so the caller can fail closed to a generic message.
-        raise TypeError(f"error_transform must return str, got {type(rendered).__name__}")
-    return truncate_to_wire_max(rendered)
+def whole_characters(text: str) -> str:
+    """Replace half a character, such as one of a cut emoji: Duale AI would refuse the whole answer."""
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")

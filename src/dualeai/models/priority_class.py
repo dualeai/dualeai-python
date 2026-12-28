@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from enum import Enum
+from enum import StrEnum
 
 from pydantic import GetJsonSchemaHandler
 from pydantic.json_schema import JsonSchemaValue
@@ -11,7 +11,7 @@ from pydantic_core import CoreSchema
 __all__: list[str] = ["PriorityClass"]
 
 
-class PriorityClass(str, Enum):
+class PriorityClass(StrEnum):
     """Scheduling class of a Task. `fast` waits less than `standard` for the same work."""
 
     standard = "standard"

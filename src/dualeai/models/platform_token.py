@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from enum import Enum
+from enum import StrEnum
 from re import fullmatch
 from typing import Annotated, Union
 
@@ -68,7 +68,7 @@ PlatformToken = TypeAliasType(
 )
 
 
-class AssuranceLevel(str, Enum):
+class AssuranceLevel(StrEnum):
     """Duale AI assurance level of the sign-in that obtained this token. An Agent Identity reaches at most 'aal2'."""
 
     aal1 = "aal1"

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from enum import Enum
+from enum import StrEnum
 from typing import Annotated, Union
 
 from pydantic import BaseModel, ConfigDict, Field, GetJsonSchemaHandler, StrictFloat
@@ -21,7 +21,7 @@ __all__: list[str] = [
 ]
 
 
-class Capability(str, Enum):
+class Capability(StrEnum):
     """Work capacity that a Task requires of whoever executes it."""
 
     problem_solving = "problem_solving"
@@ -119,7 +119,7 @@ class Capability(str, Enum):
         }
 
 
-class GeneralCapabilityComparison(str, Enum):
+class GeneralCapabilityComparison(StrEnum):
     general = "general"
 
     @property
@@ -153,7 +153,7 @@ CapabilityComparison = TypeAliasType(
 )
 
 
-class CapabilityQualification(str, Enum):
+class CapabilityQualification(StrEnum):
     """Whether a Model Route has a task capability, compared with the other enabled routes."""
 
     yes = "yes"
