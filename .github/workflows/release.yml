@@ -77,6 +77,8 @@ jobs:
         run: uv export --format cyclonedx1.5 --no-dev --no-emit-project --output-file sbom.cyclonedx.json
 
       - name: Install CycloneDX CLI
+        # TODO: nothing checks this download, in the job that signs the files. Write its SHA-256 beside
+        # CYCLONEDX_CLI_VERSION, and compare it before the first use.
         run: |
           curl -sSfL "https://github.com/CycloneDX/cyclonedx-cli/releases/download/${{ env.CYCLONEDX_CLI_VERSION }}/cyclonedx-linux-arm64" -o cyclonedx
           chmod +x cyclonedx
@@ -91,10 +93,9 @@ jobs:
           COMPONENTS=$(jq '.components | length' sbom.cyclonedx.json)
           echo "- CycloneDX components: $COMPONENTS"
           echo "- SPDX packages: $(jq '.packages | length' sbom.spdx.json)"
-          # The locked runtime closure currently has 43 components across supported
-          # Python markers. Leave a small allowance for an intentional lock update;
-          # the development closure is much larger.
-          test "$COMPONENTS" -le 50 || { echo "SBOM has $COMPONENTS components: dev dependencies leaked"; exit 1; }
+          # Above what the package needs, with some room for an update of the lock. The
+          # development tools bring several times more.
+          test "$COMPONENTS" -le 24 || { echo "SBOM has $COMPONENTS components: dev dependencies leaked"; exit 1; }
 
       - name: Attest SBOM (CycloneDX)
         uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0

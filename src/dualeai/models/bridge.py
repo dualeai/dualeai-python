@@ -1,10 +1,10 @@
-"""Auto-generated Pydantic models from the resolved schema compiler graph. Do not edit manually."""
+"""Auto-generated Pydantic models. Do not edit manually."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
 from datetime import datetime
-from enum import Enum
+from enum import StrEnum
 from re import fullmatch
 from typing import Annotated, Literal, Union
 from uuid import UUID
@@ -14,15 +14,17 @@ from pydantic import (
     BaseModel,
     BeforeValidator,
     ConfigDict,
+    Discriminator,
     Field,
     GetJsonSchemaHandler,
     StrictBool,
     StrictFloat,
     StrictInt,
     StrictStr,
+    Tag,
 )
 from pydantic.json_schema import JsonSchemaValue, SkipJsonSchema
-from pydantic_core import CoreSchema
+from pydantic_core import CoreSchema, PydanticKnownError
 from typing_extensions import TypeAliasType
 
 from dualeai.models import agent_id as agent_id_module
@@ -74,7 +76,13 @@ _PortableJsonValue = TypeAliasType(
 )
 
 
-def _validate_string_constraints_2(value: object) -> object:
+def _reject_explicit_null(value: object) -> object:
+    if value is None:
+        raise ValueError("explicit null is not allowed; omit the field instead")
+    return value
+
+
+def _validate_uuid_1(value: object) -> object:
     if not isinstance(value, str):
         return value
     if fullmatch("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", value) is None:
@@ -82,7 +90,7 @@ def _validate_string_constraints_2(value: object) -> object:
     return value
 
 
-def _validate_string_constraints_3(value: object) -> object:
+def _validate_date_time_2(value: object) -> object:
     if not isinstance(value, str):
         if not isinstance(value, datetime):
             raise ValueError("date-time input must be an RFC 3339 string or a datetime")
@@ -92,30 +100,25 @@ def _validate_string_constraints_3(value: object) -> object:
     return value
 
 
-@dataclass(frozen=True)
-class _EnumSchemaMetadata:
-    choices: tuple[tuple[str, Union[str, None], Union[str, None]], ...]
-
-    def __get_pydantic_json_schema__(self, core_schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
-        json_schema = handler.resolve_ref_schema(handler(core_schema)).copy()
-        json_schema.pop("enum", None)
-        json_schema.pop("const", None)
-        branches: list[JsonSchemaValue] = []
-        for value, title, description in self.choices:
-            branch: JsonSchemaValue = {"const": value}
-            if title is not None:
-                branch["title"] = title
-            if description is not None:
-                branch["description"] = description
-            branches.append(branch)
-        json_schema["oneOf"] = branches
-        return json_schema
+def _validate_union_member_3(value: object) -> object:
+    if isinstance(value, BridgeToolResultSuccess):
+        return "BridgeToolResultSuccess"
+    if isinstance(value, BridgeToolResultError):
+        return "BridgeToolResultError"
+    if not isinstance(value, Mapping):
+        return None
+    tags = [
+        tag
+        for tag, fields in {"BridgeToolResultSuccess": ["output"], "BridgeToolResultError": ["message"]}.items()
+        if not value.keys().isdisjoint(fields)
+    ]
+    return tags[0] if len(tags) == 1 else None
 
 
-def _reject_explicit_null(value: object) -> object:
-    if value is None:
-        raise ValueError("explicit null is not allowed; omit the field instead")
-    return value
+def _validate_union_object_4(value: object) -> object:
+    if isinstance(value, (Mapping, BridgeToolResultSuccess, BridgeToolResultError)):
+        return value
+    raise PydanticKnownError("dict_type")
 
 
 Bridge = TypeAliasType(
@@ -141,11 +144,11 @@ class AgentDeregistrationMessage(BaseModel):
         ),
     ]
     process_id: Annotated[
-        Annotated[UUID, BeforeValidator(_validate_string_constraints_2)],
+        Annotated[UUID, BeforeValidator(_validate_uuid_1)],
         Field(description="Identifier of this SDK process, the same on each of its requests."),
     ]
     deregistration_publication_id: Annotated[
-        Annotated[UUID, BeforeValidator(_validate_string_constraints_2)],
+        Annotated[UUID, BeforeValidator(_validate_uuid_1)],
         Field(description="Identifier of this shutdown notice. Reuse it when you retry the same notice."),
     ]
     reason: Annotated[
@@ -153,12 +156,12 @@ class AgentDeregistrationMessage(BaseModel):
         Field(description="Short reason why the SDK process is shutting down."),
     ]
     time: Annotated[
-        Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
+        Annotated[AwareDatetime, BeforeValidator(_validate_date_time_2)],
         Field(description="Time when this shutdown notice was created."),
     ]
 
 
-class HeartbeatStatus(str, Enum):
+class HeartbeatStatus(StrEnum):
     """Whether this SDK process can serve registered Tool Calls."""
 
     healthy = "healthy"
@@ -166,7 +169,7 @@ class HeartbeatStatus(str, Enum):
     unhealthy = "unhealthy"
 
     @property
-    def display_title(self) -> Union[str, None]:
+    def display_title(self) -> str | None:
         return {HeartbeatStatus.healthy: None, HeartbeatStatus.degraded: None, HeartbeatStatus.unhealthy: None}[self]
 
     @property
@@ -178,21 +181,18 @@ class HeartbeatStatus(str, Enum):
         }[self]
 
     @staticmethod
-    def __get_pydantic_json_schema__(core_schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
-        json_schema = _EnumSchemaMetadata(
-            (
-                ("healthy", None, "Renews Tool availability."),
-                ("degraded", None, "Renews Tool availability."),
-                ("unhealthy", None, "Does not renew Tool availability."),
-            )
-        ).__get_pydantic_json_schema__(core_schema, handler)
-        json_schema.update(
-            {
-                "description": "Whether this SDK process can serve registered Tool Calls.",
-                "examples": ["healthy", "degraded", "unhealthy"],
-            }
-        )
-        return json_schema
+    def __get_pydantic_json_schema__(_schema: CoreSchema, _handler: GetJsonSchemaHandler) -> JsonSchemaValue:
+        return {
+            "title": "HeartbeatStatus",
+            "type": "string",
+            "oneOf": [
+                {"const": "healthy", "description": "Renews Tool availability."},
+                {"const": "degraded", "description": "Renews Tool availability."},
+                {"const": "unhealthy", "description": "Does not renew Tool availability."},
+            ],
+            "description": "Whether this SDK process can serve registered Tool Calls.",
+            "examples": ["healthy", "degraded", "unhealthy"],
+        }
 
 
 class AgentHeartbeatMessage(BaseModel):
@@ -206,7 +206,7 @@ class AgentHeartbeatMessage(BaseModel):
         ),
     ]
     process_id: Annotated[
-        Annotated[UUID, BeforeValidator(_validate_string_constraints_2)],
+        Annotated[UUID, BeforeValidator(_validate_uuid_1)],
         Field(description="Identifier of this SDK process, the same on each of its requests."),
     ]
     status: Annotated[
@@ -216,7 +216,7 @@ class AgentHeartbeatMessage(BaseModel):
         ),
     ]
     time: Annotated[
-        Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
+        Annotated[AwareDatetime, BeforeValidator(_validate_date_time_2)],
         Field(description="Time when this heartbeat was created."),
     ]
     config_hash: Annotated[
@@ -224,7 +224,7 @@ class AgentHeartbeatMessage(BaseModel):
         Field(description="Fingerprint of the Tool set that this process last registered."),
     ]
     heartbeat_publication_id: Annotated[
-        Annotated[UUID, BeforeValidator(_validate_string_constraints_2)],
+        Annotated[UUID, BeforeValidator(_validate_uuid_1)],
         Field(description="Identifier of this heartbeat. Reuse it when you retry the same heartbeat."),
     ]
 
@@ -234,15 +234,15 @@ class AgentHeartbeatResponse(BaseModel):
 
     model_config = ConfigDict(extra="forbid", title="AgentHeartbeatResponse", json_schema_extra=None)
     server_received_at: Annotated[
-        Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
+        Annotated[AwareDatetime, BeforeValidator(_validate_date_time_2)],
         Field(description="Time when Duale AI received the heartbeat request."),
     ]
     server_sent_at: Annotated[
-        Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
+        Annotated[AwareDatetime, BeforeValidator(_validate_date_time_2)],
         Field(description="Time when Duale AI sent the heartbeat response."),
     ]
     client_sent_at: Annotated[
-        Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
+        Annotated[AwareDatetime, BeforeValidator(_validate_date_time_2)],
         Field(description="The heartbeat's `time`, returned unchanged."),
     ]
 
@@ -278,7 +278,7 @@ class AgentRegistrationMessage(BaseModel):
         ),
     ]
     process_id: Annotated[
-        Annotated[UUID, BeforeValidator(_validate_string_constraints_2)],
+        Annotated[UUID, BeforeValidator(_validate_uuid_1)],
         Field(description="Identifier of this SDK process, the same on each of its requests."),
     ]
     tools: Annotated[
@@ -290,11 +290,11 @@ class AgentRegistrationMessage(BaseModel):
         Field(description="Fingerprint of the complete Tool set in this registration."),
     ]
     manifest_publication_id: Annotated[
-        Annotated[UUID, BeforeValidator(_validate_string_constraints_2)],
+        Annotated[UUID, BeforeValidator(_validate_uuid_1)],
         Field(description="Identifier of this registration. Reuse it when you retry the same registration."),
     ]
     time: Annotated[
-        Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
+        Annotated[AwareDatetime, BeforeValidator(_validate_date_time_2)],
         Field(description="Time when this registration was created."),
     ]
     sdk_version: Annotated[
@@ -360,30 +360,32 @@ class BridgeTaskCompletedResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     type: Annotated[Literal["task.completed"], Field(description="Identifies this payload as Task completion.")]
     timestamp: Annotated[
-        Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
+        Annotated[AwareDatetime, BeforeValidator(_validate_date_time_2)],
         Field(description="Time when the Task completed."),
     ]
     result: Annotated[BridgeTaskResult, Field(description="Completed Task Result.")]
 
 
 class BridgeTaskErrorResponse(BaseModel):
-    """SSE `task.error` event carrying structured Problem Details for a failed Task. Branch on the stable `error_code`. Optional fields state whether a retry can succeed, how long to wait, and whether owner action is required."""
+    """SSE `task.error` event: the Task failed, or Duale AI refused to start it. `data` holds the Problem Details."""
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
-    type: Annotated[Literal["task.error"], Field(description="Identifies this payload as a Task failure.")]
+    type: Annotated[
+        Literal["task.error"], Field(description="Identifies this payload as a failed Task or a refused Task.")
+    ]
     timestamp: Annotated[
-        Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
-        Field(description="Time when the Task failed."),
+        Annotated[AwareDatetime, BeforeValidator(_validate_date_time_2)],
+        Field(description="Time when the Task failed or Duale AI refused to start it."),
     ]
     data: Annotated[
         problem_details_module.ProblemDetails,
         Field(
-            description="Structured Problem Details for this failure, including a stable `error_code` and optional retry and owner-action guidance."
+            description="Problem Details of this failure. Branch on its stable `error_code`. `retryable` is `true` when a new Task with the same request might succeed without an account or configuration change first. `owner_action_required`, when present, states whether such a change must come first."
         ),
     ]
 
 
-class TaskStopCause(str, Enum):
+class TaskStopCause(StrEnum):
     """Why a Task stopped before it completed or failed."""
 
     stop_request = "stop_request"
@@ -401,20 +403,25 @@ class TaskStopCause(str, Enum):
         }[self]
 
     @staticmethod
-    def __get_pydantic_json_schema__(core_schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
-        json_schema = _EnumSchemaMetadata(
-            (
-                ("stop_request", "Stop request", "A Stop request for this Task took effect."),
-                ("wallet_empty", "Prepaid wallet empty", "The prepaid wallet ran out while the Task ran."),
-            )
-        ).__get_pydantic_json_schema__(core_schema, handler)
-        json_schema.update(
-            {
-                "description": "Why a Task stopped before it completed or failed.",
-                "examples": ["stop_request", "wallet_empty"],
-            }
-        )
-        return json_schema
+    def __get_pydantic_json_schema__(_schema: CoreSchema, _handler: GetJsonSchemaHandler) -> JsonSchemaValue:
+        return {
+            "title": "TaskStopCause",
+            "type": "string",
+            "oneOf": [
+                {
+                    "const": "stop_request",
+                    "title": "Stop request",
+                    "description": "A Stop request for this Task took effect.",
+                },
+                {
+                    "const": "wallet_empty",
+                    "title": "Prepaid wallet empty",
+                    "description": "The prepaid wallet ran out while the Task ran.",
+                },
+            ],
+            "description": "Why a Task stopped before it completed or failed.",
+            "examples": ["stop_request", "wallet_empty"],
+        }
 
 
 class BridgeTaskStoppedResponse(BaseModel):
@@ -423,7 +430,7 @@ class BridgeTaskStoppedResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     type: Annotated[Literal["task.stopped"], Field(description="Identifies this payload as a stopped Task.")]
     timestamp: Annotated[
-        Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
+        Annotated[AwareDatetime, BeforeValidator(_validate_date_time_2)],
         Field(description="Time when the Task stopped."),
     ]
     cause: Annotated[TaskStopCause, Field(description="Why the Task stopped.")]
@@ -441,7 +448,7 @@ class BridgeToolUseResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     type: Annotated[Literal["tool.use"], Field(description="Identifies this payload as a Tool Call.")]
     timestamp: Annotated[
-        Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
+        Annotated[AwareDatetime, BeforeValidator(_validate_date_time_2)],
         Field(description="Time when this event was emitted."),
     ]
     tool_call_id: Annotated[
@@ -454,7 +461,7 @@ class BridgeToolUseResponse(BaseModel):
         Field(description="Arguments carried by the Tool Call."),
     ]
     deadline_at: Annotated[
-        Union[Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)], None],
+        Union[Annotated[AwareDatetime, BeforeValidator(_validate_date_time_2)], None],
         Field(
             description="Absolute deadline for returning the Tool Result of a call to an SDK Tool. `null` when this Tool Call is not routed to an SDK Tool."
         ),
@@ -486,7 +493,7 @@ class BridgeSSEEvent(BaseModel):
         Field(description="Task event payload. Use its `type` value to distinguish the payload shape."),
     ]
     timestamp: Annotated[
-        Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
+        Annotated[AwareDatetime, BeforeValidator(_validate_date_time_2)],
         Field(description="Time when the SDK parsed this event."),
     ]
 
@@ -516,7 +523,7 @@ class BridgeTaskContinueRequest(BaseModel):
     task_id: Annotated[
         task_id_module.TaskId,
         Field(
-            description="Identifier of the new continuation Task, chosen by the caller. It must differ from `parent_task_id`. Use it to read the continuation Task's events and to stop it. A repeated request with the same identifier starts no second Task."
+            description="Identifier of the new continuation Task, chosen by the caller. It must differ from `parent_task_id`. Use it to read the continuation Task's events and to stop it. The identifier names a Task only within its Tenant and Agent Identity. Reuse the identifier of a started Task only to receive its outcome. For 30 days after that Task's submission, a request with the same identifier starts no second Task, even with a different objective."
         ),
     ]
     priority: Annotated[
@@ -566,7 +573,7 @@ class BridgeTaskContinueRequest(BaseModel):
         ),
     ] = Field(default_factory=lambda: None, validate_default=False, exclude_if=lambda value: value is None)
     deadline: Annotated[
-        Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
+        Annotated[AwareDatetime, BeforeValidator(_validate_date_time_2)],
         Field(
             description="Absolute deadline that you request for the continuation Task. The Task answers by this deadline, and the parent Task's deadline does not bound it. Send a date-time with an offset (`Z` or `±hh:mm`). The docs give the shortest deadline, when the Task stops starting new work, and when the result can arrive, in Agent harness limits > Plan around the deadline.",
             examples=["2025-08-30T15:00:00Z", "2025-08-30T15:00:00.000Z"],
@@ -582,7 +589,7 @@ class BridgeTaskCreateRequest(BaseModel):
     task_id: Annotated[
         task_id_module.TaskId,
         Field(
-            description="Identifier of the new Task, chosen by the caller. Use it to read the Task's events and to stop the Task. The identifier names a Task only within its tenant and Agent Identity. A repeated request with the same identifier starts no second Task."
+            description="Identifier of the new Task, chosen by the caller. Use it to read the Task's events and to stop the Task. The identifier names a Task only within its Tenant and Agent Identity. Reuse the identifier of a started Task only to receive its outcome. For 30 days after that Task's submission, a request with the same identifier starts no second Task, even with a different objective."
         ),
     ]
     priority: Annotated[
@@ -621,7 +628,7 @@ class BridgeTaskCreateRequest(BaseModel):
         ),
     ] = Field(default_factory=lambda: None, validate_default=False, exclude_if=lambda value: value is None)
     deadline: Annotated[
-        Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
+        Annotated[AwareDatetime, BeforeValidator(_validate_date_time_2)],
         Field(
             description="Absolute deadline that you request for the Task. The Task answers by this deadline. Send a date-time with an offset (`Z` or `±hh:mm`). The docs give the shortest deadline, when the Task stops starting new work, and when the result can arrive, in Agent harness limits > Plan around the deadline.",
             examples=["2025-08-30T15:00:00Z", "2025-08-30T15:00:00.000Z"],
@@ -677,7 +684,18 @@ class BridgeToolResultsRequest(BaseModel):
         Annotated[
             list[
                 Annotated[
-                    Union[BridgeToolResultSuccess, BridgeToolResultError],
+                    Annotated[
+                        Union[
+                            Annotated[BridgeToolResultSuccess, Tag("BridgeToolResultSuccess")],
+                            Annotated[BridgeToolResultError, Tag("BridgeToolResultError")],
+                        ],
+                        Discriminator(
+                            _validate_union_member_3,
+                            custom_error_type="union_member_not_found",
+                            custom_error_message="Input should hold the fields of exactly one variant: output, or message",
+                        ),
+                        BeforeValidator(_validate_union_object_4),
+                    ],
                     Field(description="Tool Result, either success or error."),
                 ]
             ],

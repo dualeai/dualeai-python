@@ -1,252 +1,116 @@
-"""Package-defined exceptions and their structured context values.
+"""The errors of the SDK. The text of each says what happened, and what to correct."""
 
-Public SDK calls can also raise built-in exceptions, Pydantic validation
-errors, and ``asyncio.CancelledError`` as documented by each operation.
-"""
+from collections.abc import Sequence
 
-from __future__ import annotations
+from typing_extensions import TypedDict, Unpack
 
-from collections.abc import Mapping
-from typing import TYPE_CHECKING
-
-from pydantic import TypeAdapter
-
-from dualeai.messages import ErrorContext
-from dualeai.models.bridge import TaskStopCause
-from dualeai.models.problem_details import ProblemDetails
-
-if TYPE_CHECKING:
-    from dualeai.models.library import LibraryDocumentCreateResponse
-
-# Pre-create TypeAdapter for performance optimization (5-11x improvement)
-_error_context_adapter: TypeAdapter[ErrorContext] = TypeAdapter(ErrorContext)
-ErrorContextInput = ErrorContext | Mapping[str, object] | None
+from dualeai.types import ErrorCode, LibraryDocumentReceipt, ProblemDetails, ResultIssue
 
 
-def _build_error_context(context: ErrorContextInput, **additional_fields: object) -> dict[str, object]:
-    """Build error context dictionary with consistent handling.
+class ErrorFacts(TypedDict, total=False):
+    """What every error can hold beside its text."""
 
-    Args:
-        context: Base context (ErrorContext or dict)
-        **additional_fields: Additional fields to include in context
-
-    Returns:
-        Dict with merged context and additional fields
-    """
-    # Handle context conversion
-    full_context: dict[str, object] = (
-        _error_context_adapter.dump_python(context) if isinstance(context, ErrorContext) else dict(context or {})
-    )
-
-    # Add additional fields
-    full_context |= {key: value for key, value in additional_fields.items() if value is not None}
-
-    return full_context
+    code: ErrorCode | str | None
+    retryable: bool
+    task_id: str | None
+    trace_id: str | None
+    problem_details: ProblemDetails | None
 
 
 class DualeAIError(Exception):
-    """Base class for package-defined SDK exceptions with structured context."""
+    """The base of every error of the SDK, except the `TypeError` and the `ValueError` of a wrong option."""
 
-    @staticmethod
-    def _create_default_context() -> ErrorContext:
-        """Create default error context with minimal values."""
-        return ErrorContext(
-            error_code="UNKNOWN_ERROR",
-            operation="unknown_operation",
-        )
-
+    # Each fact has a default, which says that it is not known: `copy` and `pickle` build an error from its text alone.
     def __init__(
         self,
         message: str,
-        context: ErrorContextInput = None,
-        **additional_fields: object,
+        *,
+        code: ErrorCode | str | None = None,
+        retryable: bool = False,
+        task_id: str | None = None,
+        trace_id: str | None = None,
+        problem_details: ProblemDetails | None = None,
     ) -> None:
-        """Initialize DualeAIError.
-
-        Args:
-            message: Error message
-            context: Additional context about the error (ErrorContext or dict)
-            **additional_fields: Additional fields to merge into context
-        """
         super().__init__(message)
-        self.message = message
-        # RFC 9457 ProblemDetails attached when the SDK lifts an error response
-        # or a `task.error` SSE event (see `response._exception_from_terminal`).
-        # `None` when the exception originates client-side (validation, transport,
-        # config).
-        #
-        # Platform extension fields live on the ProblemDetails envelope:
-        #     exc.problem_details.retryable
-        #     exc.problem_details.retry_after_seconds
-        #     exc.problem_details.owner_action_required
-        #     exc.problem_details.error_category
-        #
-        # Per-error context (field path, ai_hints) lives on
-        # `exc.problem_details.errors[i]`. Envelope extension fields are not
-        # fields of `errors[i]`.
-        self.problem_details: ProblemDetails | None = None
+        self.code = code
+        """Duale AI's word for the failure, such as `"BILLING_LIMIT_EXCEEDED"`. `None` when it gave none."""
+        self.retryable = retryable
+        """`True` when a later try can succeed. After a `TaskFailedError`, that try needs a new `task_id`."""
+        self.task_id = task_id
+        self.trace_id = trace_id
+        """For the support of Duale AI: it finds this failure."""
+        self.problem_details = problem_details
 
-        # Build context with additional fields if provided
-        resolved_context: ErrorContextInput = context
-        if additional_fields:
-            resolved_context = _build_error_context(context, **additional_fields)
 
-        # Convert dict to ErrorContext if needed for type safety
-        if isinstance(resolved_context, Mapping):
-            self.context = _error_context_adapter.validate_python(resolved_context)
-        elif resolved_context is None:
-            self.context = self._create_default_context()
-        else:
-            self.context = resolved_context
-
-    def __str__(self) -> str:
-        """String representation with context."""
-        context_dict = _error_context_adapter.dump_python(self.context, exclude_none=True)
-        if context_dict:
-            context_str = ", ".join(f"{k}={v!r}" for k, v in context_dict.items())
-            return f"{self.message} (context: {context_str})"
-        return self.message
+class DualeAIAuthError(DualeAIError):
+    """The token or a permission is refused."""
 
 
 class BusinessError(DualeAIError):
-    """A non-authentication client request was rejected by the platform.
+    """Duale AI refused the request, such as a wrong value, or the ID of a Library that does not exist."""
 
-    This includes business-rule and request-validation responses; inspect
-    ``problem_details`` and its ``error_code`` when the server supplied them.
+
+class DualeAIConnectionError(DualeAIError):
+    """No usable answer came, and the Task can still be running.
+
+    When `retryable`, wait, then send the same request again, with the `task_id` of this error:
+    `problem_details.retry_after_seconds` says how long when Duale AI asks for a wait. Otherwise, correct what the text
+    names, such as the clock of the machine.
     """
 
 
+class ConfigurationError(DualeAIError):
+    """A setting is missing or refused."""
+
+
+class TaskFailedError(DualeAIError):
+    """The Task failed, and `code` says why.
+
+    It never runs again: use a new `task_id`, or continue it with `next()`, unless it was refused before it started,
+    such as with an empty wallet.
+    """
+
+
+class TaskStoppedError(DualeAIError):
+    """The Task was stopped before its end. `next()` continues it: after `"wallet_empty"`, reload the wallet first."""
+
+    def __init__(self, message: str, *, cause: str = "", reason: str = "", **facts: Unpack[ErrorFacts]) -> None:
+        super().__init__(message, **facts)
+        self.cause = cause
+        """`"stop_request"`: somebody asked for it. `"wallet_empty"`: the money ran out."""
+        self.reason = reason
+        """The text given to `stop()`, or the words of Duale AI."""
+
+
+class ResultValidationError(DualeAIError):
+    """The result does not have the type that was asked for."""
+
+    def __init__(
+        self, message: str, *, issues: Sequence[ResultIssue] = (), result: object = None, **facts: Unpack[ErrorFacts]
+    ) -> None:
+        super().__init__(message, **facts)
+        self.issues = tuple(issues)
+        """Where the result differs, and how. The text of the error gives only places: the rest can quote it."""
+        self.result = result
+        """The result that was paid for. The text of the error leaves it out."""
+
+
 class LibraryUploadError(DualeAIError):
-    """A local or object-store upload failed before the batch completed."""
+    """A file could not be opened, sent or read. No Task started.
+
+    When `retryable`, send the same `ask()` again, with the `task_id` of this error, or give `libraries.upload()` the
+    files that `completed_receipts` lacks. Otherwise, correct what the text names.
+    """
 
     def __init__(
         self,
         message: str,
         *,
-        attachment_key: str,
-        part_number: int | None = None,
-        completed_receipts: Mapping[str, LibraryDocumentCreateResponse] | None = None,
+        filename: str = "",
+        completed_receipts: Sequence[LibraryDocumentReceipt] = (),
+        **facts: Unpack[ErrorFacts],
     ) -> None:
-        receipts = dict(completed_receipts or {})
-        super().__init__(
-            message,
-            attachment_key=attachment_key,
-            part_number=part_number,
-            completed_count=len(receipts),
-        )
-        self.attachment_key = attachment_key
-        self.part_number = part_number
-        self.completed_receipts = receipts
-
-    def with_completed_receipts(
-        self,
-        receipts: Mapping[str, LibraryDocumentCreateResponse],
-    ) -> LibraryUploadError:
-        """Return the same failure enriched with receipts completed by its batch."""
-        enriched = LibraryUploadError(
-            self.message,
-            attachment_key=self.attachment_key,
-            part_number=self.part_number,
-            completed_receipts=receipts,
-        )
-        enriched.problem_details = self.problem_details
-        return enriched
-
-
-class MessagingError(DualeAIError):
-    """Base class for package-defined transport and streaming errors."""
-
-
-class DualeAIConnectionError(MessagingError):
-    """Raised when transport fails or a service response cannot be used."""
-
-
-class DualeAIAuthError(DualeAIError):
-    """An HTTP request was rejected as unauthorized.
-
-    Missing or malformed local configuration fails earlier with Pydantic
-    validation (or ``RuntimeError`` when the SDK loads defaults).
-    """
-
-
-class TaskStoppedError(DualeAIError):
-    """Raised when ``AgentResponse.model()`` observes ``task.stopped``.
-
-    A stop is not a failure of the task, so it carries no problem details — only
-    the cause and reason of the terminal event. Branch on ``cause``, a
-    ``TaskStopCause``. The SDK does not infer whether a stop request came from
-    this process or another source.
-    """
-
-    def __init__(
-        self,
-        cause: TaskStopCause,
-        reason: str,
-        task_id: str,
-        context: ErrorContextInput = None,
-    ):
-        """Initialize with the cause and reason recorded on the stop.
-
-        Args:
-            cause: Why the task stopped; ``TaskStopCause`` lists each cause.
-            reason: Text that explains the stop.
-            task_id: Task that was stopped.
-            context: Additional error context.
-        """
-        context_fields = _build_error_context(context)
-        context_fields["metadata"] = {"task_id": task_id}
-        super().__init__(f"Task stopped: {reason}", context_fields)
-        self.cause = cause
-        self.reason = reason
-        self.task_id = task_id
-
-
-class ConfigurationError(DualeAIError):
-    """Raised when SDK configuration is invalid."""
-
-    def __init__(
-        self,
-        message: str,
-        config_key: str | None = None,
-        config_value: str | float | bool | None = None,  # noqa: FBT001
-        context: ErrorContextInput = None,
-    ):
-        """Initialize ConfigurationError.
-
-        Args:
-            message: Error message
-            config_key: Configuration key that's invalid
-            config_value: Invalid configuration value
-            context: Additional context
-        """
-        super().__init__(message, context, config_key=config_key, config_value=config_value)
-        self.config_key = config_key
-        self.config_value = config_value
-
-
-class ValidationError(DualeAIError):
-    """Raised when data validation fails."""
-
-    def __init__(
-        self,
-        message: str,
-        field_name: str | None = None,
-        field_value: str | float | bool | list[str] | dict[str, str | int | float | bool] | None = None,  # noqa: FBT001
-        validation_rule: str | None = None,
-        context: ErrorContextInput = None,
-    ):
-        """Initialize ValidationError.
-
-        Args:
-            message: Error message
-            field_name: Name of the field that failed validation
-            field_value: Value that failed validation
-            validation_rule: Rule that was violated
-            context: Additional context
-        """
-        super().__init__(
-            message, context, field_name=field_name, field_value=field_value, validation_rule=validation_rule
-        )
-        self.field_name = field_name
-        self.field_value = field_value
-        self.validation_rule = validation_rule
+        super().__init__(message, **facts)
+        self.filename = filename
+        self.completed_receipts = tuple(completed_receipts)
+        """The files of the same call that arrived."""

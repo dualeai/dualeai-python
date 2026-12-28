@@ -1,4 +1,4 @@
-"""Auto-generated Pydantic models from the resolved schema compiler graph. Do not edit manually."""
+"""Auto-generated Pydantic models. Do not edit manually."""
 
 from __future__ import annotations
 
@@ -13,15 +13,15 @@ from dualeai.models import tool_name as tool_name_module
 __all__: list[str] = ["Parameters", "Tool"]
 
 
-def _validate_boolean_literal_1(value: object) -> object:
-    if value is not False:
-        raise ValueError("value must be one of (False,)")
-    return value
-
-
 def _reject_explicit_null(value: object) -> object:
     if value is None:
         raise ValueError("explicit null is not allowed; omit the field instead")
+    return value
+
+
+def _validate_constant_1(value: object) -> object:
+    if value is not False:
+        raise ValueError("value must be False")
     return value
 
 
@@ -35,7 +35,7 @@ class Parameters(BaseModel):
     ]
     required: Annotated[list[StrictStr], Field(strict=True)]
     additional_properties: Annotated[
-        Annotated[StrictBool, AfterValidator(_validate_boolean_literal_1), Field(json_schema_extra={"const": False})],
+        Annotated[StrictBool, AfterValidator(_validate_constant_1), Field(json_schema_extra={"const": False})],
         Field(alias="additionalProperties"),
     ]
     field_defs: Annotated[

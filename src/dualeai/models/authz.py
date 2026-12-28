@@ -1,10 +1,9 @@
-"""Auto-generated Pydantic models from the resolved schema compiler graph. Do not edit manually."""
+"""Auto-generated Pydantic models. Do not edit manually."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import datetime
-from enum import Enum
+from enum import StrEnum
 from re import fullmatch
 from typing import Annotated, Union
 from uuid import UUID
@@ -60,27 +59,7 @@ _PortableJsonValue = TypeAliasType(
 )
 
 
-@dataclass(frozen=True)
-class _EnumSchemaMetadata:
-    choices: tuple[tuple[str, Union[str, None], Union[str, None]], ...]
-
-    def __get_pydantic_json_schema__(self, core_schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
-        json_schema = handler.resolve_ref_schema(handler(core_schema)).copy()
-        json_schema.pop("enum", None)
-        json_schema.pop("const", None)
-        branches: list[JsonSchemaValue] = []
-        for value, title, description in self.choices:
-            branch: JsonSchemaValue = {"const": value}
-            if title is not None:
-                branch["title"] = title
-            if description is not None:
-                branch["description"] = description
-            branches.append(branch)
-        json_schema["oneOf"] = branches
-        return json_schema
-
-
-def _validate_string_constraints_2(value: object) -> object:
+def _validate_uuid_1(value: object) -> object:
     if not isinstance(value, str):
         return value
     if fullmatch("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", value) is None:
@@ -88,7 +67,7 @@ def _validate_string_constraints_2(value: object) -> object:
     return value
 
 
-def _validate_string_constraints_3(value: object) -> object:
+def _validate_date_time_2(value: object) -> object:
     if not isinstance(value, str):
         if not isinstance(value, datetime):
             raise ValueError("date-time input must be an RFC 3339 string or a datetime")
@@ -132,7 +111,7 @@ AuthzGrantAction = TypeAliasType(
 )
 
 
-class AuthzGrantDecision(str, Enum):
+class AuthzGrantDecision(StrEnum):
     """Effect applied when a grant matches. A matching deny takes precedence over matching allows."""
 
     allow = "allow"
@@ -150,19 +129,16 @@ class AuthzGrantDecision(str, Enum):
         }[self]
 
     @staticmethod
-    def __get_pydantic_json_schema__(core_schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
-        json_schema = _EnumSchemaMetadata(
-            (
-                ("allow", "Allow", "Permits the action when the grant matches."),
-                ("deny", "Deny", "Refuses the action when the grant matches."),
-            )
-        ).__get_pydantic_json_schema__(core_schema, handler)
-        json_schema.update(
-            {
-                "description": "Effect applied when a grant matches. A matching deny takes precedence over matching allows."
-            }
-        )
-        return json_schema
+    def __get_pydantic_json_schema__(_schema: CoreSchema, _handler: GetJsonSchemaHandler) -> JsonSchemaValue:
+        return {
+            "title": "AuthzGrantDecision",
+            "type": "string",
+            "oneOf": [
+                {"const": "allow", "title": "Allow", "description": "Permits the action when the grant matches."},
+                {"const": "deny", "title": "Deny", "description": "Refuses the action when the grant matches."},
+            ],
+            "description": "Effect applied when a grant matches. A matching deny takes precedence over matching allows.",
+        }
 
 
 AuthzGrantTargetSubject = TypeAliasType(
@@ -214,20 +190,19 @@ AuthzGrantSubject = TypeAliasType(
 )
 
 
-class AuthzGrantWarning(str, Enum):
+class AuthzGrantWarning(StrEnum):
     """Warning reported after a grant is created. The grant succeeded, and the warning blocks nothing: use it to review the grant's effect."""
 
     deny_covers_the_writer = "deny_covers_the_writer"
 
     @staticmethod
-    def __get_pydantic_json_schema__(core_schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
-        json_schema = handler.resolve_ref_schema(handler(core_schema))
-        json_schema.update(
-            {
-                "description": "Warning reported after a grant is created. The grant succeeded, and the warning blocks nothing: use it to review the grant's effect."
-            }
-        )
-        return json_schema
+    def __get_pydantic_json_schema__(_schema: CoreSchema, _handler: GetJsonSchemaHandler) -> JsonSchemaValue:
+        return {
+            "title": "AuthzGrantWarning",
+            "type": "string",
+            "enum": ["deny_covers_the_writer"],
+            "description": "Warning reported after a grant is created. The grant succeeded, and the warning blocks nothing: use it to review the grant's effect.",
+        }
 
 
 class AuthzGrantWriteResponse(BaseModel):
@@ -235,11 +210,11 @@ class AuthzGrantWriteResponse(BaseModel):
 
     model_config = ConfigDict(extra="forbid", title=None, json_schema_extra=None)
     id: Annotated[
-        Annotated[UUID, BeforeValidator(_validate_string_constraints_2)],
+        Annotated[UUID, BeforeValidator(_validate_uuid_1)],
         Field(description="Unique identifier assigned to the grant."),
     ]
     created_at: Annotated[
-        Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
+        Annotated[AwareDatetime, BeforeValidator(_validate_date_time_2)],
         Field(description="Time when the grant was created."),
     ]
     warnings: Annotated[
@@ -262,7 +237,7 @@ AuthzGroupName = TypeAliasType(
 )
 
 
-class AuthzPermissionAction(str, Enum):
+class AuthzPermissionAction(StrEnum):
     """One action that a policy can grant, named in full. A pattern such as `library:*` belongs in a grant, not here."""
 
     agent_continue_task = "agent:continue_task"
@@ -433,217 +408,270 @@ class AuthzPermissionAction(str, Enum):
         }[self]
 
     @staticmethod
-    def __get_pydantic_json_schema__(core_schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
-        json_schema = _EnumSchemaMetadata(
-            (
-                (
-                    "agent:continue_task",
-                    "Continue a Task",
-                    "Posts Tool Results into a running Task, or starts a continuation Task. A continuation Task inherits its parent Task's history and runs under the parent's Agent Identity. Each request answers with an event stream: posting Tool Results answers with the running Task's stream, and starting a continuation answers with the new Task's stream. Each stream needs `agent:read_task` on its Task. Starting a continuation also needs `agent:read_task` on its parent.",
-                ),
-                (
-                    "agent:create",
-                    "Create an Agent Identity",
-                    "Creates one Agent Identity in the tenant. An Agent Identity is the identity your application runs as.",
-                ),
-                (
-                    "agent:create_task",
-                    "Create a Task",
-                    "Starts a Task on an Agent Identity. The request answers with the new Task's event stream, so it also needs `agent:read_task` on that Task.",
-                ),
-                ("agent:create_token", "Create an agent API token", "Creates one API token for an Agent Identity."),
-                ("agent:delete", "Delete an Agent Identity", "Deletes an Agent Identity, and recovers a deleted one."),
-                (
-                    "agent:deregister_process",
-                    "Deregister an SDK process",
-                    "Reports that one SDK process is shutting down.",
-                ),
-                (
-                    "agent:heartbeat",
-                    "Send an SDK heartbeat",
-                    "Lets an SDK process keep its registered Tools available.",
-                ),
-                (
-                    "agent:manage_tools",
-                    "Assign Tool Sources to an Agent Identity",
-                    "Assigns and withdraws the Tool Sources that one Agent Identity can call.",
-                ),
-                (
-                    "agent:mint_token",
-                    "Get a platform token",
-                    "Exchanges an Agent Identity's API token for a platform token.",
-                ),
-                (
-                    "agent:read",
-                    "Read an Agent Identity",
-                    "Reads one Agent Identity, with the Tools assigned to it and its model cost. It also reads the outcomes and Effects of the Tool Calls that the Agent Identity's Tasks made, including calls to SDK Tools that another Agent Identity hosts. SDK Tools are Tools that your application runs. Each Effect count leads to the Tasks behind it: a Task appears only when you can also read it with `agent:read_task`, and the others appear only as a number. Reading its memory needs `agent:view_memory`.",
-                ),
-                (
-                    "agent:read_task",
-                    "Read a Task",
-                    "Reads a Task: its event stream, its result, and its Analytics records. An Executor is one part of a Task's work. Reading the memory that an Executor of the Task started with also needs `agent:view_memory`.",
-                ),
-                (
-                    "agent:read_token",
-                    "List agent API tokens",
-                    "Lists an Agent Identity's API tokens without their values.",
-                ),
-                (
-                    "agent:register_tools",
-                    "Register an SDK Tool catalog",
-                    "Registers the complete Tool catalog an SDK process offers for an Agent Identity.",
-                ),
-                ("agent:revoke_token", "Revoke an agent API token", "Revokes one API token of an Agent Identity."),
-                ("agent:stop_task", "Stop a Task", "Requests a Stop of a Task and of the work started under it."),
-                ("agent:update", "Update an Agent Identity", "Changes an Agent Identity's name or description."),
-                (
-                    "agent:view_memory",
-                    "Read an Agent Identity's memory",
-                    "Reads what an Agent Identity learned from its Tasks: its current memory, and the memory that each Executor of its Tasks started with. Reading an Executor's starting memory also needs `agent:read_task` on that Task. Memory can hold personal data.",
-                ),
-                (
-                    "audit:export_events",
-                    "Export the audit log",
-                    "Streams the tenant's audit log as a JSONL or CSV attachment.",
-                ),
-                (
-                    "audit:read_events",
-                    "Read the audit log",
-                    "Queries the tenant's audit log with filters and pagination.",
-                ),
-                (
-                    "audit:read_proof",
-                    "Read an audit record proof",
-                    "Verifies one audit record's integrity and returns its proof.",
-                ),
-                (
-                    "billing:deactivate_coupons",
-                    "Deactivate coupon codes",
-                    "Deactivates one coupon code or a whole batch, so that no account can add it afterwards. A staff action: no tenant policy grants it.",
-                ),
-                (
-                    "billing:generate_coupons",
-                    "Generate coupon codes",
-                    "Generates a batch of coupon codes, shown once. A staff action: no tenant policy grants it.",
-                ),
-                ("billing:read", "Read billing", "Reads the tenant's balance, invoices, usage and fiscal identity."),
-                (
-                    "billing:read_coupons",
-                    "Read coupon codes",
-                    "Lists coupon batches, the state of each code, and how many accounts added each batch's codes. A staff action: no tenant policy grants it.",
-                ),
-                (
-                    "billing:read_legal_names",
-                    "Read legal names",
-                    "Reads the legal name on the billing details of the tenants named. A staff action: no tenant policy grants it.",
-                ),
-                (
-                    "billing:read_usage",
-                    "Read usage across tenants",
-                    "Reads the usage and costs of every tenant or of the tenants named, deleted tenants included. A staff action: no tenant policy grants it.",
-                ),
-                (
-                    "billing:write",
-                    "Change billing",
-                    "Changes the tenant's fiscal identity and auto-recharge, opens checkout and billing portal sessions, and runs the company and VAT lookups that fill those forms.",
-                ),
-                (
-                    "config:create_config",
-                    "Create a configuration",
-                    "Creates one configuration item from data or a preset.",
-                ),
-                ("config:delete_config", "Delete a configuration", "Deletes one configuration item."),
-                (
-                    "config:read_config",
-                    "Read configurations",
-                    "Reads configuration items, the preset catalog, and the LLM performance and model comparison of those configurations.",
-                ),
-                (
-                    "config:update_config",
-                    "Update a configuration",
-                    "Changes one configuration item's values and preset ownership. When you hold it on every configuration item, it also reads the outcomes and Effects of each MCP Connection's Tool Calls. It reads them as totals by Tool and for the Connection, for any period you choose and over time within that period. These totals count the calls of every Agent Identity, those that you cannot read included. They name no Agent Identity and lead to no Task.",
-                ),
-                (
-                    "library:admin",
-                    "Manage Library grants",
-                    "Reads, writes, and revokes the access grants on a Library's path. Every Library at that path shares these grants.",
-                ),
-                ("library:delete", "Delete Library content", "Deletes one document or one whole Library."),
-                ("library:read", "Read a Library", "Reads a Library, its revisions, its documents and their previews."),
-                (
-                    "library:upload",
-                    "Start a document upload",
-                    "Starts a document upload in a tenant and lists the supported upload formats.",
-                ),
-                (
-                    "library:write",
-                    "Write to a Library",
-                    "Creates a Library and its documents, changes metadata and tags, and restores trashed documents.",
-                ),
-                ("profile:delete_group", "Delete a group", "Deletes one tenant group."),
-                ("profile:delete_policy", "Delete a policy", "Deletes one tenant policy."),
-                ("profile:delete_tenant", "Delete the tenant", "Deletes the tenant."),
-                (
-                    "profile:manage_binding",
-                    "Bind policies to subjects",
-                    "Binds and unbinds a policy on one subject: a group, a Human Identity, or an Agent Identity. Granted on one subject, this action delegates the bindings of that subject alone, whatever its kind.",
-                ),
-                (
-                    "profile:manage_group",
-                    "Manage groups",
-                    "Creates and renames groups, and adds and removes their members.",
-                ),
-                (
-                    "profile:manage_member",
-                    "Manage members",
-                    "Invites people into the tenant, removes members, and recovers a removed membership.",
-                ),
-                ("profile:manage_policy", "Manage policies", "Creates policies and replaces their action list."),
-                (
-                    "profile:manage_tenant",
-                    "Manage the tenant",
-                    "Changes the tenant's own fields, and recovers a deleted tenant.",
-                ),
-                (
-                    "profile:manage_tier",
-                    "Manage supplied tiers",
-                    "Adds tenant members to, and removes them from, the capability tiers that Duale AI supplies.",
-                ),
-                (
-                    "profile:read_agent",
-                    "Read the agent directory",
-                    "Lists the Agent Identities in the tenant directory.",
-                ),
-                ("profile:read_group", "Read groups", "Reads one group and lists groups in the tenant directory."),
-                (
-                    "profile:read_member",
-                    "Read members",
-                    "Reads one member's profile and lists members in the tenant directory.",
-                ),
-                ("profile:read_policy", "Read policies", "Reads one policy and lists the tenant's policies."),
-                (
-                    "profile:read_tenant_administrators",
-                    "Read a tenant's administrators",
-                    "Reads the names and email addresses of one tenant's administrators. A staff action: no tenant policy grants it.",
-                ),
-                (
-                    "profile:read_tenants",
-                    "Read all tenants",
-                    "Lists every tenant, including a deleted tenant that can still be recovered, with its name and its creation and deletion dates. A staff action: no tenant policy grants it.",
-                ),
-                (
-                    "tools:read_catalog",
-                    "Read the Tool catalog",
-                    "Reads the tenant's observed Tool Sources and their retained catalogs.",
-                ),
-            )
-        ).__get_pydantic_json_schema__(core_schema, handler)
-        json_schema.update(
-            {
-                "description": "One action that a policy can grant, named in full. A pattern such as `library:*` belongs in a grant, not here."
-            }
-        )
-        return json_schema
+    def __get_pydantic_json_schema__(_schema: CoreSchema, _handler: GetJsonSchemaHandler) -> JsonSchemaValue:
+        return {
+            "title": "AuthzPermissionAction",
+            "type": "string",
+            "oneOf": [
+                {
+                    "const": "agent:continue_task",
+                    "title": "Continue a Task",
+                    "description": "Posts Tool Results into a running Task, or starts a continuation Task. A continuation Task inherits its parent Task's history and runs under the parent's Agent Identity. Each request answers with an event stream: posting Tool Results answers with the running Task's stream, and starting a continuation answers with the new Task's stream. Each stream needs `agent:read_task` on its Task. Starting a continuation also needs `agent:read_task` on its parent.",
+                },
+                {
+                    "const": "agent:create",
+                    "title": "Create an Agent Identity",
+                    "description": "Creates one Agent Identity in the tenant. An Agent Identity is the identity your application runs as.",
+                },
+                {
+                    "const": "agent:create_task",
+                    "title": "Create a Task",
+                    "description": "Starts a Task on an Agent Identity. The request answers with the new Task's event stream, so it also needs `agent:read_task` on that Task.",
+                },
+                {
+                    "const": "agent:create_token",
+                    "title": "Create an agent API token",
+                    "description": "Creates one API token for an Agent Identity.",
+                },
+                {
+                    "const": "agent:delete",
+                    "title": "Delete an Agent Identity",
+                    "description": "Deletes an Agent Identity, and recovers a deleted one.",
+                },
+                {
+                    "const": "agent:deregister_process",
+                    "title": "Deregister an SDK process",
+                    "description": "Reports that one SDK process is shutting down.",
+                },
+                {
+                    "const": "agent:heartbeat",
+                    "title": "Send an SDK heartbeat",
+                    "description": "Lets an SDK process keep its registered Tools available.",
+                },
+                {
+                    "const": "agent:manage_tools",
+                    "title": "Assign Tool Sources to an Agent Identity",
+                    "description": "Assigns and withdraws the Tool Sources that one Agent Identity can call.",
+                },
+                {
+                    "const": "agent:mint_token",
+                    "title": "Get a platform token",
+                    "description": "Exchanges an Agent Identity's API token for a platform token.",
+                },
+                {
+                    "const": "agent:read",
+                    "title": "Read an Agent Identity",
+                    "description": "Reads one Agent Identity, with the Tools assigned to it and its model cost. It also reads the outcomes and Effects of the Tool Calls that the Agent Identity's Tasks made, including calls to SDK Tools that another Agent Identity hosts. SDK Tools are Tools that your application runs. Each Effect count leads to the Tasks behind it: a Task appears only when you can also read it with `agent:read_task`, and the others appear only as a number. Reading its memory needs `agent:view_memory`.",
+                },
+                {
+                    "const": "agent:read_task",
+                    "title": "Read a Task",
+                    "description": "Reads a Task: its event stream, its result, and its Analytics records. An Executor is one part of a Task's work. Reading the memory that an Executor of the Task started with also needs `agent:view_memory`.",
+                },
+                {
+                    "const": "agent:read_token",
+                    "title": "List agent API tokens",
+                    "description": "Lists an Agent Identity's API tokens without their values.",
+                },
+                {
+                    "const": "agent:register_tools",
+                    "title": "Register an SDK Tool catalog",
+                    "description": "Registers the complete Tool catalog an SDK process offers for an Agent Identity.",
+                },
+                {
+                    "const": "agent:revoke_token",
+                    "title": "Revoke an agent API token",
+                    "description": "Revokes one API token of an Agent Identity.",
+                },
+                {
+                    "const": "agent:stop_task",
+                    "title": "Stop a Task",
+                    "description": "Requests a Stop of a Task and of the work started under it.",
+                },
+                {
+                    "const": "agent:update",
+                    "title": "Update an Agent Identity",
+                    "description": "Changes an Agent Identity's name or description.",
+                },
+                {
+                    "const": "agent:view_memory",
+                    "title": "Read an Agent Identity's memory",
+                    "description": "Reads what an Agent Identity learned from its Tasks: its current memory, and the memory that each Executor of its Tasks started with. Reading an Executor's starting memory also needs `agent:read_task` on that Task. Memory can hold personal data.",
+                },
+                {
+                    "const": "audit:export_events",
+                    "title": "Export the audit log",
+                    "description": "Streams the tenant's audit log as a JSONL or CSV attachment.",
+                },
+                {
+                    "const": "audit:read_events",
+                    "title": "Read the audit log",
+                    "description": "Queries the tenant's audit log with filters and pagination.",
+                },
+                {
+                    "const": "audit:read_proof",
+                    "title": "Read an audit record proof",
+                    "description": "Verifies one audit record's integrity and returns its proof.",
+                },
+                {
+                    "const": "billing:deactivate_coupons",
+                    "title": "Deactivate coupon codes",
+                    "description": "Deactivates one coupon code or a whole batch, so that no account can add it afterwards. A staff action: no tenant policy grants it.",
+                },
+                {
+                    "const": "billing:generate_coupons",
+                    "title": "Generate coupon codes",
+                    "description": "Generates a batch of coupon codes, shown once. A staff action: no tenant policy grants it.",
+                },
+                {
+                    "const": "billing:read",
+                    "title": "Read billing",
+                    "description": "Reads the tenant's balance, invoices, usage and fiscal identity.",
+                },
+                {
+                    "const": "billing:read_coupons",
+                    "title": "Read coupon codes",
+                    "description": "Lists coupon batches, the state of each code, and how many accounts added each batch's codes. A staff action: no tenant policy grants it.",
+                },
+                {
+                    "const": "billing:read_legal_names",
+                    "title": "Read legal names",
+                    "description": "Reads the legal name on the billing details of the tenants named. A staff action: no tenant policy grants it.",
+                },
+                {
+                    "const": "billing:read_usage",
+                    "title": "Read usage across tenants",
+                    "description": "Reads the usage and costs of every tenant or of the tenants named, deleted tenants included. A staff action: no tenant policy grants it.",
+                },
+                {
+                    "const": "billing:write",
+                    "title": "Change billing",
+                    "description": "Changes the tenant's fiscal identity and auto-recharge, opens checkout and billing portal sessions, and runs the company and VAT lookups that fill those forms.",
+                },
+                {
+                    "const": "config:create_config",
+                    "title": "Create a configuration",
+                    "description": "Creates one configuration item from data or a preset.",
+                },
+                {
+                    "const": "config:delete_config",
+                    "title": "Delete a configuration",
+                    "description": "Deletes one configuration item.",
+                },
+                {
+                    "const": "config:read_config",
+                    "title": "Read configurations",
+                    "description": "Reads configuration items, the preset catalog, and the LLM performance and model comparison of those configurations.",
+                },
+                {
+                    "const": "config:update_config",
+                    "title": "Update a configuration",
+                    "description": "Changes one configuration item's values and preset ownership. When you hold it on every configuration item, it also reads the outcomes and Effects of each MCP Connection's Tool Calls. It reads them as totals by Tool and for the Connection, for any period you choose and over time within that period. These totals count the calls of every Agent Identity, those that you cannot read included. They name no Agent Identity and lead to no Task.",
+                },
+                {
+                    "const": "library:admin",
+                    "title": "Manage Library grants",
+                    "description": "Reads, writes, and revokes the access grants on a Library's path. Every Library at that path shares these grants.",
+                },
+                {
+                    "const": "library:delete",
+                    "title": "Delete Library content",
+                    "description": "Deletes one document or one whole Library.",
+                },
+                {
+                    "const": "library:read",
+                    "title": "Read a Library",
+                    "description": "Reads a Library, its revisions, its documents and their previews.",
+                },
+                {
+                    "const": "library:upload",
+                    "title": "Start a document upload",
+                    "description": "Starts a document upload in a tenant and lists the supported upload formats.",
+                },
+                {
+                    "const": "library:write",
+                    "title": "Write to a Library",
+                    "description": "Creates a Library and its documents, changes metadata and tags, and restores trashed documents.",
+                },
+                {
+                    "const": "profile:delete_group",
+                    "title": "Delete a group",
+                    "description": "Deletes one tenant group.",
+                },
+                {
+                    "const": "profile:delete_policy",
+                    "title": "Delete a policy",
+                    "description": "Deletes one tenant policy.",
+                },
+                {"const": "profile:delete_tenant", "title": "Delete the tenant", "description": "Deletes the tenant."},
+                {
+                    "const": "profile:manage_binding",
+                    "title": "Bind policies to subjects",
+                    "description": "Binds and unbinds a policy on one subject: a group, a Human Identity, or an Agent Identity. Granted on one subject, this action delegates the bindings of that subject alone, whatever its kind.",
+                },
+                {
+                    "const": "profile:manage_group",
+                    "title": "Manage groups",
+                    "description": "Creates and renames groups, and adds and removes their members.",
+                },
+                {
+                    "const": "profile:manage_member",
+                    "title": "Manage members",
+                    "description": "Invites people into the tenant, removes members, and recovers a removed membership.",
+                },
+                {
+                    "const": "profile:manage_policy",
+                    "title": "Manage policies",
+                    "description": "Creates policies and replaces their action list.",
+                },
+                {
+                    "const": "profile:manage_tenant",
+                    "title": "Manage the tenant",
+                    "description": "Changes the tenant's own fields, and recovers a deleted tenant.",
+                },
+                {
+                    "const": "profile:manage_tier",
+                    "title": "Manage supplied tiers",
+                    "description": "Adds tenant members to, and removes them from, the capability tiers that Duale AI supplies.",
+                },
+                {
+                    "const": "profile:read_agent",
+                    "title": "Read the agent directory",
+                    "description": "Lists the Agent Identities in the tenant directory.",
+                },
+                {
+                    "const": "profile:read_group",
+                    "title": "Read groups",
+                    "description": "Reads one group and lists groups in the tenant directory.",
+                },
+                {
+                    "const": "profile:read_member",
+                    "title": "Read members",
+                    "description": "Reads one member's profile and lists members in the tenant directory.",
+                },
+                {
+                    "const": "profile:read_policy",
+                    "title": "Read policies",
+                    "description": "Reads one policy and lists the tenant's policies.",
+                },
+                {
+                    "const": "profile:read_tenant_administrators",
+                    "title": "Read a tenant's administrators",
+                    "description": "Reads the names and email addresses of one tenant's administrators. A staff action: no tenant policy grants it.",
+                },
+                {
+                    "const": "profile:read_tenants",
+                    "title": "Read all tenants",
+                    "description": "Lists every tenant, including a deleted tenant that can still be recovered, with its name and its creation and deletion dates. A staff action: no tenant policy grants it.",
+                },
+                {
+                    "const": "tools:read_catalog",
+                    "title": "Read the Tool catalog",
+                    "description": "Reads the tenant's observed Tool Sources and their retained catalogs.",
+                },
+            ],
+            "description": "One action that a policy can grant, named in full. A pattern such as `library:*` belongs in a grant, not here.",
+        }
 
 
 AuthzPolicyName = TypeAliasType(
@@ -695,14 +723,13 @@ class AuthzResourceGrant(BaseModel):
         Field(description="Whether matching access is allowed or denied. A matching deny takes precedence."),
     ]
     id: Annotated[
-        Annotated[UUID, BeforeValidator(_validate_string_constraints_2)],
-        Field(description="Unique identifier of this grant."),
+        Annotated[UUID, BeforeValidator(_validate_uuid_1)], Field(description="Unique identifier of this grant.")
     ]
     created_by: Annotated[
         identity_module.CanonicalActor, Field(description="Canonical user or Agent Identity that created the grant.")
     ]
     created_at: Annotated[
-        Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_3)],
+        Annotated[AwareDatetime, BeforeValidator(_validate_date_time_2)],
         Field(description="Time when the grant was created."),
     ]
 

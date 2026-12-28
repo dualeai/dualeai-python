@@ -11,7 +11,7 @@ $ make lint        # ruff format, ruff check --fix, ty, and vulture
 cannot run `make lint`, which rewrites files rather than reporting on them.
 
 **Branch from `develop` and open the pull request against `develop`.** `main` is the
-release branch: it is what the publish workflow reads and what `git describe` tags.
+release branch: a published release is made from it, and its tag gives the version.
 Work lands on `develop` first and reaches `main` when a release is cut.
 
 Dependabot version-update pull requests follow the same rule. GitHub always opens
@@ -32,11 +32,9 @@ Write the failing test first, reproduce the defect, and then fix it.
 **No `pytest.skip`.** A missing dependency means a broken environment. Use
 `xfail(strict=True)` only for a known defect that remains intentionally unfixed.
 
-**Use the registered test marker that owns the proof.** `unit` covers mocked boundaries;
-`integration` covers local services owned by the suite; `benchmark` belongs under
-`tests/benchmarks/` and runs through `make test-bench`. Tests must not require a Duale AI
-account, live credentials, or external network access. `pytest-socket` enforces the
-network boundary while allowing loopback fixtures.
+**The tests run against a platform of their own**, in `tests/support/`, which speaks the
+real encryption over the loopback. They must not require a Duale AI account, live
+credentials, or external network access: `pytest-socket` enforces it.
 
 **Use synthetic data.** Never put a real API token, Tenant or Agent identifier,
 customer record, Task objective, Tool argument, signed upload URL, or captured response

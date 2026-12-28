@@ -1,72 +1,35 @@
-"""Per-invocation context exposed to a running ``@tool`` callable.
+"""What a function can ask of the SDK about the call that it answers."""
 
-A read-only handle giving the callable its ``tool_call_id``, the current attempt
-number, and the absolute deadline. Tools read it with :func:`current_tool_context`.
-
-``tool_call_id`` is issued by the model provider and passed through, so it is
-stable across retries but not guaranteed globally unique. Scope it with
-``task_id`` and, for durable side effects, a domain identifier or input digest.
-Do not use ``attempt`` in the key: it restarts at 1 on redelivery.
-
-Async Tool deadlines cancel the coroutine through ``asyncio.wait_for``. A
-synchronous Tool runs in a worker thread and cannot be preempted, so this context
-also lets it cooperate by checking time before side effects through
-:meth:`ToolContext.remaining_seconds` and :meth:`ToolContext.is_expiring`.
-"""
-
-from __future__ import annotations
-
-import contextvars
-from collections.abc import Iterator
-from contextlib import contextmanager
-from dataclasses import dataclass
-from datetime import datetime, timezone
-
-_CURRENT_TOOL_CONTEXT: contextvars.ContextVar[ToolContext | None] = contextvars.ContextVar(
-    "dualeai_current_tool_context",
-    default=None,
-)
+import time
+from datetime import timedelta
 
 
-@dataclass(frozen=True)
 class ToolContext:
-    """Read-only context for the currently executing Tool call."""
+    """The call that a function answers. Add a parameter `ctx: ToolContext` to get it: the model never sees nor sets it.
 
-    tool_call_id: str
-    """Provider-issued call id, stable across retries but not globally unique.
+    A test calls the function with one of its own.
+    """
 
-    Never use it alone as an idempotency key. Pair it with ``task_id`` and an
-    input or domain discriminator appropriate to the side effect. Durable
-    deduplication remains the Tool application's responsibility."""
-
-    task_id: str
-    """The Task stream on which this Tool call arrived."""
-
-    attempt: int
-    """1-based attempt number (1 on the first run; increments on opt-in retry)."""
-
-    deadline_at: datetime
-    """Absolute deadline for this call; all attempts share it."""
+    def __init__(self, *, task_id: str, tool_call_id: str, timeout: timedelta) -> None:
+        self.task_id = task_id
+        """The Task that calls. Save who asks under this ID before `ask()`: the model never chooses it."""
+        self.tool_call_id = tool_call_id
+        """Names the call. A call can come twice, and the model can ask again under a new ID: when the function changes
+        something, give the change its own key, such as `refund-1042`, and make it only once."""
+        self._ends_at = time.monotonic() + timeout.total_seconds()
 
     def remaining_seconds(self) -> float:
-        """Seconds left before the deadline (never negative)."""
-        return max(0.0, (self.deadline_at - datetime.now(timezone.utc)).total_seconds())
+        """Say how long somebody still waits for the answer: until the time limit of the call, or the end of `close()`.
 
-    def is_expiring(self, within_seconds: float = 0.5) -> bool:
-        """True when less than ``within_seconds`` remain — checkpoint before side effects."""
-        return self.remaining_seconds() <= within_seconds
+        After it, or when the Task ends before, an `async def` function is cancelled. A plain `def` goes on, but the
+        Task no longer waits for it.
+        """
+        return max(0.0, self._ends_at - time.monotonic())
 
-
-def current_tool_context() -> ToolContext | None:
-    """Return the context for the tool call in progress, or ``None`` outside a tool."""
-    return _CURRENT_TOOL_CONTEXT.get()
+    def __repr__(self) -> str:
+        return f"ToolContext(task_id={self.task_id!r}, tool_call_id={self.tool_call_id!r})"
 
 
-@contextmanager
-def _bind_tool_context(context: ToolContext) -> Iterator[None]:
-    """Bind ``context`` for the duration of one callable invocation."""
-    token = _CURRENT_TOOL_CONTEXT.set(context)
-    try:
-        yield
-    finally:
-        _CURRENT_TOOL_CONTEXT.reset(token)
+def end_within(context: ToolContext, delay: timedelta) -> None:
+    """Bring the end of a call forward: the program closes."""
+    context._ends_at = min(context._ends_at, time.monotonic() + delay.total_seconds())  # noqa: SLF001 -- a public setter would be offered to every function

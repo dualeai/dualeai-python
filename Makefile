@@ -1,6 +1,6 @@
 # Package
 name ?= dualeai
-python_version ?= 3.10
+python_version ?= 3.11
 version_full ?= $(shell $(MAKE) --silent version-full)
 version_small ?= $(shell $(MAKE) --silent version)
 
@@ -27,28 +27,19 @@ test:
 	$(MAKE) test-static
 	$(MAKE) test-func
 
-# `uv lock --check` proves uv.lock still matches pyproject.toml. CI syncs with
-# `uv sync --frozen`, which skips that check, so drift lands silently.
+# Vulture leaves the tests alone: the parameters of a function that they declare are there for the model to read.
+# `uv sync` writes uv.lock again when it no longer matches pyproject.toml. `uv lock --check` refuses instead.
 test-static:
 	uv lock --check
 	uv run ruff format --check .
 	uv run ruff check .
 	uv run ty check .
-	uv run -m vulture src tests examples vulture_whitelist.py
+	uv run -m vulture src examples
 
 test-func:
-	$(MAKE) test-unit
-	$(MAKE) test-int
+	uv run pytest
 
-# `not integration` rather than `unit`: an unmarked test then runs here instead of
-# being dropped by both passes. `--ignore=tests/benchmarks` keeps benchmarks out,
-# and `test-bench` selects that directory rather than the `benchmark` marker.
-test-unit:
-	uv run pytest tests/ -v -n auto -m "not integration" --ignore=tests/benchmarks
-
-test-int:
-	uv run pytest tests/ -v -n 0 -m "integration" --ignore=tests/benchmarks --no-cov
-
+# Serial and without the options of the tests: they would sit inside what is measured.
 test-bench:
 	uv run pytest tests/benchmarks/ --codspeed -v --no-cov -p no:xdist -o "addopts="
 
@@ -56,7 +47,4 @@ lint:
 	uv run ruff format .
 	uv run ruff check --fix .
 	uv run ty check .
-	uv run -m vulture src tests examples vulture_whitelist.py
-
-dev:
-	@echo "Dev runner not implemented yet."
+	uv run -m vulture src examples

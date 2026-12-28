@@ -1,79 +1,43 @@
-"""Manage a persistent Library with a synthetic document.
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["dualeai~=0.5.0"]
+# ///
+"""Creates a Library, adds a document, and reads both back.
 
-This live example requires ``DUALEAI_TOKEN`` and ``DUALEAI_TENANT_ID``, but no
-Agent identifier. The caller needs ``library:upload`` on the Tenant, and
-``library:write`` and ``library:read`` on ``library:examples/library-management/*``.
-Creating the Library grants nothing. Run it with
-``python examples/library_management.py``.
-
-The Library and its document remain until a Human Identity deletes the Library in the
-Dashboard with ``library:delete`` and valid ``aal3`` authentication. An SDK API-token
-session has AAL2 and cannot perform whole-Library deletion.
-
-Nothing runs this example automatically.
+Needs DUALEAI_TOKEN, and `library:read` and `library:write` on `library:examples/library-management/*`.
 """
 
 import asyncio
-import contextlib
-import sys
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from dualeai import (
-    LibraryCreateRequest,
-    LibraryDocumentGetRequest,
-    LibraryGetRequest,
-    create_sdk,
-    prepare_attachments,
-)
+from dualeai import FileData, create_sdk
+
+sdk = create_sdk()
 
 
 async def main() -> None:
-    """Create, upload to, and inspect a Library; print the cleanup handoff."""
-    with TemporaryDirectory(prefix="dualeai-library-") as directory:
-        source = Path(directory) / "synthetic-policy.txt"
-        source.write_text(
-            "Synthetic retention policy\nKeep example records for 30 days.\n",
-            encoding="utf-8",
-        )
-        attachment = prepare_attachments([(source, "Synthetic retention policy")])[0]
+    library = await sdk.libraries.create(f"examples/library-management/{uuid4()}")
+    library = await sdk.libraries.update(library.id, tags={"purpose": "example"})
+    print(f"Library {library.id}: {library.path}")
 
-        async with create_sdk() as sdk:
-            library = await sdk.libraries.create(LibraryCreateRequest(path=f"examples/library-management/{uuid4()}"))
-            print(f"Created Library {library.id}")  # noqa: T201
+    policy = FileData(
+        data=b"Synthetic retention policy\nKeep example records for 30 days.\n",
+        filename="synthetic-policy.txt",
+        description="Synthetic retention policy",
+    )
+    await sdk.libraries.upload(library.id, [policy])
 
-            try:
-                fetched = await sdk.libraries.get(LibraryGetRequest(library_id=library.id))
-                print(f"Library path: {fetched.path}")  # noqa: T201
+    cursor = None
+    while True:
+        page = await sdk.libraries.list_documents(library.id, cursor=cursor)
+        for listed in page.documents:
+            document = await sdk.libraries.wait_for_document(library.id, listed.document_id)
+            print(f"{document.filename}: {document.failure.detail if document.failure else document.status}")
+        cursor = page.next_cursor
+        if cursor is None:
+            break
 
-                receipts = await sdk.libraries.upload(library.id, [attachment])
-                receipt = receipts[attachment.key]
-                request = LibraryDocumentGetRequest(
-                    library_id=library.id,
-                    document_id=receipt.document_id,
-                )
-                document = await sdk.libraries.wait_for_document(request, timeout=360)
-                # `failure` is present only when ingestion failed. Its `detail` says
-                # what to do next; quote its trace ID, when it has one, to support.
-                failure = document.failure
-                if failure is not None:
-                    print(f"Document failed: {failure.title}")  # noqa: T201
-                    print(failure.detail)  # noqa: T201
-                    if failure.trace_id is not None:
-                        print(f"Trace ID: {failure.trace_id}")  # noqa: T201
-                    sys.exit(1)
-
-                current = await sdk.libraries.get_document(request)
-                print(f"Document {current.document_id} is {current.status.value}")  # noqa: T201
-            finally:
-                print(  # noqa: T201
-                    f"Cleanup required: Library {library.id} ({library.path}) remains. "
-                    "Ask a Human Identity with library:delete to delete it in the Dashboard "
-                    "with valid aal3 authentication; sign in when prompted."
-                )
+    print("The Library stays until a person who can delete it does so in the Dashboard.")
 
 
-if __name__ == "__main__":
-    with contextlib.suppress(KeyboardInterrupt):
-        asyncio.run(main())
+asyncio.run(main())

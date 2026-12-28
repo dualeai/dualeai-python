@@ -1,44 +1,31 @@
-"""Continue one live Task and validate the continuation as structured output.
-
-Requires ``DUALEAI_TOKEN`` and access to a configured model. Run with
-``python examples/continuation_demo.py``. Nothing runs this example
-automatically.
-"""
-
-# ruff: noqa: T201
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["dualeai~=0.5.0", "pydantic~=2.12"]
+# ///
+"""Continues a Task, and asks the second one for a typed result. Needs DUALEAI_TOKEN."""
 
 import asyncio
-import contextlib
 
 from pydantic import BaseModel
 
-from dualeai import ask, create_sdk
+from dualeai import create_sdk
 
 
-class BookChapter(BaseModel):
-    """Structured result requested from the continuation."""
-
+class Chapter(BaseModel):
     title: str
     sentences: list[str]
 
 
+sdk = create_sdk()
+
+
 async def main() -> None:
-    """Submit one root Task and continue it with structured output."""
-    async with create_sdk() as sdk:
-        response = await ask(
-            objective="Write a three-sentence story about a friendly robot.",
-            sdk=sdk,
-        )
-        print(f"First result: {await response.model()}")
+    story = await sdk.ask("Write a three-sentence story about a friendly robot.")
+    print(await story.result())
 
-        continued = await response.next(
-            objective="Add a princess, then return a title and exactly three sentences.",
-            res=BookChapter,
-        )
-        chapter = await continued.model()
-        print(f"Continued result: {chapter}")
+    following = await story.next("Add a princess, then give a title and exactly three sentences.", result=Chapter)
+    chapter = await following.result()
+    print(chapter.title, *chapter.sentences, sep="\n")
 
 
-if __name__ == "__main__":
-    with contextlib.suppress(KeyboardInterrupt):
-        asyncio.run(main())
+asyncio.run(main())

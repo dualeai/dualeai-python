@@ -1,399 +1,169 @@
-"""Typed HTTP/SSE client used by the public SDK facade.
+"""One call with its retries, and one reading of a Task."""
 
-This client submits typed requests and consumes Server-Sent Events. The
-transport owns protected HTTP calls, reconnects, and ``Last-Event-ID`` handling.
-An injected transport replaces that network boundary.
-"""
+import logging
+import random
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from datetime import UTC, timedelta
+from http import HTTPStatus
+from typing import Final, TypeAlias, get_args
 
-import types
-from collections.abc import AsyncIterator, Callable
-from typing import Literal, NoReturn
+from typing_extensions import TypeVar
 
-import structlog
-from typing_extensions import Self
-
-from dualeai.config import DualeAIConfig
-from dualeai.events.http_transport import (
-    HTTPTransport,
-    HTTPTransportAuthError,
-    HTTPTransportError,
-    HTTPTransportResponseError,
-)
-from dualeai.events.transport import BridgeTaskRequest, HTTPTransportProtocol
-from dualeai.exceptions import BusinessError, DualeAIAuthError, DualeAIConnectionError, DualeAIError
-from dualeai.messages import ErrorContext
+from dualeai._failures import answer_error, connection_lost, for_caller, problem_of
+from dualeai._wire import read_wire_model
+from dualeai.context import Context, Limit
+from dualeai.events.transport import TASKS, Answer, Caller, OutgoingRequest, Service
+from dualeai.exceptions import DualeAIError
 from dualeai.models.bridge import (
-    AgentDeregistrationMessage,
-    AgentHeartbeatMessage,
-    AgentHeartbeatResponse,
-    AgentRegistrationMessage,
     BridgeContentDeltaResponse,
     BridgeContentResetResponse,
-    BridgeSSEEvent,
     BridgeTaskCompletedResponse,
     BridgeTaskErrorResponse,
     BridgeTaskStoppedResponse,
-    BridgeToolResultsRequest,
     BridgeToolUseResponse,
 )
-from dualeai.models.task_stop import TaskStopAccepted, TaskStopRequest
-from dualeai.response import StreamingContentEvent
+from dualeai.types import ErrorCode
 
-ContentCallback = Callable[[StreamingContentEvent], None]
-ToolUseCallback = Callable[[BridgeToolUseResponse, str | None], None]
+log = logging.getLogger("dualeai")
+T = TypeVar("T")
 
-logger = structlog.get_logger(__name__)
+TaskEnd: TypeAlias = BridgeTaskCompletedResponse | BridgeTaskErrorResponse | BridgeTaskStoppedResponse
+"""The event that ends a Task."""
+TaskStep: TypeAlias = BridgeContentDeltaResponse | BridgeContentResetResponse | BridgeToolUseResponse
+"""Any other event."""
+_EVENTS: Final[dict[str, type[TaskEnd | TaskStep]]] = {
+    get_args(event.model_fields["type"].annotation)[0]: event for event in get_args(TaskEnd | TaskStep)
+}
+"""The events that this version knows, by name."""
+
+_LONGEST_WAIT: Final = timedelta(seconds=60)
+"""A longer wait asked by Duale AI becomes an error that says how long. A `patient` caller waits it."""
+
+Progress: TypeAlias = Callable[[], None]
+"""Something works: the failures before it no longer count."""
 
 
-def _lift_problem_details(sdk_error: DualeAIError, cause: HTTPTransportError) -> DualeAIError:
-    """Preserve transport ProblemDetails and optional stream context on the SDK error.
+def nothing(_: bytes) -> None:
+    """Read an answer that has no body."""
 
-    ProblemDetails describes the authenticated service response. Stream context
-    also identifies local failures without a service body; it does not establish
-    a remote terminal outcome. ``_consume_terminal_stream`` labels the operation
-    as ``task_run``, ``task_continue``, or ``tool_results`` before translation.
+
+async def call(
+    context: Context,
+    service: Service,
+    request: Callable[[Caller], OutgoingRequest],
+    *,
+    read: Callable[[bytes], T],
+    task_id: str | None,
+    patient: bool,
+) -> T:
+    """Send one request, again when the failure can pass: each does one thing, even when it arrives twice."""
+
+    async def once(limit: Limit, _: Progress) -> T:
+        limit.within(context.timing.call)
+        async with context.transport.send(service, request) as answer:
+            await refuse_failure(answer)
+            return read(await answer.read())
+
+    return await attempt(context, once, task_id=task_id, patient=patient)
+
+
+async def refuse_failure(answer: Answer) -> None:
+    """Raise the error of an answer that is not a success."""
+    if not HTTPStatus.OK <= answer.status < HTTPStatus.MULTIPLE_CHOICES:
+        raise answer_error(answer.status, problem_of(await answer.read()))
+
+
+async def attempt(
+    context: Context, work: Callable[[Limit, Progress], Awaitable[T]], *, task_id: str | None, patient: bool
+) -> T:
+    """Try `work` until it succeeds, fails too often in a row, or fails in a way that no try repairs.
+
+    `task_id` is put on the error. A `patient` caller tries for as long as the failure can pass.
     """
-    sdk_error.problem_details = cause.problem_details
-    if cause.context is not None:
-        sdk_error.context = cause.context
-    return sdk_error
+    timing = context.timing
+    failures = 0
+
+    def progress() -> None:
+        nonlocal failures
+        failures = 0
+
+    while True:
+        try:
+            async with context.wait() as limit:
+                return await work(limit, progress)
+        except DualeAIError as caught:
+            error = caught
+        failures += 1
+        asked = _asked_wait(error, timing.crowded_wait)
+        if not error.retryable or (not patient and (failures >= timing.attempts or asked > _LONGEST_WAIT)):
+            raise for_caller(error, task_id)
+
+        # A patient caller can fail for days: without this bound, the power passes what a `timedelta` holds.
+        usual = min(timing.first_wait * 2 ** min(failures - 1, 10), timing.last_wait)
+        # The random part spreads the calls that failed together.
+        delay = max(asked, usual) + timing.first_wait * random.random()
+        # A long outage is worth one warning.
+        level = logging.WARNING if failures == timing.attempts else logging.INFO
+        # Its text alone: the traceback of the error can hold the signed address of a file.
+        log.log(level, "%s The SDK tries again.", str(error), extra={"task_id": task_id, "trace_id": error.trace_id})
+        # After `close()`, the next try says so.
+        with suppress(DualeAIError):
+            await context.pause(delay)
 
 
-def _raise_translated(prefix: str, error: HTTPTransportError) -> NoReturn:
-    """Translate a transport error into the matching SDK error and raise it.
+def _asked_wait(error: DualeAIError, crowded: timedelta) -> timedelta:
+    """Say how long Duale AI asks to wait."""
+    details = error.problem_details
+    if details is not None and details.retry_after_seconds is not None:
+        return timedelta(seconds=details.retry_after_seconds)
+    return crowded if error.code == ErrorCode.rate_limit_exceeded else timedelta(0)
 
-    Authentication failures become ``DualeAIAuthError``; other client request
-    rejections become ``BusinessError``; transport and server failures become
-    ``DualeAIConnectionError``. Each carries the platform ProblemDetails when
-    one was returned, plus stream context when the transport supplied it.
+
+def log_end(end: TaskEnd, task_id: str) -> None:
+    """Say when a Task ended: whoever changed a request but kept its ID learns that the answer is an old one."""
+    log.info(
+        "Task %s ended on %s UTC.",
+        task_id,
+        f"{end.timestamp.astimezone(UTC):%Y-%m-%d at %H:%M}",
+        extra={"task_id": task_id},
+    )
+
+
+async def follow_task(context: Context, task_id: str, on_step: Callable[[TaskStep], None], *, patient: bool) -> TaskEnd:
+    """Read a Task from its first event, and give the one that ended it.
+
+    When the connection is lost, another one goes on after the last event that came. `on_step` gets every event that
+    this version knows, but the last one, in order.
     """
-    if isinstance(error, HTTPTransportAuthError):
-        raise _lift_problem_details(DualeAIAuthError(f"{prefix}: {error}"), error) from error
-    if isinstance(error, HTTPTransportResponseError):
-        raise _lift_problem_details(BusinessError(f"{prefix}: {error}"), error) from error
-    raise _lift_problem_details(DualeAIConnectionError(f"{prefix}: {error}"), error) from error
+    silence = context.timing.silence
+    last_event_id: str | None = None
 
+    def request(_: Caller) -> OutgoingRequest:
+        return OutgoingRequest("GET", f"{TASKS}/{task_id}", None, last_event_id)
 
-def _dispatch_stream_event(
-    event: BridgeSSEEvent,
-    content_callback: ContentCallback | None,
-    tool_use_callback: ToolUseCallback | None,
-) -> BridgeTaskCompletedResponse | BridgeTaskErrorResponse | BridgeTaskStoppedResponse | None:
-    """Route one SSE event payload to its callback; return the terminal payload or None.
+    async def once(limit: Limit, progress: Progress) -> TaskEnd:
+        nonlocal last_event_id
+        limit.within(silence)
+        async with context.transport.send("http-bridge", request) as answer:
+            await refuse_failure(answer)
+            async for data in answer.iter_sse():
+                limit.within(silence)
+                # The encryption gives whole blocks, whose lines end with LF.
+                lines = (line.partition(":") for line in data.decode(errors="replace").split("\n"))
+                fields = {name: value.strip() for name, _, value in lines}
+                # This one opens the stream. Any other, an event or a sign of life, says that the connection works.
+                if "retry" not in fields:
+                    progress()
+                last_event_id = fields.get("id") or last_event_id
+                name = fields.get("event", "")
+                if name not in _EVENTS:
+                    # A sign of life, or an event of a later version.
+                    continue
+                event = read_wire_model(_EVENTS[name], fields.get("data", ""), name)
+                if isinstance(event, TaskEnd):
+                    return event
+                on_step(event)
+        raise connection_lost(None)
 
-    Content-delta and content-reset events invoke the content callback, and
-    tool-use events invoke the tool-use callback with the event id, when
-    provided; each returns None so the caller keeps iterating. Every other
-    ``BridgeSSEEvent.data`` variant is terminal and is returned so the caller
-    stops and yields it.
-    """
-    data = event.data
-    if isinstance(data, (BridgeContentDeltaResponse, BridgeContentResetResponse)):
-        if content_callback is not None:
-            content_callback(data)
-        return None
-    if isinstance(data, BridgeToolUseResponse):
-        if tool_use_callback is not None:
-            tool_use_callback(data, event.id)
-        return None
-    return data
-
-
-class CloudEventsClient:
-    """Lower-level client for Task streams, lifecycle calls, and Libraries.
-
-    Applications normally use ``DualeAISDK``. The transport uses the configured
-    API token; this client does not establish authorization or tenant isolation.
-    """
-
-    def __init__(
-        self,
-        config: DualeAIConfig,
-        transport: HTTPTransportProtocol | None = None,
-    ):
-        """Initialize CloudEventsClient with HTTP transport.
-
-        Args:
-            config: SDK configuration with token and endpoint
-            transport: Optional pre-configured transport for dependency injection.
-                       If None, HTTPTransport will be created during connect().
-        """
-        self.config = config
-        self._transport: HTTPTransportProtocol | None = transport
-        self._connected = False
-
-    async def connect(self) -> None:
-        """Initialize the transport for protected Bridge and Library requests.
-
-        The production transport obtains its initial platform token during
-        connect. It discovers each service's public key and authenticates the
-        protected request when that request starts.
-
-        Raises:
-            DualeAIAuthError: If platform-token issuance or an injected transport
-                rejects authentication.
-            DualeAIConnectionError: If transport initialization fails.
-        """
-        try:
-            # An injected transport is used as given.
-            if self._transport is not None:
-                if not self._transport.is_connected:
-                    await self._transport.connect()
-                self._connected = True
-
-                logger.debug("Injected HTTP transport initialized")
-                return
-
-            logger.debug(
-                "Initializing protected HTTP transport",
-                endpoint=self.config.endpoint,
-            )
-
-            # config.token is always str — field_validator raises if None/missing
-            token = self.config.token
-            assert token is not None, "config.token must be set (validated by DualeAIConfig)"
-            http_transport = HTTPTransport(
-                endpoint=self.config.endpoint,
-                token=token,
-                tenant_id=self.config.tenant_id,
-            )
-            await http_transport.connect()
-
-            self._transport = http_transport
-            self._connected = True
-
-            logger.info(
-                "Protected HTTP transport initialized",
-                endpoint=self.config.endpoint,
-            )
-
-        except HTTPTransportAuthError as e:
-            logger.error(
-                "Authentication failed",
-                endpoint=self.config.endpoint,
-                error=str(e),
-            )
-            raise _lift_problem_details(DualeAIAuthError(f"Authentication failed: {e}"), e) from e
-        except HTTPTransportError as e:
-            logger.error(
-                "HTTP connection failed",
-                endpoint=self.config.endpoint,
-                error=str(e),
-            )
-            raise _lift_problem_details(
-                DualeAIConnectionError(f"Failed to connect to protected services: {e}"), e
-            ) from e
-        except Exception as e:
-            logger.error(
-                "Unexpected error connecting to protected services",
-                error=str(e),
-                exc_info=True,
-            )
-            raise DualeAIConnectionError(f"Failed to connect: {e}") from e
-
-    def _ensure_connected(self) -> HTTPTransportProtocol:
-        """Validate the transport is connected; return it for use.
-
-        Raises:
-            DualeAIConnectionError: not yet connected.
-        """
-        if not self._connected or self._transport is None:
-            raise DualeAIConnectionError("Not connected. Call connect() first.")
-        return self._transport
-
-    async def disconnect(self) -> None:
-        """Disconnect from the protected services and release resources."""
-        if self._transport and self._transport.is_connected:
-            try:
-                await self._transport.disconnect()
-                logger.info("Disconnected from protected services")
-            except Exception as e:  # noqa: BLE001  # Suppress cleanup errors
-                logger.warning(
-                    "Error during HTTP disconnect",
-                    error=str(e),
-                )
-            finally:
-                self._connected = False
-                self._transport = None
-
-    async def run_task(
-        self,
-        *,
-        request: BridgeTaskRequest,
-        content_callback: ContentCallback | None = None,
-        tool_use_callback: ToolUseCallback | None = None,
-        accepted_callback: Callable[[], None] | None = None,
-    ) -> BridgeTaskCompletedResponse | BridgeTaskErrorResponse | BridgeTaskStoppedResponse:
-        """Submit one typed task request and consume its task-keyed stream.
-
-        The SDK owns the Task ID and constructs ``request`` before this
-        boundary. Create and continuation requests therefore share the same
-        transport and terminal-event path.
-
-        Args:
-            request: Validated create or continuation request body. Its
-                ``task_id`` is the client-owned Task ID, as
-                ``HTTPTransportProtocol.run_task`` describes it; its type
-                decides whether it represents a root or continuation child.
-            content_callback: Sync callback invoked in arrival order on each
-                ``BridgeContentDeltaResponse`` and on each
-                ``BridgeContentResetResponse``, which starts a new generation.
-                Must be fast — runs on the SSE iteration coroutine.
-            tool_use_callback: Sync callback invoked on each
-                ``BridgeToolUseResponse`` with its SSE event id. Same
-                fast-callback rule.
-            accepted_callback: Called once when the Platform accepts the
-                request with its 202, before the stream is read; never called
-                for a refused request.
-
-        Returns:
-            The terminal event: ``BridgeTaskCompletedResponse`` on success,
-            ``BridgeTaskErrorResponse`` on failure, or
-            ``BridgeTaskStoppedResponse`` on a Platform Stop.
-
-        Raises:
-            DualeAIAuthError: If authentication fails (401/403).
-            BusinessError: If an authenticated client request is rejected.
-            DualeAIConnectionError: If not connected, the stream ends
-                without a terminal event, or transport/server errors.
-            asyncio.CancelledError: If the local Task runner is cancelled.
-        """
-        transport = self._ensure_connected()
-        logger.debug(
-            "Running task",
-            task_id=request.task_id,
-            request_type=request.type,
-        )
-        operation = "task_continue" if request.type == "continue" else "task_run"
-        return await self._consume_terminal_stream(
-            task_id=request.task_id,
-            stream=transport.run_task(request, accepted_callback=accepted_callback),
-            operation=operation,
-            content_callback=content_callback,
-            tool_use_callback=tool_use_callback,
-        )
-
-    async def _consume_terminal_stream(
-        self,
-        *,
-        task_id: str,
-        stream: AsyncIterator[BridgeSSEEvent],
-        operation: Literal["task_run", "task_continue", "tool_results"],
-        content_callback: ContentCallback | None,
-        tool_use_callback: ToolUseCallback | None,
-    ) -> BridgeTaskCompletedResponse | BridgeTaskErrorResponse | BridgeTaskStoppedResponse:
-        """Consume one bridge SSE stream through the shared terminal contract."""
-        operation_label = {
-            "task_run": "Task run",
-            "task_continue": "Task continuation",
-            "tool_results": "Tool results submission",
-        }[operation]
-        try:
-            try:
-                async for event in stream:
-                    terminal = _dispatch_stream_event(event, content_callback, tool_use_callback)
-                    if terminal is not None:
-                        logger.info("Task terminated", task_id=task_id, outcome=type(terminal).__name__)
-                        return terminal
-            finally:
-                close_stream = getattr(stream, "aclose", None)
-                if close_stream is not None:
-                    await close_stream()
-        except HTTPTransportError as error:
-            context = error.context or ErrorContext(
-                error_code=(error.problem_details.error_code if error.problem_details else None)
-                or error.code
-                or type(error).__name__,
-            )
-            error.context = context.model_copy(update={"operation": operation, "task_id": task_id})
-            _raise_translated(f"{operation_label} failed", error)
-        raise DualeAIConnectionError(
-            f"{operation_label} stream for task {task_id} ended without a terminal event",
-            context=ErrorContext(error_code="stream_incomplete", operation=operation, task_id=task_id),
-        )
-
-    async def stop_task(self, task_id: str, request: TaskStopRequest) -> TaskStopAccepted:
-        """Ask the platform to stop a running task."""
-        if self._transport is None:
-            raise DualeAIConnectionError("Transport is not connected")
-        try:
-            return await self._transport.stop_task(task_id, request)
-        except HTTPTransportError as error:
-            _raise_translated("Task stop failed", error)
-
-    async def submit_tool_results(
-        self,
-        *,
-        request: BridgeToolResultsRequest,
-        last_event_id: str | None = None,
-        tool_use_callback: ToolUseCallback | None = None,
-    ) -> BridgeTaskCompletedResponse | BridgeTaskErrorResponse | BridgeTaskStoppedResponse:
-        """Submit tool results and consume the same public task stream to terminal.
-
-        ``request.task_id`` is the task that emitted ``tool.use``.
-        ``last_event_id`` is that event's exact composite SSE cursor, so replay
-        resumes after the triggering event instead of executing it again in
-        this stream.
-        """
-        transport = self._ensure_connected()
-        return await self._consume_terminal_stream(
-            task_id=request.task_id,
-            stream=transport.submit_tool_results(request, last_event_id=last_event_id),
-            operation="tool_results",
-            content_callback=None,
-            tool_use_callback=tool_use_callback,
-        )
-
-    async def register_agent_manifest(self, request: AgentRegistrationMessage) -> None:
-        """Register the SDK tool manifest through the bridge."""
-        transport = self._ensure_connected()
-        try:
-            await transport.register_agent_manifest(request)
-        except HTTPTransportError as e:
-            _raise_translated("Agent registration failed", e)
-
-    async def send_agent_heartbeat(self, request: AgentHeartbeatMessage) -> AgentHeartbeatResponse:
-        """Send one SDK heartbeat through the bridge."""
-        transport = self._ensure_connected()
-        try:
-            return await transport.send_agent_heartbeat(request)
-        except HTTPTransportError as e:
-            _raise_translated("Agent heartbeat failed", e)
-
-    async def deregister_agent_process(self, request: AgentDeregistrationMessage) -> None:
-        """Send one SDK process deregistration through the bridge."""
-        transport = self._ensure_connected()
-        try:
-            await transport.deregister_agent_process(request)
-        except HTTPTransportError as e:
-            _raise_translated("Agent deregistration failed", e)
-
-    @property
-    def transport(self) -> HTTPTransportProtocol:
-        """Get the connected transport.
-
-        Raises:
-            RuntimeError: If not connected.
-        """
-        if self._transport is None:
-            raise RuntimeError("Not connected. Call connect() first.")
-        return self._transport
-
-    @property
-    def is_connected(self) -> bool:
-        """Check whether the protected transport is connected."""
-        return self._connected and self._transport is not None and self._transport.is_connected
-
-    async def __aenter__(self) -> Self:
-        """Async context manager entry."""
-        await self.connect()
-        return self
-
-    async def __aexit__(
-        self,
-        _exc_type: type[BaseException] | None,
-        _exc_val: BaseException | None,
-        _exc_tb: types.TracebackType | None,
-    ) -> None:
-        """Async context manager exit."""
-        await self.disconnect()
+    return await attempt(context, once, task_id=task_id, patient=patient)

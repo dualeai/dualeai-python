@@ -1,4 +1,4 @@
-"""Auto-generated Pydantic models from the resolved schema compiler graph. Do not edit manually."""
+"""Auto-generated Pydantic models. Do not edit manually."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ _PortableJsonValue = TypeAliasType(
 )
 
 
-def _validate_string_constraints_2(value: object) -> object:
+def _validate_date_time_1(value: object) -> object:
     if not isinstance(value, str):
         if not isinstance(value, datetime):
             raise ValueError("date-time input must be an RFC 3339 string or a datetime")
@@ -63,7 +63,7 @@ class TaskStopAccepted(BaseModel):
     )
     task_id: Annotated[task_id_module.TaskId, Field(description="Task named by the accepted Stop request.")]
     accepted_at: Annotated[
-        Annotated[AwareDatetime, BeforeValidator(_validate_string_constraints_2)],
+        Annotated[AwareDatetime, BeforeValidator(_validate_date_time_1)],
         Field(description="Time when Duale AI accepted the Stop request."),
     ]
 

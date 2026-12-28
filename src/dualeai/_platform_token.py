@@ -1,241 +1,233 @@
-"""Exchange an API token for the platform token every service accepts.
+"""The credential of each request.
 
-The SDK generates an ephemeral X25519 key pair and sends the public half with
-its API token. The issuer returns its own public key and an identifier. Both
-sides derive the same pre-shared key by ECDH and HKDF. Issuance does not
-transmit the derived key.
-
-Issuance is TLS-only and reachable before a credential exists: requiring a
-pre-shared key to fetch the pre-shared key is circular. This platform API
-bootstrap runs outside the protected tunnel.
-
-THE DERIVATION MUST MATCH THE ISSUER BYTE FOR BYTE. A mismatch is silent — no
-tunnel opens and every request is refused, far from the cause.
+The API token is exchanged for a platform token that lives for hours. Only this exchange carries the API token, and
+nothing ever carries the secret of the platform token: both sides compute it from the public keys that they give each
+other.
 """
-
-from __future__ import annotations
 
 import asyncio
+import contextvars
+import logging
 import random
-from datetime import datetime, timezone
+import time
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
-from typing import Final, NamedTuple
+from typing import Final
 
 import aiohttp
-from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from pydantic import ValidationError
+from pydantic import SecretBytes, SecretStr
 
+from dualeai._failures import answer_error, outer_failure, problem_of, silent, unreachable
+from dualeai._wire import read_wire_model
+from dualeai.events.http_transport import USER_AGENT, http_session
+from dualeai.events.transport import Caller
+from dualeai.exceptions import DualeAIError
 from dualeai.models.platform_token import PlatformTokenIssueRequest, PlatformTokenIssueResponse
-from dualeai.models.problem_details import ProblemDetails
 
-API_TOKEN_PREFIX: Final[str] = "dualeai_"
-"""The prefix every platform credential carries.
-
-Pinned here rather than imported: this is a published package and cannot import
-a platform library. The derived key carries it because both sides build the same
-string, and the golden vector is what keeps them equal.
-"""
-
-_HKDF_INFO: Final[bytes] = b"dualeai-platform-token/1"
-"""Domain separation, versioned in the label. Matches the issuer exactly."""
-
-_ISSUANCE_PATH: Final[str] = "/profile/v1/raw/platform-token"
-"""Where the token service issues, behind the Gateway prefix the other services use."""
+log = logging.getLogger("dualeai")
 
 
-class PlatformToken(NamedTuple):
-    """What a tunnel needs, and when it stops working."""
+@dataclass(frozen=True)
+class PlatformToken:
+    """What encrypts a request, and who it speaks for. Only `psk_id` travels."""
 
     psk_id: bytes
-    psk: bytes
-    valid_until: datetime
+    """Names the token in each request. It is public."""
+    psk: SecretBytes
+    caller: Caller
 
 
-class PlatformTokenIssueError(Exception):
-    """An issuer refusal with structured context kept out of the error string."""
+@dataclass(frozen=True)
+class CredentialTiming:
+    """The waits of the credential. A test has shorter ones."""
 
-    def __init__(self, status: int, problem_details: ProblemDetails | None) -> None:
-        super().__init__(f"Platform token issuance refused with HTTP {status}")
-        self.status = status
-        self.problem_details = problem_details
+    pause: timedelta
+    """The least time between two renewals before the end, and between two new tokens after a refusal."""
+    exchange: timedelta
+    """For one exchange, which can outlive the calls that wait for it."""
+    renewal: timedelta
+    """How long a call waits for an exchange while the token that it holds still works."""
 
 
-def _now() -> datetime:
-    """The current instant, behind one name that a caller can freeze.
+CREDENTIAL_TIMING: Final = CredentialTiming(
+    pause=timedelta(seconds=60), exchange=timedelta(seconds=60), renewal=timedelta(seconds=5)
+)
 
-    Every deadline in this module is compared against this call. Freezing it
-    is the only way to observe the advisory and mandatory bands without
-    sleeping, and a sleep would have to pick a duration that is either flaky
-    or slow.
+
+@dataclass
+class _Held:
+    token: PlatformToken
+    renew_at: datetime
+    """From then on, one call renews it, and puts this date off for the others. When that fails, the token is used as it
+    is, until `ends_at`."""
+    ends_at: datetime
+
+
+@dataclass
+class _Shelf:
+    """The platform token of one Agent. No timer renews it, a call does."""
+
+    held: _Held | None = None
+    exchanges: dict[asyncio.AbstractEventLoop, "asyncio.Task[_Held | DualeAIError]"] = field(default_factory=dict)
+    """The one that goes on, for every call of the same event loop that needs it."""
+    refusal_paused_until: float = float("-inf")
+    """No new token for a refused one until then. On the clock of `time.monotonic()`."""
+
+
+_SHELVES: Final[dict[tuple[str, SecretStr], _Shelf]] = {}
+"""For all the clients of the program: a server can make one for each request. Found by address and whole token.
+
+Each value is written at once, in one step, so threads share it without a lock, and nothing is held at `os.fork()`."""
+
+
+class Credentials:
+    """The credential of an Agent, for one client."""
+
+    def __init__(self, endpoint: str, token: SecretStr, timing: CredentialTiming) -> None:
+        self._endpoint = endpoint
+        self._token = token
+        self._timing = timing
+
+    async def get(self) -> PlatformToken:
+        """Give a platform token that Duale AI takes now. Calls that need a new one at the same time share it."""
+        shelf = self._shelf()
+        held = shelf.held
+        now = datetime.now(UTC)
+        if held is None or now >= held.ends_at:
+            return await self._renewed(shelf)
+        if now < held.renew_at:
+            return held.token
+        held.renew_at = now + self._timing.pause
+        try:
+            async with asyncio.timeout(self._timing.renewal.total_seconds()):
+                return await self._renewed(shelf)
+        except TimeoutError:
+            error = silent(self._timing.renewal)
+        except DualeAIError as refusal:
+            error = refusal
+        minutes = round((held.ends_at - now).total_seconds() / 60)
+        log.warning(
+            "The access to Duale AI ends in %s min: it could not be renewed. The SDK tries again. %s",
+            minutes,
+            error,
+            extra={"trace_id": error.trace_id},
+        )
+        return held.token
+
+    def refused(self, psk_id: bytes) -> bool:
+        """Forget a token that a service refused. `False` when no other one is to be expected."""
+        shelf = self._shelf()
+        if shelf.held is None or shelf.held.token.psk_id != psk_id:
+            # Another call has already replaced it.
+            return True
+        if time.monotonic() < shelf.refusal_paused_until:
+            return False
+        shelf.refusal_paused_until = time.monotonic() + self._timing.pause.total_seconds()
+        shelf.held = None
+        return True
+
+    def _shelf(self) -> _Shelf:
+        key = (self._endpoint, self._token)
+        if key not in _SHELVES:
+            now = datetime.now(UTC)
+            for other, shelf in list(_SHELVES.items()):
+                if not shelf.exchanges and (shelf.held is None or shelf.held.ends_at <= now):
+                    _SHELVES.pop(other, None)
+        return _SHELVES.setdefault(key, _Shelf())
+
+    async def _renewed(self, shelf: _Shelf) -> PlatformToken:
+        """Wait for one exchange, which goes on when one of the calls that wait is given up."""
+        loop = asyncio.get_running_loop()
+        exchange = shelf.exchanges.get(loop)
+        if exchange is None:
+            exchange = loop.create_task(
+                self._exchanged(shelf), name="dualeai: getting an access", context=contextvars.Context()
+            )
+            shelf.exchanges[loop] = exchange
+            exchange.add_done_callback(lambda _: shelf.exchanges.pop(loop, None))
+        await asyncio.wait({exchange})
+        outcome = exchange.result()
+        if isinstance(outcome, DualeAIError):
+            # The call that waits raises a copy of its own.
+            raise outcome
+        return outcome.token
+
+    async def _exchanged(self, shelf: _Shelf) -> _Held | DualeAIError:
+        """Give the outcome as a value: an error that nobody waits for any more is no news."""
+        limit = self._timing.exchange
+        try:
+            async with asyncio.timeout(limit.total_seconds()):
+                held = await _issue(self._endpoint, self._token)
+        except TimeoutError:
+            return silent(limit)
+        except DualeAIError as error:
+            return error
+        shelf.held = held
+        return held
+
+
+async def _issue(endpoint: str, token: SecretStr) -> _Held:
+    """Exchange the API token.
+
+    It follows no redirect: aiohttp would drop the token at another address, whose refusal would then hide that
+    something on the way answered.
     """
-    return datetime.now(timezone.utc)
+    url = f"{endpoint}/profile/v1/raw/platform-token"
+    key = X25519PrivateKey.generate()
+    request = PlatformTokenIssueRequest(client_public_key=key.public_key().public_bytes_raw().hex())
+    try:
+        async with (
+            http_session(url, None) as session,
+            session.post(
+                url,
+                data=request.model_dump_json(exclude_unset=True).encode(),
+                headers={
+                    "Authorization": f"Bearer {token.get_secret_value()}",
+                    "Content-Type": "application/json",
+                    "User-Agent": USER_AGENT,
+                },
+                allow_redirects=False,
+            ) as response,
+        ):
+            status, retry_after, data = response.status, response.headers.get("Retry-After"), await response.read()
+    except aiohttp.ClientHttpProxyError as error:
+        failure = outer_failure(error.status, None)
+    except (aiohttp.ClientError, OSError) as error:
+        failure = unreachable(error)
+    else:
+        if status != HTTPStatus.CREATED:
+            problem = problem_of(data)
+            # Without a text of Duale AI, its status says all.
+            raise outer_failure(status, retry_after) if problem is None else answer_error(status, problem)
+        return _held(key, read_wire_model(PlatformTokenIssueResponse, data, "the credential"))
+    # Raised out here: the error of aiohttp holds the request, whose header is the API token.
+    raise failure
 
 
-def derive_psk(client_private: X25519PrivateKey, issuer_public_hex: str) -> str:
-    """The shared secret, as the string the issuer recorded."""
-    shared = client_private.exchange(X25519PublicKey.from_public_bytes(bytes.fromhex(issuer_public_hex)))
-    material = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=_HKDF_INFO).derive(shared)
-    return API_TOKEN_PREFIX + material.hex()
-
-
-async def issue(
-    session: aiohttp.ClientSession,
-    endpoint: str,
-    api_token: str,
-) -> PlatformToken:
-    """Exchange ``api_token`` for a platform token.
-
-    NO TENANT IS SENT. This client's only credential is an API token, which
-    names exactly one tenant, so the issuer takes that one and there is nothing
-    to choose.
-
-    BOTH BODIES GO THROUGH THE GENERATED CONTRACT. Issuance runs before any
-    credential exists, so the answer is the least trusted body this client
-    handles: parsing it makes a malformed one a raised error here instead of a
-    tunnel that never opens.
-    """
-    private = X25519PrivateKey.generate()
-    body = PlatformTokenIssueRequest(client_public_key=private.public_key().public_bytes_raw().hex())
-
-    async with session.post(
-        f"{endpoint.rstrip('/')}{_ISSUANCE_PATH}",
-        json=body.model_dump(mode="json"),
-        headers={"Authorization": f"Bearer {api_token}"},
-    ) as response:
-        if response.status != HTTPStatus.CREATED:
-            try:
-                problem = ProblemDetails.model_validate_json(await response.read())
-            except ValidationError:
-                problem = None
-            # Proxy error pages and echoed request data must not become log text.
-            # Typed callers retain the service's problem without parsing prose.
-            raise PlatformTokenIssueError(response.status, problem)
-        issued = PlatformTokenIssueResponse.model_validate(await response.json())
-
-    return PlatformToken(
-        psk_id=bytes.fromhex(issued.psk_id),
-        psk=derive_psk(private, issued.issuer_public_key).encode("utf-8"),
-        valid_until=issued.valid_until,
+def _held(key: X25519PrivateKey, answer: PlatformTokenIssueResponse) -> _Held:
+    left = answer.valid_until - datetime.now(UTC)
+    return _Held(
+        token=PlatformToken(
+            psk_id=bytes.fromhex(answer.psk_id),
+            psk=SecretBytes(derive_psk(key, bytes.fromhex(answer.issuer_public_key))),
+            caller=Caller(
+                tenant_id=answer.tenant_id,
+                # An API token always acts as its Agent: `agent:<ID>`.
+                agent_id=answer.identity.removeprefix("agent:"),
+            ),
+        ),
+        # The random part spreads the programs that started together.
+        renew_at=answer.valid_until - left * (0.25 + 0.05 * random.random()),
+        ends_at=answer.valid_until,
     )
 
 
-class _Held(NamedTuple):
-    """A token and the two instants that govern replacing it.
-
-    One object, so :meth:`PlatformTokenProvider.get` reads the token and both
-    deadlines in a single attribute access and can never see a token beside
-    another token's deadlines.
-    """
-
-    token: PlatformToken
-    refresh_at: datetime
-    """When to start replacing it. Failing here is survivable."""
-    renew_by: datetime
-    """When the held token stops being usable cover. Failing here is the caller's."""
-
-
-class PlatformTokenProvider:
-    """Hold one platform token and manage renewal from local deadlines.
-
-    A PLATFORM TOKEN EXPIRES, so obtaining one at connect and keeping it would
-    eventually leave requests using an expired credential. This provider owns
-    reuse and renewal without exposing rotation in the SDK's public API.
-
-    TWO BANDS, NOT ONE DEADLINE. This is ``RefreshableCredentials``' idea in
-    botocore. In the advisory band the held token remains eligible for local
-    fallback, so a failed reissue returns it; in the mandatory band we stop using
-    it as fallback, so the failure reaches the caller. With a single margin one
-    issuer blip fails a request that a still-valid credential could have served.
-
-    THE BANDS ARE FRACTIONS OF THE TOKEN'S OWN LIFETIME, where botocore uses
-    fixed 15- and 10-minute timeouts. The issuer controls the lifetime, and a
-    token may have only seconds remaining when received. A fixed 15-minute
-    advisory margin would reissue a short token on every call, and a 10-minute
-    mandatory margin could never be satisfied. Fractions scale to the validity
-    the issuer returns, and the schedule starts at receipt time.
-
-    :meth:`invalidate` requests replacement after a possible credential refusal.
-    The stamped expiry does not reveal early withdrawal or distinguish it from
-    other causes of an outer transport refusal.
-    """
-
-    ADVISORY_FRACTION: Final[float] = 0.25
-    """Start replacing with this share of the lifetime left, whatever that lifetime is."""
-
-    MANDATORY_FRACTION: Final[float] = 0.10
-    """Below this share left, a failed reissue is the caller's failure rather than a survivable one."""
-
-    _JITTER_FRACTION: Final[float] = 0.05
-    """Spread across a fleet, so agents issued together do not renew together.
-
-    Taken from azure-core's refresh jitter, but drawn ONCE per token rather than
-    on every check: a deadline that moves each time it is read makes the same
-    question answerable two ways a millisecond apart.
-    """
-
-    def __init__(
-        self,
-        session: aiohttp.ClientSession,
-        endpoint: str,
-        api_token: str,
-    ) -> None:
-        self._session = session
-        self._endpoint = endpoint
-        self._api_token = api_token
-        self._held: _Held | None = None
-        self._issuing = asyncio.Lock()
-
-    def _schedule(self, token: PlatformToken, *, now: datetime) -> _Held:
-        """Place both deadlines inside this token's own lifetime."""
-        lifetime = token.valid_until - now
-        jitter = lifetime * self._JITTER_FRACTION * random.random()
-        return _Held(
-            token=token,
-            # Jitter moves the advisory instant LATER, into the band between the
-            # two fractions, so it can never cross `renew_by` and turn a
-            # survivable reissue into a mandatory one.
-            refresh_at=token.valid_until - lifetime * self.ADVISORY_FRACTION + jitter,
-            renew_by=token.valid_until - lifetime * self.MANDATORY_FRACTION,
-        )
-
-    async def get(self) -> PlatformToken:
-        """Return the held token or renew it according to local deadlines."""
-        held = self._held
-        now = _now()
-        if held is not None and now < held.refresh_at:
-            return held.token
-        # ALREADY BEING REPLACED, AND WHAT WE HOLD IS STILL COVER. Waiting on the
-        # lock here would make every concurrent request pay for one reissue, and
-        # botocore's non-blocking advisory acquire exists for the same reason.
-        if held is not None and now < held.renew_by and self._issuing.locked():
-            return held.token
-
-        async with self._issuing:
-            held = self._held
-            now = _now()
-            if held is not None and now < held.refresh_at:
-                return held.token
-            try:
-                issued = await issue(self._session, self._endpoint, self._api_token)
-                now = _now()
-                if issued.valid_until <= now:
-                    raise ValueError("Issued platform token has already expired")
-            except Exception:
-                # Issuance can outlast cover or race its invalidation.
-                if held is None or self._held is not held or _now() >= held.renew_by:
-                    raise
-                # Keep the held token after an advisory failure; the next call retries.
-                return held.token
-            self._held = self._schedule(issued, now=now)
-            return issued
-
-    def invalidate(self) -> None:
-        """Discard the held token so the next :meth:`get` issues a fresh one.
-
-        This drops only the provider's reusable reference; it does not establish
-        whether the issuer still holds the record. The transport owns keyed
-        clients separately and retains them while admitted responses use them.
-        """
-        self._held = None
+def derive_psk(key: X25519PrivateKey, issuer_public_key: bytes) -> bytes:
+    """X25519, then HKDF-SHA-256 (RFC 5869) without salt."""
+    shared = key.exchange(X25519PublicKey.from_public_bytes(issuer_public_key))
+    secret = HKDF(algorithm=SHA256(), length=32, salt=None, info=b"dualeai-platform-token/1").derive(shared)
+    return b"dualeai_" + secret.hex().encode()

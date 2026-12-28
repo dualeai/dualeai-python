@@ -1,4 +1,4 @@
-"""Auto-generated Pydantic models from the resolved schema compiler graph. Do not edit manually."""
+"""Auto-generated Pydantic models. Do not edit manually."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ CanonicalActor = TypeAliasType(
 Identity = TypeAliasType(
     "Identity",
     Annotated[
-        "CanonicalActor",
+        CanonicalActor,
         Field(
             title="Identity", description="Canonical identity of the user or Agent Identity that performed an action."
         ),

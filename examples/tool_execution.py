@@ -1,43 +1,28 @@
-"""Register and execute one customer-hosted Tool on the same SDK instance.
-
-Requires ``DUALEAI_TOKEN``, ``DUALEAI_AGENT_ID``, and access to a configured
-model. Run with ``python examples/tool_execution.py``. The Tool returns synthetic
-data and has no external side effect. CI does not execute this live example.
-"""
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["dualeai~=0.5.0", "pydantic~=2.12"]
+# ///
+"""Declares one Tool, and delegates a Task that calls it. Needs DUALEAI_TOKEN."""
 
 import asyncio
-import contextlib
 from datetime import timedelta
+from typing import Annotated
 
-from dualeai import DualeAISDK, ask, tool
+from pydantic import Field
+
+from dualeai import create_sdk
+
+sdk = create_sdk()
+
+
+@sdk.tool(description="Return the units available for one product.", timeout=timedelta(seconds=5))
+def lookup_stock(sku: Annotated[str, Field(description="Product code, such as sku-widget")]) -> dict[str, str | int]:
+    return {"sku": sku, "available": 12}
 
 
 async def main() -> None:
-    """Publish one Tool, open one Task stream, and print its final result."""
-    # Tool registration binds to a specific SDK, so construct that instance
-    # directly and start it only after every Tool has been registered.
-    sdk = DualeAISDK(auto_start=False)
-
-    @tool(
-        sdk=sdk,
-        description="Return the available quantity for a stock-keeping unit.",
-        timeout=timedelta(seconds=5),
-    )
-    async def lookup_stock(sku: str) -> dict[str, int | str]:
-        return {"sku": sku, "available": 12}
-
-    assert lookup_stock  # Registered through the decorator.
-
-    async with sdk:
-        await sdk.start()  # Publish the manifest and start heartbeats.
-        response = await ask(
-            "Use lookup_stock to report the available quantity for sku-widget.",
-            sdk=sdk,
-        )
-        print(f"Task: {response.task_id}")  # noqa: T201
-        print(f"Result: {await response.model()}")  # noqa: T201
+    task = await sdk.ask("Use lookup_stock to report the units available for sku-widget.")
+    print(await task.result())
 
 
-if __name__ == "__main__":
-    with contextlib.suppress(KeyboardInterrupt):
-        asyncio.run(main())
+asyncio.run(main())

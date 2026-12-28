@@ -1,230 +1,203 @@
-"""Compile one registered-tool callable contract for schema and execution."""
+"""The declaration of a function: what the model reads of it, and the check of what the model sends."""
 
-from __future__ import annotations
-
-import dataclasses
 import inspect
 import json
-import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
-from decimal import Decimal
-from typing import TypeVar, get_args, get_type_hints
+from datetime import timedelta
+from types import FunctionType, MethodType
+from typing import Annotated, Final, get_args, get_origin, get_type_hints
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, create_model
-from pydantic.fields import FieldInfo
+from annotated_types import Le
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, PydanticUserError, ValidationError, create_model
+from pydantic_core import to_json
 
-from dualeai.models.bridge import BridgeToolUseResponse
-from dualeai.models.tool import Parameters as ToolParameters
-from dualeai.tools._util import callable_name
+from dualeai._wire import place, property_names
+from dualeai.models.bridge import RegisteredTool
+from dualeai.result_schema import LARGEST_WHOLE_NUMBER, SchemaWriter, described
+from dualeai.tool_context import ToolContext
 
-
-def _contains_non_finite_number(value: object, seen: frozenset[int] = frozenset()) -> bool:
-    """Return whether a callable default contains NaN or infinity."""
-    if isinstance(value, float):
-        return not math.isfinite(value)
-    if isinstance(value, Decimal):
-        return not value.is_finite()
-
-    value_id = id(value)
-    if value_id in seen:
-        return False
-    next_seen = seen | {value_id}
-
-    if isinstance(value, BaseModel):
-        value = value.model_dump(mode="python")
-    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
-        value = dataclasses.asdict(value)
-
-    if isinstance(value, Mapping):
-        nested_values = value.values()
-    elif isinstance(value, list | tuple | set | frozenset):
-        nested_values = value
-    else:
-        nested_values = ()
-    return any(_contains_non_finite_number(item, next_seen) for item in nested_values)
-
-
-def _validate_callable_default(
-    *,
-    tool_name: str,
-    parameter_name: str,
-    annotation: object,
-    default: object,
-) -> None:
-    """Reject a default that violates its annotation or cannot be represented faithfully."""
-    try:
-        TypeAdapter(annotation).validate_python(default, strict=True)
-    except ValidationError as exc:
-        raise TypeError(
-            f"Tool parameter {parameter_name!r} on {tool_name} has a default that does not satisfy its annotation"
-        ) from exc
-    if _contains_non_finite_number(default):
-        raise TypeError(f"Tool parameter {parameter_name!r} on {tool_name} has a non-finite default")
-
-
-def _contains_unbound_typevar(annotation: object, seen: frozenset[int] = frozenset()) -> bool:
-    """Return whether an annotation contains an unresolved type variable."""
-    if isinstance(annotation, TypeVar):
-        return True
-    annotation_id = id(annotation)
-    if annotation_id in seen:
-        return False
-    next_seen = seen | {annotation_id}
-    parameters = getattr(annotation, "__parameters__", ())
-    if isinstance(parameters, tuple) and any(isinstance(parameter, TypeVar) for parameter in parameters):
-        return True
-    return any(_contains_unbound_typevar(argument, next_seen) for argument in get_args(annotation))
-
-
-def _wire_input_name(parameter_name: str, field: FieldInfo, tool_name: str) -> str:
-    """Return the one JSON property name accepted for a callable parameter."""
-    validation_alias = field.validation_alias
-    if isinstance(validation_alias, str):
-        return validation_alias
-    if validation_alias is not None:
-        raise TypeError(
-            f"Tool parameter {parameter_name!r} on {tool_name} uses an unsupported "
-            "multi-path validation alias; use one string alias."
-        )
-    if isinstance(field.alias, str):
-        return field.alias
-    return parameter_name
-
-
-@dataclass(frozen=True, slots=True)
-class _CompiledToolCallable:
-    """SDK-local schema and executable validator compiled from one signature."""
-
-    parameters: ToolParameters
-    _parameters_model: type[BaseModel]
-    _parameter_names: tuple[str, ...]
-    _aliases: Mapping[str, str]
-    # Derived once at compile time — the accepted wire names never change, so
-    # rebuilding this frozenset on every tool_kwargs call is wasted work.
-    _accepted_names: frozenset[str] = dataclasses.field(init=False)
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "_accepted_names", frozenset(self._aliases.values()))
-
-    def tool_kwargs(self, tool_use: BridgeToolUseResponse) -> dict[str, object]:
-        """Validate one wire tool input and retain typed Python values."""
-        unexpected_names = sorted(name for name in tool_use.input if name not in self._accepted_names)
-        if unexpected_names:
-            raise ValueError(f"Unexpected tool input parameter(s): {', '.join(unexpected_names)}")
-        try:
-            payload = json.dumps(tool_use.input, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-            validated = self._parameters_model.model_validate_json(payload, strict=True)
-        except ValidationError as exc:
-            # Top-level extra_forbidden cannot fire here: the pre-scan above
-            # already rejected every key outside the accepted alias set.
-            errors = exc.errors(include_url=False)
-            first_error = errors[0] if errors else {}
-            location = first_error.get("loc", ())
-            input_name = str(location[0]) if location else "<input>"
-            parameter_name = next(
-                (name for name, alias in self._aliases.items() if alias == input_name),
-                input_name,
-            )
-            if first_error.get("type") == "missing":
-                raise ValueError(f"Missing required tool input parameter: {parameter_name}") from exc
-            # Schema-side message only — the rejected value must not cross the
-            # wire back into model feedback or durable history.
-            first_message = str(first_error.get("msg", "invalid value"))
-            raise ValueError(f"Invalid value for tool input parameter {parameter_name!r}: {first_message}") from exc
-
-        supplied_fields = validated.model_fields_set
-        return {
-            parameter_name: getattr(validated, parameter_name)
-            for parameter_name in self._parameter_names
-            if parameter_name in supplied_fields
-        }
-
-
-def _compile_tool_callable(func: Callable[..., object]) -> _CompiledToolCallable:
-    """Compile the model-facing schema and invocation validator once."""
-    signature = inspect.signature(func)
-    type_hints = get_type_hints(func, include_extras=True)
-    tool_name = callable_name(func)
-
-    fields: dict[str, object] = {}
-    for parameter in signature.parameters.values():
-        if parameter.kind in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}:
-            raise TypeError(
-                f"Tool function {tool_name} cannot use *args or **kwargs — declare explicit "
-                "typed parameters, or a single Pydantic model."
-            )
-        if parameter.kind is inspect.Parameter.POSITIONAL_ONLY:
-            raise TypeError(
-                f"Tool function {tool_name} cannot use positional-only parameters — remove the "
-                "'/' marker; the model passes arguments by name."
-            )
-
-        annotation = type_hints.get(parameter.name, parameter.annotation)
-        if annotation is inspect.Parameter.empty:
-            raise TypeError(f"Tool parameter {parameter.name!r} on {tool_name} needs a type annotation")
-        if _contains_unbound_typevar(annotation):
-            raise TypeError(f"Tool parameter {parameter.name!r} on {tool_name} cannot use an unbound TypeVar")
-
-        if parameter.default is inspect.Parameter.empty:
-            default = ...
-        else:
-            default = parameter.default
-            _validate_callable_default(
-                tool_name=tool_name,
-                parameter_name=parameter.name,
-                annotation=annotation,
-                default=default,
-            )
-        fields[parameter.name] = (annotation, default)
-
-    reserved_names = sorted(name for name in fields if hasattr(BaseModel, name))
-    if reserved_names:
-        raise TypeError(
-            f"Tool {tool_name} parameter(s) {reserved_names} collide with a Pydantic model "
-            "attribute (e.g. model_config, model_fields) — rename them."
-        )
-
-    parameters_model = create_model(  # ty: ignore[no-matching-overload]
-        f"{tool_name}Parameters",
-        __config__=ConfigDict(
-            extra="forbid",
-            protected_namespaces=(),
-            validate_by_alias=True,
-            validate_by_name=False,
-        ),
-        **fields,
+_LONGEST: Final = timedelta(
+    seconds=min(
+        rule.le
+        for rule in RegisteredTool.model_fields["timeout_seconds"].metadata
+        if isinstance(rule, Le) and isinstance(rule.le, int | float)
     )
-    dropped = [name for name in fields if name not in parameters_model.model_fields]
-    if dropped:
+)
+"""The longest time limit that Duale AI accepts."""
+
+
+@dataclass(frozen=True)
+class HostedTool:
+    """One declared function."""
+
+    function: Callable[..., object]
+    timeout: timedelta
+    published: RegisteredTool
+    """What Duale AI and the model read of it."""
+    arguments: Callable[[Mapping[str, JsonValue], ToolContext], dict[str, object]]
+    """Check what the model sent, and give the arguments of the function. A `TypeError` names what is refused."""
+
+
+def compile_tool(function: object, *, name: str | None, description: str, timeout: timedelta) -> HostedTool:
+    """Check a declaration at once.
+
+    Its `TypeError` names every fault of the parameters and of `timeout`. Once these are right, it names every fault of
+    the name, the description and the schema.
+    """
+    if not isinstance(function, FunctionType | MethodType):
         raise TypeError(
-            f"Tool {tool_name} parameter(s) {dropped} were dropped when building the "
-            "parameter model (a leading underscore marks a name private to Pydantic) — "
-            "rename them without a leading underscore."
+            "sdk.tool(…) goes above a function written with def. For anything else, write one that calls it."
         )
+    faults: list[str] = []
+    seconds = _seconds_of(timeout, faults)
+    fields, sources = _inputs_of(function, faults)
+    if faults:
+        raise _refused(function, faults)
 
-    aliases = {name: _wire_input_name(name, field, tool_name) for name, field in parameters_model.model_fields.items()}
-    duplicate_aliases = sorted(
-        alias for alias in set(aliases.values()) if sum(value == alias for value in aliases.values()) > 1
-    )
-    if duplicate_aliases:
-        raise TypeError(f"Tool {tool_name} parameter aliases collide: {', '.join(duplicate_aliases)}")
-
-    generated_schema = parameters_model.model_json_schema(by_alias=True, mode="validation")
-    cleaned = {str(key): value for key, value in generated_schema.items()}
-    payload: dict[str, object] = {
-        "type": "object",
-        "properties": cleaned.get("properties", {}),
-        "required": cleaned.get("required", []),
-        "additionalProperties": False,
+    model = create_model("Inputs", __config__=ConfigDict(extra="forbid"), **fields)  # ty: ignore[no-matching-overload] -- types that exist only at run time
+    schema, _ = described(model, "the parameters")
+    parameters = {
+        word: schema[word] for word in ("type", "properties", "additionalProperties", "$defs") if word in schema
     }
-    definitions = cleaned.get("$defs")
-    if definitions is not None:
-        payload["$defs"] = definitions
+    tool = {
+        "name": function.__name__ if name is None else name,
+        "description": description,
+        "parameters": {**parameters, "required": schema.get("required", [])},
+    }
+    # Duale AI refuses a whole set of functions for one that is wrong, so the form of each is checked here.
+    try:
+        published = RegisteredTool.model_validate({"tool": tool, "timeout_seconds": seconds})
+    except ValidationError as error:
+        faults = [_fault(one["loc"], one["msg"]) for one in error.errors(include_url=False, include_input=False)]
+    else:
+        # Duale AI accepts such a name, then never offers the function to a model.
+        taken = published.tool.parameters.properties
+        faults = [f'"{one}" needs another name: "__" is reserved at the start.' for one in taken if one[:2] == "__"]
+    if faults:
+        raise _refused(function, list(dict.fromkeys(faults)))
 
-    return _CompiledToolCallable(
-        parameters=ToolParameters.model_validate(payload),
-        _parameters_model=parameters_model,
-        _parameter_names=tuple(signature.parameters),
-        _aliases=aliases,
-    )
+    names = property_names(schema)
+
+    def arguments(sent: Mapping[str, JsonValue], context: ToolContext) -> dict[str, object]:
+        checked = _checked(model, sent, taken, names)
+        return {name: context if field is None else getattr(checked, field) for name, field in sources.items()}
+
+    return HostedTool(function=function, timeout=timeout, published=published, arguments=arguments)
+
+
+def _refused(function: FunctionType | MethodType, faults: list[str]) -> TypeError:
+    listed = f" {faults[0]}" if len(faults) == 1 else "".join(f"\n- {fault}" for fault in faults)
+    return TypeError(f"{function.__name__}() cannot be offered:{listed}")
+
+
+def _fault(path: tuple[int | str, ...], message: str) -> str:
+    """Name the option of `sdk.tool()`, or the parameter, that Duale AI would refuse."""
+    if path[:2] != ("tool", "parameters"):
+        return f'"{path[1]}" is refused: {message}.'
+    # pydantic wrote this part: nothing else in it can be refused.
+    where = f'"{path[3]}"' if path[2:3] == ("properties",) else "a type of the parameters"
+    return f"{where} has a number that JSON cannot hold exactly, in its default for example."
+
+
+def _seconds_of(timeout: object, faults: list[str]) -> float:
+    if not isinstance(timeout, timedelta):
+        faults.append('"timeout" takes a duration, such as timedelta(seconds=5).')
+        return 0.0
+    if not timedelta(0) < timeout <= _LONGEST:
+        faults.append(f'"timeout" goes from above 0 to {_LONGEST.total_seconds():g} seconds.')
+    return timeout.total_seconds()
+
+
+def _inputs_of(
+    function: FunctionType | MethodType, faults: list[str]
+) -> tuple[dict[str, tuple[object, object]], dict[str, str | None]]:
+    """Give the fields that the model writes, and where each argument comes from: its field, or `None` for the SDK."""
+    fields: dict[str, tuple[object, object]] = {}
+    sources: dict[str, str | None] = {}
+    try:
+        types = get_type_hints(function, include_extras=True)
+    except NameError as error:
+        faults.append(f"it uses {error.name}, which exists only for the type checker: import it normally.")
+        return fields, sources
+    in_a_class = "." in function.__qualname__.rpartition("<locals>.")[2]
+    for index, parameter in enumerate(inspect.signature(function).parameters.values()):
+        name = parameter.name
+        if parameter.kind in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD):
+            faults.append(f'"{str(parameter).partition(":")[0]}" takes inputs without a name: write each parameter.')
+        elif parameter.kind is parameter.POSITIONAL_ONLY:
+            faults.append(f'"{name}" cannot be given by its name: take the "/" out of the parameters.')
+        elif name not in types and index == 0 and in_a_class:
+            faults.append(
+                "it belongs to an object: declare it once the object exists, with "
+                f"sdk.tool(…)(the_object.{function.__name__})."
+            )
+        elif name not in types:
+            faults.append(f'"{name}" needs a type.')
+        elif _asks_context(types[name]):
+            sources[name] = None
+        elif (reason := _unwritable(types[name])) is not None:
+            faults.append(f'"{name}" is a {_name_of(types[name])}, which the model cannot write. {reason}')
+        else:
+            # Under a neutral name: pydantic keeps some for itself, such as `copy` or one that starts with "_".
+            sources[name] = f"input_{index}"
+            default = ... if parameter.default is parameter.empty else parameter.default
+            fields[f"input_{index}"] = (_named(types[name], name), default)
+    return fields, sources
+
+
+def _named(annotation: object, name: str) -> object:
+    """Give the field of a parameter its name. A name that the program chose, with `Field(alias=…)`, comes after it."""
+    kind, *notes = get_args(annotation) if get_origin(annotation) is Annotated else (annotation,)
+    return Annotated[(kind, Field(alias=name), *notes)]  # ty: ignore[invalid-type-form] -- read from the signature
+
+
+def _asks_context(annotation: object) -> bool:
+    """`ToolContext`, or `ToolContext | None`. The SDK fills it, and the model never sees it."""
+    return annotation is ToolContext or ToolContext in get_args(annotation)
+
+
+def _unwritable(annotation: object) -> str | None:
+    """Say what to write in place of a type that JSON cannot hold."""
+    try:
+        # In a model, where the parameter can have a `Field()`.
+        model = create_model("Input", value=(annotation, ...))  # ty: ignore[invalid-type-form] -- read from the signature
+        model.model_json_schema(schema_generator=SchemaWriter)
+    except PydanticUserError as error:
+        if error.code == "typed-dict-version":
+            return "On Python 3.11, take TypedDict from typing_extensions."
+        return (
+            "Take a text, a number, a list, a dataclass or a model of pydantic, or read it outside of the parameters."
+        )
+    return None
+
+
+def _name_of(annotation: object) -> str:
+    return annotation.__name__ if isinstance(annotation, type) else str(annotation)
+
+
+def _whole(value: JsonValue) -> JsonValue:
+    """Write 5.0 as 5. JSON Schema says that both are whole numbers, and a model writes either."""
+    if isinstance(value, float) and value.is_integer() and abs(value) <= LARGEST_WHOLE_NUMBER:
+        return int(value)
+    if isinstance(value, list):
+        return [_whole(part) for part in value]
+    if isinstance(value, dict):
+        return {name: _whole(part) for name, part in value.items()}
+    return value
+
+
+def _checked(
+    model: type[BaseModel], sent: Mapping[str, JsonValue], taken: Collection[str], names: frozenset[str]
+) -> BaseModel:
+    """Check what the model sent. Its error names the place, and never quotes the value."""
+    unknown = [json.dumps(name) for name in sent if name not in taken]
+    if unknown:
+        raise TypeError(f"Unknown input: {', '.join(unknown)}. This function takes: {', '.join(taken) or 'nothing'}")
+    try:
+        # From JSON, where a text can be a date. Strict: the text "5" is no number.
+        return model.model_validate_json(to_json(_whole(dict(sent))), strict=True)
+    except ValidationError as error:
+        paths = [one["loc"] for one in error.errors(include_url=False, include_context=False, include_input=False)]
+    places = dict.fromkeys(place("", path, names).removeprefix(".") or "the input as a whole" for path in paths)
+    raise TypeError(f"Refused input: {', '.join(places)}")
