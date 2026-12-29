@@ -792,6 +792,8 @@ async def test_an_answer_that_nobody_takes_in_time_is_given_up_and_told_once(
         await desk.serve()
         desk.task.call("lookup", {})
         await until(lambda: [one for one in desk.problems() if one.levelno == logging.ERROR])
+        # TODO: flaky. An answer already on its way when the send is given up reaches the platform after this count;
+        # count once the platform has handled every open request.
         left = len(desk.instead)
         await desk.end()
         assert len(desk.instead) == left
