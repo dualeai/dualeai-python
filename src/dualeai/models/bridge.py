@@ -127,7 +127,7 @@ Bridge = TypeAliasType(
         _PortableJsonValue,
         Field(
             title="Bridge",
-            description="Public HTTP and SSE contracts for creating and continuing Tasks, submitting Tool Results, and managing SDK Tools for an Agent Identity. SDK Tools are Tools that your application runs.",
+            description="Public HTTP and SSE contracts for creating and continuing Tasks, submitting Tool Results, and managing SDK Tools for an Agent Identity. SDK Tools are your own functions, which an SDK Tool Host runs.",
         ),
     ],
 )
