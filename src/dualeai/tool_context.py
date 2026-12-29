@@ -31,5 +31,5 @@ class ToolContext:
 
 
 def end_within(context: ToolContext, delay: timedelta) -> None:
-    """Bring the end of a call forward: the program closes."""
+    """Bring the end of a call forward: the SDK closes."""
     context._ends_at = min(context._ends_at, time.monotonic() + delay.total_seconds())  # noqa: SLF001 -- a public setter would be offered to every function

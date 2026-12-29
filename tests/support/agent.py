@@ -1,4 +1,4 @@
-"""An Agent on the platform of a test: it does its work once for each Task that the program delegates."""
+"""An Agent on the platform of a test: it does its work once for each Task that the SDK delegates."""
 
 import asyncio
 import re
@@ -30,7 +30,7 @@ class PlayedAgent:
         raise NotImplementedError
 
     async def call(self, task: LiveTask, name: str, inputs: Mapping[str, object]) -> JsonValue:
-        """Call a function of the program, and give what the model reads."""
+        """Call a declared function, and give what the model reads."""
         call_id = f"call-{len(self._answers)}"
         answer = self._answers[call_id] = asyncio.get_running_loop().create_future()
         # The time limit of the declaration ends the function first, however busy this computer is.
@@ -59,7 +59,7 @@ class PlayedAgent:
         try:
             await self.play(task, body)
         except BaseException:
-            # The program must not wait for an Agent that is wrong.
+            # Nobody must wait for an Agent that is wrong.
             task.send({"type": "task.error", "data": problem(500, "INTERNAL_ERROR", "This Task failed.")})
             raise
 

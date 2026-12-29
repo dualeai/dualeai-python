@@ -321,7 +321,7 @@ def test_two_objects_or_two_functions_made_by_another_never_replace_each_other(s
 
 
 @pytest.mark.parametrize(
-    "program",
+    "script",
     [
         """
 for shop in ("Paris", "Lyon"):
@@ -338,9 +338,9 @@ def stock_of_lyon() -> str: ...
 """,
     ],
 )
-def test_a_file_that_gives_one_name_to_two_functions_is_refused(sdk: DualeAISDK, program: str) -> None:
+def test_a_file_that_gives_one_name_to_two_functions_is_refused(sdk: DualeAISDK, script: str) -> None:
     with pytest.raises(TypeError, match='"stock" is declared twice'):
-        exec(program, {"__name__": "__main__", "sdk": sdk, "timedelta": timedelta})
+        exec(script, {"__name__": "__main__", "sdk": sdk, "timedelta": timedelta})
 
 
 async def test_a_function_written_again_in_a_notebook_replaces_the_one_before(

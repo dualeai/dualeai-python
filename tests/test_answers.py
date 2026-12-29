@@ -30,7 +30,7 @@ async def sdk(platform: Platform) -> AsyncIterator[DualeAISDK]:
 
 
 Read: TypeAlias = Callable[[DualeAISDK], Awaitable[object]]
-# What a program reads, where Duale AI answers, and what the error calls that answer.
+# What the SDK reads, where Duale AI answers, and what the error calls that answer.
 READS: list[tuple[Read, str, str | re.Pattern[str], str]] = [
     (lambda sdk: sdk.libraries.create("contracts"), "POST", ROOT, "a Library"),
     (lambda sdk: sdk.libraries.list(), "GET", ANY, "the Libraries"),

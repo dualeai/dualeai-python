@@ -1,4 +1,4 @@
-"""The Python SDK of Duale AI: delegate Tasks to your Agents, and give them functions of your program."""
+"""The Python SDK of Duale AI: delegate Tasks to your Agents, and give them your own functions."""
 
 from dualeai.exceptions import (
     BusinessError,

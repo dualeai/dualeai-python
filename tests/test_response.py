@@ -64,7 +64,7 @@ async def test_a_text_comes_back_as_it_was_written_as_many_times_as_it_is_read(
     task = await sdk.ask("Say hello.", task_id=TASK)
     assert await task.result() == "Hello."
     assert await task.result() == "Hello."
-    # Another program, or the same one after a restart.
+    # Another process, or the same one after a restart.
     assert await sdk.open_task(TASK).result() == "Hello."
 
 

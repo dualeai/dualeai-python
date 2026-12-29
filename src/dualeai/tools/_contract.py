@@ -147,7 +147,7 @@ def _inputs_of(
 
 
 def _named(annotation: object, name: str) -> object:
-    """Give the field of a parameter its name. A name that the program chose, with `Field(alias=…)`, comes after it."""
+    """Give the field of a parameter its name. A name that you chose, with `Field(alias=…)`, comes after it."""
     kind, *notes = get_args(annotation) if get_origin(annotation) is Annotated else (annotation,)
     return Annotated[(kind, Field(alias=name), *notes)]  # ty: ignore[invalid-type-form] -- read from the signature
 

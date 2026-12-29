@@ -1,4 +1,4 @@
-"""What a program prints, logs or sends to a crash reporter never holds a secret, nor the words of its Tasks.
+"""What is printed, logged or sent to a crash reporter never holds a secret, nor the words of a Task.
 
 Each run goes through a proxy with a password, at the level DEBUG, and ends in another way.
 """
@@ -24,7 +24,7 @@ from tests.support.shared import QUICK, sdk_on
 TASK = "order-1042"
 PASSWORD = "pass-1137"
 
-# The words of the program and of its Task
+# The words of the Task and of its function
 OBJECTIVE = "objective-2248"
 INPUT = "input-3359"
 RETURNED = "returned-4461"
@@ -36,7 +36,7 @@ WORDS = (OBJECTIVE, INPUT, RETURNED, ANSWER, CONTENT, DESCRIPTION)
 
 @dataclass
 class World:
-    """One program and what surrounds it."""
+    """One client and what surrounds it."""
 
     sdk: DualeAISDK
     platform: Platform
@@ -53,7 +53,7 @@ class World:
 
 
 class StockError(Exception):
-    """An error of the program itself."""
+    """An error of the declared function."""
 
 
 class Order(BaseModel):
@@ -260,7 +260,7 @@ async def test_whatever_happens_no_secret_and_no_word_of_the_task_is_shown(
     for secret in (*world.platform.every_secret, PASSWORD, "X-Amz-Signature"):
         assert secret not in everywhere
 
-    # Two places alone hold these words. The error of the program's own function stands whole in the program's log.
+    # Two places alone hold these words. The error of the declared function stands whole in the log.
     allowed = {INPUT} if way is function_that_raises else set()
     shown = f"{log}\n{printed(error)}"
     assert {word for word in WORDS if word in shown} == allowed

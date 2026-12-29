@@ -1,1 +1,1 @@
-"""The functions of the program that a Task can call."""
+"""The declared functions, which a Task can call."""

@@ -1,4 +1,4 @@
-"""What a program can import from `dualeai`, and what the import does."""
+"""What `dualeai` exports, and what its import does."""
 
 import inspect
 import logging
@@ -17,7 +17,7 @@ PUBLIC = {name: getattr(dualeai, name) for name in dualeai.__all__}
 
 
 def callables() -> Iterator[tuple[str, Callable[..., object]]]:
-    """Every function that a program can call: the public ones, and the methods of the public classes."""
+    """Every function that a customer can call: the public ones, and the methods of the public classes."""
     for name, value in PUBLIC.items():
         if isinstance(value, FunctionType):
             yield name, value
@@ -52,8 +52,8 @@ def test_every_error_and_every_public_type_can_be_imported_from_dualeai() -> Non
     assert errors | set(types.__all__) <= set(dualeai.__all__)
 
 
-def test_the_import_and_a_new_client_print_nothing_and_leave_the_log_to_the_program() -> None:
-    program = """
+def test_the_import_and_a_new_client_print_nothing_and_leave_the_log_as_it_is() -> None:
+    script = """
 import logging
 import dualeai, dualeai.testing
 
@@ -61,7 +61,7 @@ dualeai.create_sdk()
 print([(one.name, one.level, one.handlers) for one in (logging.getLogger(), logging.getLogger("dualeai"))])
 logging.getLogger("dualeai").warning("Seen without any set-up.")
 """
-    command = [sys.executable, "-I", "-W", "error", "-c", program]
+    command = [sys.executable, "-I", "-W", "error", "-c", script]
     ended = subprocess.run(command, capture_output=True, text=True, timeout=20, check=True)
     assert ended.stdout == f"[('root', {logging.WARNING}, []), ('dualeai', {logging.NOTSET}, [])]\n"
     assert ended.stderr == "Seen without any set-up.\n"

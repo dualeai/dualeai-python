@@ -112,7 +112,7 @@ async def test_a_refused_offer_gives_its_reason_to_every_caller_and_the_next_cal
         assert len(offers(platform)) == 2
 
 
-async def test_only_duale_ai_says_that_a_program_declares_too_many_functions(platform: Platform) -> None:
+async def test_only_duale_ai_says_that_there_are_too_many_functions(platform: Platform) -> None:
     refusal = Reply(422, problem(422, "TOO_MANY_TOOLS", "The Tool set declares more Tools than one can publish."))
     async with offering(platform, first=[refusal]) as sdk:
         # One more than the schema of the offer takes.

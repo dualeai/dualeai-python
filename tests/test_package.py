@@ -1,4 +1,4 @@
-"""A program in a process of its own, as a customer runs it."""
+"""The SDK in a process of its own, as a customer runs it."""
 
 import asyncio
 import os
@@ -9,7 +9,7 @@ from textwrap import dedent
 from tests.support.live_task import TASKS, LiveTask, until
 from tests.support.platform import Platform, Received, Reply
 
-PROGRAM = """
+SCRIPT = """
 import asyncio
 from dataclasses import dataclass
 from datetime import timedelta
@@ -52,9 +52,9 @@ async def test_an_installed_package_delegates_a_task_and_answers_its_call(platfo
 
     platform.on("http-bridge", "POST", TASKS, take)
     platform.on("http-bridge", "POST", "/v1/hpke/agent/registration", lambda _: Reply(202))
-    # Counted from here, before the program has started.
+    # Counted from here, before the process has started.
     task.call("count_units", {"sku": "chair"})
-    command = [sys.executable, "-I", "-W", "error", "-c", dedent(PROGRAM)]
+    command = [sys.executable, "-I", "-W", "error", "-c", dedent(SCRIPT)]
     env = {**os.environ, "DUALEAI_ENDPOINT": platform.endpoint, "DUALEAI_TOKEN": platform.token}
     running = asyncio.create_task(
         asyncio.to_thread(subprocess.run, command, env=env, capture_output=True, text=True, timeout=20, check=False)

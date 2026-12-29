@@ -41,12 +41,12 @@ class Timing:
     """Duale AI forgets the Tools 240 seconds after the last offer. They are offered again once this has passed, which
     leaves time for another try."""
     close: timedelta
-    """For the functions that still run when `close()` is called. Kubernetes ends a program after 30 seconds."""
+    """For the functions that still run when `close()` is called. Kubernetes ends a process after 30 seconds."""
     last_answer: timedelta
     """For an answer that starts to travel at the time limit, and for those that `close()` gives in place of a
     function."""
     held: timedelta
-    """An `async def` function that runs this long without an `await` holds the whole program: a warning names it."""
+    """An `async def` function that runs this long without an `await` holds the whole event loop: a warning names it."""
 
 
 TIMING: Final = Timing(
@@ -66,7 +66,7 @@ TIMING: Final = Timing(
 
 
 _LAST_WORDS: Final = timedelta(seconds=5)
-"""For background work that ends. A function of the program can refuse to."""
+"""For background work that ends. A declared function can refuse to."""
 
 
 _PARTS_AT_ONCE: Final = 6
@@ -92,10 +92,10 @@ class Limit:
 
 @dataclass
 class Serving:
-    """The functions of the program that serve Tasks in one event loop."""
+    """The declared functions, as they serve Tasks in one event loop."""
 
     stopped: asyncio.Future[None]
-    """Done when the program closes and the functions had their time."""
+    """Done when the SDK closes and the functions had their time."""
     readers: set[asyncio.Task[None]] = field(default_factory=set)
     """One for each Task."""
     calls: dict[asyncio.Task[None], ToolContext] = field(default_factory=dict)
@@ -126,7 +126,7 @@ class Context:
         """Start background work. `name` shows in the tools of Python, such as a debugger.
 
         `variables` is an empty context for the work of the SDK itself, and a copy of the caller's for what serves a
-        Task: the functions of the program see the `ContextVar` that was set before `ask()`.
+        Task: the declared functions see the `ContextVar` that was set before `ask()`.
         """
         task = self.loop.create_task(work, name=f"dualeai: {name}", context=variables)
         # asyncio keeps only a weak reference to a task.
@@ -222,7 +222,7 @@ class Contexts:
         return context
 
     async def _until_loop_ends(self, loop: asyncio.AbstractEventLoop, context: Context) -> AsyncGenerator[None, None]:
-        """Close a context that the program forgot: `asyncio.run()` ends every open generator before its loop."""
+        """Close a context that nobody closed: `asyncio.run()` ends every open generator before its loop."""
         try:
             yield
         finally:
@@ -237,7 +237,7 @@ class Contexts:
         """Close the context of the running loop, and end the calls that wait in the others."""
         own = self._open.pop(asyncio.get_running_loop(), None)
         for loop, (context, _) in list(self._open.items()):
-            # That loop closes its own connections when it ends. One that a program closed by hand waits for nothing.
+            # That loop closes its own connections when it ends. One that was closed by hand waits for nothing.
             with suppress(RuntimeError):
                 loop.call_soon_threadsafe(context.end_waits)
         if own is not None:

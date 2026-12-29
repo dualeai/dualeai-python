@@ -38,7 +38,7 @@ async def test_one_client_works_in_one_event_loop_after_the_other_and_leaves_no_
     assert [loop() for loop in loops] == [None] * 3
 
 
-async def test_a_function_that_still_runs_ends_with_an_event_loop_that_the_program_ends_by_hand(
+async def test_a_function_that_still_runs_ends_with_an_event_loop_that_is_ended_by_hand(
     platform: Platform,
 ) -> None:
     LiveTask(platform, TASK).call("lookup", {})
@@ -59,7 +59,7 @@ async def test_a_function_that_still_runs_ends_with_an_event_loop_that_the_progr
         await sdk.ask("Work.", task_id=TASK)
         await until(lambda: said)
 
-    def program() -> list[str]:
+    def end_by_hand() -> list[str]:
         # The steps of `asyncio.run()`, but for the one that cancels every task.
         loop = asyncio.new_event_loop()
         loop.run_until_complete(serve())
@@ -67,22 +67,22 @@ async def test_a_function_that_still_runs_ends_with_an_event_loop_that_the_progr
         loop.close()
         return list(said)
 
-    assert await asyncio.to_thread(program) == ["started", "ended"]
-    # Python names the tasks that this program left: here, and not in the log of a later test.
+    assert await asyncio.to_thread(end_by_hand) == ["started", "ended"]
+    # Python names the tasks that stayed in that loop: here, and not in the log of a later test.
     gc.collect()
 
 
 def in_a_loop_closed_by_hand(work: Coroutine[object, object, str]) -> str:
-    """What an old program does: `asyncio.run()` would call `shutdown_asyncgens()`."""
+    """What old code does: `asyncio.run()` would call `shutdown_asyncgens()`."""
     loop = asyncio.new_event_loop()
     text = loop.run_until_complete(work)
     loop.close()
     return text
 
 
-# What the program left behind in that loop.
+# What stayed in that loop.
 @pytest.mark.filterwarnings("ignore:coroutine method 'aclose' of .* was never awaited:RuntimeWarning")
-async def test_a_client_closes_although_a_program_closed_an_event_loop_by_hand(platform: Platform) -> None:
+async def test_a_client_closes_although_an_event_loop_was_closed_by_hand(platform: Platform) -> None:
     LiveTask(platform, TASK).complete("Hello.")
     sdk = sdk_on(platform)
     assert await asyncio.to_thread(in_a_loop_closed_by_hand, sdk.open_task(TASK).result()) == "Hello."
@@ -142,7 +142,7 @@ async def test_close_ends_the_work_for_the_functions_in_the_other_event_loops_to
 
 async def test_a_client_made_at_the_top_of_a_file_works_after_a_fork(platform: Platform) -> None:
     LiveTask(platform, TASK).complete("Hello.")
-    program = dedent(
+    script = dedent(
         """
         import asyncio, os, sys
         from dualeai import create_sdk
@@ -159,7 +159,7 @@ async def test_a_client_made_at_the_top_of_a_file_works_after_a_fork(platform: P
             sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
         """
     )
-    command = [sys.executable, "-W", "error", "-c", program, platform.endpoint, platform.token]
+    command = [sys.executable, "-W", "error", "-c", script, platform.endpoint, platform.token]
     ended = await asyncio.to_thread(subprocess.run, command, capture_output=True, text=True, timeout=20, check=False)
     assert (ended.stdout, ended.stderr, ended.returncode) == ("Hello.\n" * 3, "", 0)
 
@@ -226,7 +226,7 @@ async def test_close_first_lets_the_functions_answer_then_ends_the_readings(plat
     live.call("lookup", {})
     await runs.wait()
     closing = asyncio.create_task(sdk.close())
-    # The reading of the functions ends first, and the one of the program goes on while a function runs.
+    # The reading for the functions ends first, and the one of `result()` goes on while a function runs.
     await until(lambda: live.readers == 1)
     with pytest.raises(DualeAIConnectionError, match="closed"):
         await sdk.ask("More.")
