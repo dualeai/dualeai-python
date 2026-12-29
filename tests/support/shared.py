@@ -19,7 +19,9 @@ def sdk_on(platform: Platform, timing: Timing = QUICK) -> DualeAISDK:
     Only a limit that the test expects to reach is short. One that it must not reach leaves room for a slow computer: no
     test here checks a speed.
     """
-    return connected_sdk(token=platform.token, agent_id=..., endpoint=platform.endpoint, timing=timing)
+    return connected_sdk(
+        token=platform.token, agent_id=..., endpoint=platform.endpoint, trusted_roots_file=..., timing=timing
+    )
 
 
 def event(number: int, data: dict[str, object]) -> str:

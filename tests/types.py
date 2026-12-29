@@ -116,6 +116,10 @@ async def every_option(sdk: DualeAISDK, word: ResultWord, given: FileInput) -> N
     assert_type(await sdk.libraries.upload("library-1042", files), tuple[LibraryDocumentReceipt, ...])
 
 
+def a_client_of_an_installation_of_your_own() -> DualeAISDK:
+    return create_sdk(endpoint="https://duale.example.com", trusted_roots_file=Path("roots.public.pem"))
+
+
 def a_task_seen_by_a_function(task: AgentResponse[Decision]) -> AgentResponse[BaseModel]:
     """Give a Task whose result is more precise than what is asked for."""
     return task

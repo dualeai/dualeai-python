@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from pydantic import SecretBytes, SecretStr
 
-from dualeai._failures import answer_error, outer_failure, problem_of, silent, unreachable
+from dualeai._failures import answer_error, outer_failure, problem_of, silent, system_word, unreachable
 from dualeai._wire import read_wire_model
 from dualeai.events.http_transport import USER_AGENT, http_session
 from dualeai.exceptions import DualeAIError
@@ -200,7 +200,7 @@ async def _issue(endpoint: str, token: SecretStr) -> _Held:
     except aiohttp.ClientHttpProxyError as error:
         failure = outer_failure(error.status, None)
     except (aiohttp.ClientError, OSError) as error:
-        failure = unreachable(error)
+        failure = unreachable(system_word(error))
     else:
         if status != HTTPStatus.CREATED:
             problem = problem_of(data)

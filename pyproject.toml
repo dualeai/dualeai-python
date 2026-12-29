@@ -33,9 +33,8 @@ dependencies = [
     "cryptography>=48.0.1",  # X25519 and HKDF; no upper bound: the project that installs the SDK picks the release
     # From 49 on, cryptography publishes no wheel for Intel Macs, so an install there would build it from source.
     "cryptography<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",
-    # TODO: `asyncio.timeout()` ends no wait while every thread of `asyncio.to_thread()` is busy: a cancelled call of
-    # hpke-http waits for its encryption, even one that has not begun. Repair it there, then raise the version of hpke-http.
-    "hpke-http[aiohttp]~=4.0",  # The version of the encryption that Duale AI speaks
+    # An earlier one runs an encryption step that a cancel came before.
+    "hpke-http[aiohttp]~=5.1,>=5.1.1",  # The version of the encryption that Duale AI speaks
     # Generated optional-but-non-null fields use Field(exclude_if=...), added in 2.12.
     "pydantic~=2.12",
     "typing-extensions~=4.14",  # TypeForm, and TypeVar with a default
@@ -79,7 +78,9 @@ where = ["src"]
 include = ["dualeai*"]
 
 [tool.setuptools.package-data]
-dualeai = ["py.typed"]
+# NOTE: nothing enforces that the wheel holds resources/trusted_roots.pem. Without it, a client on Duale AI's own roots
+# refuses its first call.
+dualeai = ["py.typed", "resources/*.pem"]
 
 
 [[tool.ty.overrides]]

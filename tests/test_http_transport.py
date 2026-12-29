@@ -5,15 +5,16 @@ import gc
 import re
 import traceback
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from importlib.metadata import version
 
 import pytest
 import trustme
-from pydantic import SecretStr
 
 from dualeai._platform_token import CREDENTIAL_TIMING, Credentials
+from dualeai.config import Settings
 from dualeai.events.http_transport import HttpTransport
 from dualeai.events.transport import Method, OutgoingRequest, Transport
 from dualeai.exceptions import (
@@ -24,6 +25,7 @@ from dualeai.exceptions import (
     DualeAIError,
 )
 from tests.support.certificate import server_context
+from tests.support.libraries import ROOT as LIBRARIES
 from tests.support.live_task import TASKS, until
 from tests.support.platform import (
     BRIDGE,
@@ -40,6 +42,8 @@ from tests.support.platform import (
     running_platform,
 )
 from tests.support.proxy import running_proxy
+from tests.support.roots import record_of, signed_key
+from tests.support.shared import QUICK, sdk_on
 
 MEBIBYTE = 1024 * 1024
 
@@ -52,7 +56,10 @@ async def transport(platform: Platform) -> AsyncIterator[Transport]:
 
 
 def open_transport(endpoint: str, token: str) -> HttpTransport:
-    return HttpTransport(endpoint, Credentials(endpoint, SecretStr(token), CREDENTIAL_TIMING), None)
+    """A transport that trusts the roots of the environment, as a client does."""
+    config = Settings(token=token, agent_id=..., endpoint=endpoint, trusted_roots_file=...).read()
+    credentials = Credentials(config.endpoint, config.token, CREDENTIAL_TIMING)
+    return HttpTransport(config.endpoint, credentials, config.agent_id, config.roots)
 
 
 async def send(to: Transport, path: str, *, method: Method = "GET", body: bytes | None = None) -> tuple[int, bytes]:
@@ -346,6 +353,66 @@ async def test_a_gateway_that_refuses_the_request_of_the_key_blames_no_clock(
     error = await failure_of(transport)
     assert f"before Duale AI could read it (HTTP {status})" in str(error)
     assert not error.retryable
+
+
+def answer_the_key_with(platform: Platform, record: bytes) -> None:
+    """Give this record in place of the key of each service, as an installation or a cache on the way would."""
+    given = OuterReply(200, record, {"Content-Type": "application/octet-stream"})
+    platform.intercept(lambda one: given if one.method == "GET" and one.path.endswith("/v1/hpke") else None)
+
+
+TWO_TRIES = replace(QUICK, attempts=2)
+LIBRARIES_KEY = "/libraries/v1/hpke"
+
+
+async def test_a_key_of_an_earlier_version_asks_to_upgrade_the_installation_or_the_sdk_and_ends_the_call(
+    platform: Platform,
+) -> None:
+    # A record of the version before, which the earlier releases of the SDK read.
+    answer_the_key_with(platform, b"HHKD\x02\x03key" + bytes(32) + (887).to_bytes(4, "big"))
+    async with sdk_on(platform, TWO_TRIES) as sdk:
+        with pytest.raises(DualeAIError) as caught:
+            await sdk.libraries.list()
+    assert (type(caught.value), caught.value.retryable) == (ConfigurationError, False)
+    assert str(caught.value) == (
+        f"The key of the service at {platform.endpoint} has a version or a kind that this release of the SDK cannot "
+        "read. If the installation at this address runs an earlier version of Duale AI, its administrator must "
+        "upgrade it. Otherwise, install the latest release of the SDK. A cache on the way, such as a proxy, can also "
+        "give an old key: check it."
+    )
+    assert platform.outer_count("GET", LIBRARIES_KEY) == 1
+
+
+async def test_a_key_past_its_end_date_asks_to_check_the_clock_and_passes_once_the_key_is_new(
+    platform: Platform,
+) -> None:
+    answer_the_key_with(platform, record_of(signed_key(ends_at=1_000_000_000)))
+    platform.on("libraries", "GET", LIBRARIES, lambda _: Reply(200, {"libraries": []}))
+    async with sdk_on(platform, TWO_TRIES) as sdk:
+        with pytest.raises(DualeAIError) as caught:
+            await sdk.libraries.list()
+        # Each try asked for the key again.
+        assert platform.outer_count("GET", LIBRARIES_KEY) == TWO_TRIES.attempts
+        platform.intercept(lambda _: None)
+        assert await sdk.libraries.list() == ()
+    assert (type(caught.value), caught.value.retryable) == (DualeAIConnectionError, True)
+    assert str(caught.value) == (
+        f"The key of the service at {platform.endpoint} is past its end date, by the clock of this computer. Check "
+        "that clock. Otherwise, the administrator of the installation at this address must give the service a new key."
+    )
+
+
+async def test_a_key_that_the_encryption_cannot_read_is_named_by_its_word_and_tried_again(platform: Platform) -> None:
+    answer_the_key_with(platform, b"garbage")
+    async with sdk_on(platform, TWO_TRIES) as sdk:
+        with pytest.raises(DualeAIError) as caught:
+            await sdk.libraries.list()
+    assert (type(caught.value), caught.value.retryable) == (DualeAIConnectionError, True)
+    assert str(caught.value) == (
+        'Duale AI could not be reached (discovery_response). Check the network, "endpoint", and any proxy or firewall '
+        "on the way."
+    )
+    assert platform.outer_count("GET", LIBRARIES_KEY) == TWO_TRIES.attempts
 
 
 @pytest.mark.parametrize("content", [b"", b"altered" * 40])

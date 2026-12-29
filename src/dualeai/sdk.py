@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta
+from os import PathLike
 from types import EllipsisType, TracebackType
 from typing import Literal, Never, Self, overload
 
@@ -198,8 +199,9 @@ def create_sdk(
     token: str | EllipsisType | None = ...,
     agent_id: str | EllipsisType | None = ...,
     endpoint: str | EllipsisType = ...,
+    trusted_roots_file: str | PathLike[str] | EllipsisType = ...,
 ) -> DualeAISDK:
-    """Make a client. Opens nothing: the first call reads the environment and connects. A wrong option raises here.
+    """Make a client, without connecting: the first call reads the environment and connects. A wrong option raises here.
 
     One client serves your whole process, in each event loop and thread: make it once, at the top of a module.
 
@@ -213,8 +215,14 @@ def create_sdk(
             is refused as for `token`.
         endpoint: The https address, without a path, that your administrator gives you. Default: `DUALEAI_ENDPOINT`,
             then Duale AI's own address.
+        trusted_roots_file: For an installation of your own, the file of its root public keys, which its administrator
+            gives you. The SDK reads it here, then uses the key of a service only when one of them signed it, in place
+            of the roots of Duale AI. It needs `endpoint` or `DUALEAI_ENDPOINT`. Default:
+            `DUALEAI_TRUSTED_ROOTS_FILE`, then the roots of Duale AI, which come with the SDK.
     """
-    return connected_sdk(token=token, agent_id=agent_id, endpoint=endpoint, timing=TIMING)
+    return connected_sdk(
+        token=token, agent_id=agent_id, endpoint=endpoint, trusted_roots_file=trusted_roots_file, timing=TIMING
+    )
 
 
 def connected_sdk(
@@ -222,14 +230,15 @@ def connected_sdk(
     token: str | EllipsisType | None,
     agent_id: str | EllipsisType | None,
     endpoint: str | EllipsisType,
+    trusted_roots_file: str | PathLike[str] | EllipsisType,
     timing: Timing,
 ) -> DualeAISDK:
     """Do `create_sdk()` with the waits of `timing`, so that a test waits less than a real call. Not exported."""
-    settings = Settings(token=token, agent_id=agent_id, endpoint=endpoint)
+    settings = Settings(token=token, agent_id=agent_id, endpoint=endpoint, trusted_roots_file=trusted_roots_file)
 
     def connect() -> HttpTransport:
         config = settings.read()
         credentials = Credentials(config.endpoint, config.token, CREDENTIAL_TIMING)
-        return HttpTransport(config.endpoint, credentials, config.agent_id)
+        return HttpTransport(config.endpoint, credentials, config.agent_id, config.roots)
 
     return DualeAISDK(Contexts(connect, timing))

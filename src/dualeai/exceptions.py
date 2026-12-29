@@ -60,7 +60,7 @@ class DualeAIConnectionError(DualeAIError):
 
 
 class ConfigurationError(DualeAIError):
-    """A setting is missing or refused."""
+    """A setting is missing or refused, or the SDK cannot trust or read the key of the endpoint."""
 
 
 class TaskFailedError(DualeAIError):

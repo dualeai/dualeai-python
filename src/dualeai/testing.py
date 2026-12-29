@@ -8,6 +8,7 @@ import asyncio
 import errno
 import inspect
 import json
+import os
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from concurrent.futures import Future
 from contextlib import aclosing, asynccontextmanager
@@ -606,7 +607,7 @@ class _MemoryTransport:
         asked = request(_TARGET)
         sent = _REQUEST.validate_json(asked.body or b"") if asked.path == _TARGET.tasks_path else None
         if self._tasks.lost:
-            loss = unreachable(ConnectionRefusedError(errno.ECONNREFUSED, ""))
+            loss = unreachable(os.strerror(errno.ECONNREFUSED))
             # The connection never comes back. The answer of a function would be tried until the time limit of its call,
             # and close() waits for it.
             loss.retryable = not isinstance(sent, BridgeToolResultsRequest)

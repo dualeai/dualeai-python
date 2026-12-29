@@ -142,6 +142,8 @@ async def test_a_call_ends_when_the_sdk_closes_and_announces_no_other_try(
     async with sdk_on(platform) as sdk:
         calling = asyncio.create_task(settled(sdk.libraries.list()))
         await arrived.wait()
+        # What the client said when it connected, before the close.
+        caplog.clear()
     assert "The SDK was closed before this call ended" in str(await calling)
     assert caplog.records == []
 

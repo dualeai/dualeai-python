@@ -1,11 +1,13 @@
 """Sends every encrypted request, and every file.
 
 What a service reads travels inside an encrypted request (HPKE, RFC 9180), so that whoever stands on the way sees
-neither its path nor its content. Files use HTTPS alone. So does the exchange of the credential, which leaves from
-`_platform_token.py` with the session and the proxy of this module.
+neither its path nor its content. The key of a service is used only when one of the trusted roots signed it. Files use
+HTTPS alone. So does the exchange of the credential, which leaves from `_platform_token.py` with the session and the
+proxy of this module.
 """
 
 import asyncio
+import logging
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -19,14 +21,14 @@ from urllib.request import getproxies_environment, proxy_bypass
 
 import aiohttp
 
-# NOTE: Duale AI speaks version 4 of this encryption, and another version changes the bytes on the wire. Only this
-# module imports the package.
+# NOTE: another major version of hpke-http can change the bytes on the wire, so `pyproject.toml` pins the one that
+# Duale AI speaks. Only this module imports the package.
 from hpke_http.middleware.aiohttp import (  # noqa: TID251 -- this is the module
     DiscoveredEndpoint,
     HPKEClientSession,
     HPKEStreamResponse,
 )
-from hpke_http.protocol import ProtocolError  # noqa: TID251 -- this is the module
+from hpke_http.protocol import ProtocolError, ServerKey  # noqa: TID251 -- this is the module
 from hpke_http.transport import TransportError  # noqa: TID251 -- this is the module
 from yarl import URL
 
@@ -47,14 +49,24 @@ from dualeai.version import __version__
 
 if TYPE_CHECKING:
     from dualeai._platform_token import Credentials, PlatformToken
+    from dualeai.config import TrustedRoots
+
+log = logging.getLogger("dualeai")
 
 USER_AGENT: Final = f"dualeai-python/{__version__}"
+DUALE_AI_ENDPOINT: Final = "https://api.beta.duale.ai"
+"""The address of the service of Duale AI, where a client goes when no endpoint is set."""
 
 _MAX_REQUEST_BYTES: Final = 8 * 1024 * 1024
 """Above it, the encryption answers as for a revoked credential. A service that accepts less answers 413."""
 
 _FAILURES: Final = (TransportError, ProtocolError, aiohttp.ClientError, OSError)
 """What the encryption, the HTTP library and the system raise. A timeout is an `OSError`."""
+
+_KEY_ON_THE_WAY: Final = (
+    "If that is done, something on the way, such as a proxy, changes the key or gives an old one: check it. If it "
+    "replaced the key, it could read the service token too: replace the token."
+)
 
 
 @dataclass
@@ -74,7 +86,7 @@ _OUTER: ContextVar[_Outer] = ContextVar("dualeai_outer")
 
 @dataclass
 class _ServiceKey:
-    """The public key of one service, which holds for some minutes, with the requests that use its session."""
+    """The public key of one service, kept as long as its record says, with the requests that use its session."""
 
     source: DiscoveredEndpoint
     users: int = 0
@@ -83,11 +95,18 @@ class _ServiceKey:
 class HttpTransport:
     """The real way out. It belongs to the event loop that makes it."""
 
-    def __init__(self, endpoint: str, credentials: "Credentials", agent_id: str | None) -> None:
+    def __init__(self, endpoint: str, credentials: "Credentials", agent_id: str | None, roots: "TrustedRoots") -> None:
         self._endpoint = endpoint
         self._credentials = credentials
         self._agent_id = agent_id
         """`None` for the ID of the token's service account: the one supplied with an Agent has the ID of this Agent."""
+        self._roots = roots
+        # Finds a process that still trusts an old root, after an installation has changed it.
+        log.debug(
+            "The SDK uses a key of %s only when one of these roots signed it: %s.",
+            endpoint,
+            ", ".join(roots.fingerprints),
+        )
         # Without a limit: each reader of a Task holds one connection.
         self._connector = aiohttp.TCPConnector(limit=0)
         self._keys: dict[Service, _ServiceKey] = {}
@@ -127,8 +146,50 @@ class HttpTransport:
         except _FAILURES as error:
             # Raised after the `except`, not in it, nor `from None`: Python would keep the error of the library on ours,
             # and a crash reporter would show the address that it quotes.
-            failure = _failure(error, outer, answered=answered)
+            failure = self._key_failure(error) or _failure(error, outer, answered=answered)
         raise failure
+
+    def _key_failure(self, error: BaseException) -> DualeAIError | None:
+        """Give the error of a key of a service that the SDK does not use, and what corrects it. `None` for another
+        failure."""
+        if not isinstance(error, TransportError):
+            return None
+        key = f"The key of the service at {self._endpoint}"
+        match error.code:
+            case "expired_key":
+                # Each try asks for the key again: it passes once the clock is right, or the service has a new key.
+                return lost(
+                    f"{key} is past its end date, by the clock of this computer. Check that clock. Otherwise, the "
+                    "administrator of the installation at this address must give the service a new key."
+                )
+            case "unsupported_key_record":
+                # The encryption gives this code for an older version and a newer one alike.
+                return ConfigurationError(
+                    f"{key} has a version or a kind that this release of the SDK cannot read. If the installation at "
+                    "this address runs an earlier version of Duale AI, its administrator must upgrade it. Otherwise, "
+                    "install the latest release of the SDK. A cache on the way, such as a proxy, can also give an old "
+                    "key: check it."
+                )
+            case "untrusted_key":
+                fingerprints = ", ".join(self._roots.fingerprints)
+                if self._roots.file is not None:
+                    return ConfigurationError(
+                        f"{key} is signed by none of the roots in {self._roots.file} ({fingerprints}). Ask the "
+                        "administrator of the installation at this address for the file of its root public keys. "
+                        f"{_KEY_ON_THE_WAY}"
+                    )
+                repair = "Install its latest release."
+                # Only a release of the SDK brings a new root of Duale AI: no file corrects a key at its own address.
+                if self._endpoint != DUALE_AI_ENDPOINT:
+                    repair += (
+                        " For an installation of your own, set DUALEAI_TRUSTED_ROOTS_FILE, or "
+                        "create_sdk(trusted_roots_file=…), to the file of its root public keys."
+                    )
+                return ConfigurationError(
+                    f"{key} is signed by none of the roots of Duale AI that this release of the SDK knows "
+                    f"({fingerprints}). {repair} {_KEY_ON_THE_WAY}"
+                )
+        return None
 
     @asynccontextmanager
     async def _exchange(
@@ -158,7 +219,13 @@ class HttpTransport:
         if key is None:
             url = f"{self._endpoint}/{service}/v1/hpke"
             source = DiscoveredEndpoint(
-                url, connector=self._connector, connector_owner=False, trace_configs=[_trace()], proxy=_proxy_of(url)
+                url,
+                # One text holds them all.
+                trusted_roots=[self._roots.text],
+                connector=self._connector,
+                connector_owner=False,
+                trace_configs=[_trace()],
+                proxy=_proxy_of(url),
             )
             key = self._keys[service] = _ServiceKey(source)
         key.users += 1
@@ -205,6 +272,17 @@ class HttpTransport:
         for key in self._keys.values():
             await key.source.close()
         await self._connector.close()
+
+
+def refuses_roots(text: str) -> bool:
+    """Tell a text that the encryption refuses as one or more root public keys. It says neither which nor why."""
+    try:
+        # The library reads the roots before the record, so an empty record fails with this code only for roots that it
+        # refuses. `hpke_http.keys` reads the code in the same way.
+        ServerKey.from_record(b"", [text])
+    except ProtocolError as error:
+        return error.code == "invalid_configuration"
+    return False
 
 
 def http_session(url: str, connector: aiohttp.BaseConnector | None) -> aiohttp.ClientSession:
@@ -286,10 +364,16 @@ def _failure(error: BaseException, outer: _Outer, *, answered: bool) -> DualeAIE
         return _status_failure(error, error.status_code, outer)
     # An answer came that the library cannot use: it then gives neither its status nor a cause.
     if isinstance(error, TransportError) and error.__cause__ is None:
+        # NOTE: the library raises a few other errors without a cause, such as `discovery_expired`, which read as this.
         return foreign_answer()
     if isinstance(error.__cause__, aiohttp.ClientHttpProxyError):
         return outer_failure(error.__cause__.status, None)
-    return unreachable(error)
+    # What the encryption refused, it names with the code of the error that it raises, such as `discovery_response`.
+    if isinstance(error, ProtocolError) or (
+        isinstance(error, TransportError) and isinstance(error.__cause__, ProtocolError)
+    ):
+        return unreachable(error.code)
+    return unreachable(system_word(error))
 
 
 def _status_failure(error: TransportError, status: int, outer: _Outer) -> DualeAIError:

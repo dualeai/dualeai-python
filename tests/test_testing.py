@@ -185,7 +185,9 @@ async def test_a_lost_connection_gives_the_errors_of_a_real_one() -> None:
     with socket.socket() as free:
         free.bind(("127.0.0.1", 0))
         endpoint = f"https://127.0.0.1:{free.getsockname()[1]}"
-    async with connected_sdk(token="dualeai_x", agent_id=..., endpoint=endpoint, timing=QUICK) as real:
+    async with connected_sdk(
+        token="dualeai_x", agent_id=..., endpoint=endpoint, trusted_roots_file=..., timing=QUICK
+    ) as real:
         lost_for_real = await lose(real)
     async with create_mock_sdk(lambda task: task.disconnect()) as mock:
         await mock.ask("Lose it.")

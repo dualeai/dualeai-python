@@ -130,9 +130,9 @@ def lost(sentence: str) -> DualeAIConnectionError:
     return DualeAIConnectionError(sentence, retryable=True)
 
 
-def unreachable(error: BaseException) -> DualeAIConnectionError:
-    """Give the error of a request that did not reach Duale AI."""
-    return lost(f"Duale AI could not be reached ({system_word(error)}). {_CHECK_THE_WAY}")
+def unreachable(word: str) -> DualeAIConnectionError:
+    """Give the error of a request that did not reach Duale AI. `word` names the cause, such as `system_word()`."""
+    return lost(f"Duale AI could not be reached ({word}). {_CHECK_THE_WAY}")
 
 
 def foreign_answer() -> DualeAIConnectionError:

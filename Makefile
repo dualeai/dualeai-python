@@ -23,6 +23,13 @@ install-deps:
 upgrade:
 	uv lock --upgrade --refresh
 
+# The roots of Duale AI that the package holds. Only this target writes them: `roots` is the folder with one
+# *.public.pem file for each root.
+roots_file = src/dualeai/resources/trusted_roots.pem
+sync-roots:
+	@test -n "$(roots)" || { echo 'Give the folder of the root public keys: make sync-roots roots=<folder>' >&2; exit 2; }
+	cat "$(roots)"/*.public.pem > $(roots_file).tmp && mv $(roots_file).tmp $(roots_file) || { rm -f $(roots_file).tmp; exit 1; }
+
 test:
 	$(MAKE) test-static
 	$(MAKE) test-func

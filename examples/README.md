@@ -13,7 +13,7 @@ export DUALEAI_TOKEN=dualeai_your_token_here
 export DUALEAI_AGENT_ID=your-agent-id
 ```
 
-Set `DUALEAI_ENDPOINT` too when your administrator gives you another address.
+Set `DUALEAI_ENDPOINT` too when your administrator gives you another address, and `DUALEAI_TRUSTED_ROOTS_FILE` when they give you a root public key file.
 
 ## Run an example
 

@@ -274,7 +274,7 @@ async def test_two_clients_with_one_token_each_work_for_their_own_agent(platform
 
     async def work(agent_id: str) -> None:
         async with connected_sdk(
-            token=platform.token, agent_id=agent_id, endpoint=platform.endpoint, timing=QUICK
+            token=platform.token, agent_id=agent_id, endpoint=platform.endpoint, trusted_roots_file=..., timing=QUICK
         ) as sdk:
             declare(sdk)
             await sdk.ask("Read it.", task_id=f"task-of-{agent_id}", files=[FileData(agent_id.encode(), "order.txt")])

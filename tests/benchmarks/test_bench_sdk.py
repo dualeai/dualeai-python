@@ -6,7 +6,9 @@ checks what its fixed input gives, outside of what is measured.
 
 import json
 from datetime import timedelta
+from pathlib import Path
 
+import pytest
 from pydantic import BaseModel
 from pytest_codspeed import BenchmarkFixture
 
@@ -17,6 +19,7 @@ from dualeai.result_schema import result_reader
 from dualeai.tool_context import ToolContext
 from dualeai.tools._contract import HostedTool, compile_tool
 from dualeai.tools.serialization import tool_success_output
+from tests.support.roots import ROOT
 
 TOKEN = "dualeai_test_token"
 CONTENT_DELTA = json.dumps({"type": "content.delta", "delta": "Hello, world!", "generation": 1, "sequence": 0})
@@ -53,16 +56,27 @@ def declared() -> HostedTool:
 class TestConfigValidation:
     """The options of a client."""
 
-    def test_config_create_minimal(self, benchmark: BenchmarkFixture) -> None:
-        settings = benchmark(lambda: Settings(token=TOKEN, agent_id=..., endpoint=...))
-        assert settings.read().token.get_secret_value() == TOKEN
+    def test_config_create_minimal(self, benchmark: BenchmarkFixture, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The roots of Duale AI, which come with the SDK, in place of those of the platform of the tests.
+        monkeypatch.delenv("DUALEAI_TRUSTED_ROOTS_FILE")
+        settings = benchmark(lambda: Settings(token=TOKEN, agent_id=..., endpoint=..., trusted_roots_file=...))
+        config = settings.read()
+        assert (config.token.get_secret_value(), config.roots.file) == (TOKEN, None)
 
-    def test_config_create_full(self, benchmark: BenchmarkFixture) -> None:
+    def test_config_create_full(self, benchmark: BenchmarkFixture, tmp_path: Path) -> None:
+        roots = tmp_path / "roots.public.pem"
+        roots.write_text(ROOT.public_key)
         settings = benchmark(
-            lambda: Settings(token=TOKEN, agent_id="invoice-review", endpoint="https://api.example.com")
+            lambda: Settings(
+                token=TOKEN, agent_id="invoice-review", endpoint="https://api.example.com", trusted_roots_file=roots
+            )
         )
         config = settings.read()
-        assert (config.agent_id, config.endpoint) == ("invoice-review", "https://api.example.com")
+        assert (config.agent_id, config.endpoint, config.roots.file) == (
+            "invoice-review",
+            "https://api.example.com",
+            roots,
+        )
 
 
 class TestModelValidation:

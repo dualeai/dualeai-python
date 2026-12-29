@@ -792,7 +792,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=48.0.1" },
     { name = "cryptography", marker = "platform_machine == 'x86_64' and sys_platform == 'darwin'", specifier = "<49" },
     { name = "fastapi", marker = "extra == 'dev'", specifier = "~=0.115" },
-    { name = "hpke-http", extras = ["aiohttp"], specifier = "~=4.0" },
+    { name = "hpke-http", extras = ["aiohttp"], specifier = ">=5.1.1,<6" },
     { name = "pydantic", specifier = "~=2.12" },
     { name = "pytest", marker = "extra == 'dev'", specifier = "~=9.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = "~=1.3" },
@@ -954,17 +954,17 @@ wheels = [
 
 [[package]]
 name = "hpke-http"
-version = "4.0.1"
+version = "5.1.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "idna" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/3a/20/3c5a229f93a38f08592194ce7032f528a13db673fc7452cbf0f24065a280/hpke_http-4.0.1.tar.gz", hash = "sha256:4d71fd0b36ffb24f8ce7a4f9b1b862de912d3a80206d5e81576228221e9bade6", size = 112862, upload-time = "2026-09-25T12:16:39.676Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/50/d1/784f05d2108add60ef1555b39ed9ac597e50ad7dd95d8da71805ef9f6a21/hpke_http-5.1.1.tar.gz", hash = "sha256:07376be7ef853f1e3a0b591a133d84024963fecfc2ff08b7fb2a0df6fbf926ab", size = 268861, upload-time = "2026-12-18T19:58:26.274Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c1/9b/c345d5447fd210d5c220589972b47010608721d67a184df63cb032856ceb/hpke_http-4.0.1-cp310-abi3-macosx_10_12_x86_64.macosx_11_0_arm64.macosx_10_12_universal2.whl", hash = "sha256:fb8f749b049750423dc29fbe6767653fc108bade237945cbc13627ecffee43fa", size = 983095, upload-time = "2026-09-25T12:16:35.536Z" },
-    { url = "https://files.pythonhosted.org/packages/f3/3b/62acc7d7511eef4666234ba0b1b41af1a71fbcdb362cf29d43f1803ba44e/hpke_http-4.0.1-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:fd21781e5a7b61293620f9ec36bceca75f340fcb9f46ac3a3d08ace7c42610f9", size = 568345, upload-time = "2026-09-25T12:16:37.018Z" },
-    { url = "https://files.pythonhosted.org/packages/fa/58/bd3e9a3a8aeeaf67730a0262142be32d3b848ec500865027440997242cbd/hpke_http-4.0.1-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:5ac2f25c954ffd3fcae40989c2d9077f4df3e40ca9c61e4c2a3ea59f935c02d3", size = 589681, upload-time = "2026-09-25T12:16:38.301Z" },
+    { url = "https://files.pythonhosted.org/packages/d0/fd/d937efb49353cdab3e73e7ab3861173a3eca444f54a712b4c39ee222d35d/hpke_http-5.1.1-cp310-abi3-macosx_10_12_universal2.macosx_10_12_x86_64.macosx_11_0_arm64.whl", hash = "sha256:1a114031174e39d2b4c3dfaf4379b26a9ee8355312dc0ada06e297e382d0401a", size = 3324686, upload-time = "2026-12-18T19:58:21.927Z" },
+    { url = "https://files.pythonhosted.org/packages/37/ba/6a0ead46c74b23d871a422deb0618e28458c94e0fbda1776b8a049417d39/hpke_http-5.1.1-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:ac1091de44f374779b9b8bb3262d05cd34d3290f014651afdc1e1c0b2c6ffbab", size = 1748422, upload-time = "2026-12-18T19:58:23.624Z" },
+    { url = "https://files.pythonhosted.org/packages/9b/fe/17a948efadcdaa294d7fa3d4981644ef5e4d480aedaf51e1a55c0b962ee9/hpke_http-5.1.1-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:d66f2bf362453ba0734983dedb00d18412af3268a5fa2f0a6b88f2399b876598", size = 1863577, upload-time = "2026-12-18T19:58:24.911Z" },
 ]
 
 [package.optional-dependencies]

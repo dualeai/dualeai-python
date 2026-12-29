@@ -23,7 +23,6 @@ from hpke_http.protocol import (  # noqa: TID251 -- the other end of the encrypt
     ProtocolError,
     Response,
     Server,
-    generate_key_pair,
 )
 from hpke_http.transport import (  # noqa: TID251 -- the other end of the encryption
     REQUEST_MEDIA_TYPE,
@@ -31,6 +30,7 @@ from hpke_http.transport import (  # noqa: TID251 -- the other end of the encryp
 )
 
 from tests.support.certificate import CA, server_context
+from tests.support.roots import ENDLESS, record_of, signed_key
 
 Service: TypeAlias = Literal["http-bridge", "libraries"]
 
@@ -142,8 +142,8 @@ class Platform:
         self._interceptor: Interceptor = lambda _: None
         self._ahead = timedelta(0)
         self._dateless = False
-        self._servers: dict[str, tuple[bytes, Server]] = {}
-        """Of each service: the name of its key, and what opens a request."""
+        self._servers: dict[str, Server] = {}
+        """Of each service: what gives its key, and opens a request."""
         self._failures: list[BaseException] = []
         self._connections: Callable[[], int] = lambda: 0
         self.rotate_key()
@@ -174,8 +174,7 @@ class Platform:
     def rotate_key(self) -> None:
         """Change the key of every service, and forget the earlier one at once."""
         for service in ("http-bridge", "libraries"):
-            key_id = secrets.token_bytes(16)
-            self._servers[service] = (key_id, Server(generate_key_pair().private_key, key_id))
+            self._servers[service] = signed_key(ends_at=ENDLESS)
 
     def clock_skew(self, ahead: timedelta) -> None:
         """Say how far the clock of this computer is ahead of the one of the platform. Negative: behind."""
@@ -250,9 +249,7 @@ class Platform:
         elif request.path == EXCHANGE and outer.method == "POST":
             reply = self._exchange(outer)
         elif service is not None and outer.method == "GET":
-            key_id, server = self._servers[service]
-            record = b"HHKD\x02" + bytes((len(key_id),)) + key_id + server.public_key
-            reply = OuterReply(200, record + (887).to_bytes(4, "big"), {"Content-Type": "application/octet-stream"})
+            reply = OuterReply(200, record_of(self._servers[service]), {"Content-Type": "application/octet-stream"})
         elif service is not None and request.content_type == REQUEST_MEDIA_TYPE:
             return await self._protected(request, service, outer.body)
         return self._outer_response(request, reply)
@@ -284,7 +281,7 @@ class Platform:
         if not timedelta(seconds=-330) <= self._ahead <= timedelta(seconds=30):
             return self._outer_response(request, OuterReply(409, b"protected request time rejected"))
         try:
-            parsed = self._servers[service][1].preparse(envelope)
+            parsed = self._servers[service].preparse(envelope)
             psk, identity = self._credentials[bytes(parsed.psk_id)]
             opened = parsed.authenticate(psk).admit(accepted=True)
         except (ProtocolError, KeyError):
