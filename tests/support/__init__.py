@@ -14,5 +14,6 @@ atexit.register(os.unlink, _file.name)
 os.environ["SSL_CERT_FILE"] = _file.name
 
 # No test reaches the real service, whatever the shell that starts the suite holds.
-for _name in ("DUALEAI_TOKEN", "DUALEAI_ENDPOINT", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"):
+_OURS = ("DUALEAI_TOKEN", "DUALEAI_AGENT_ID", "DUALEAI_ENDPOINT")
+for _name in (*_OURS, "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"):
     os.environ.pop(_name, None)

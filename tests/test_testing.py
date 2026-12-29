@@ -1,4 +1,4 @@
-"""`create_mock_sdk()`: the program of a customer runs on it as it runs on Duale AI."""
+"""`create_mock_sdk()`: what a customer writes runs on it as it runs on Duale AI."""
 
 import asyncio
 import errno
@@ -45,14 +45,14 @@ Agent: TypeAlias = Callable[[MockTask], object]
 
 
 class Shipping(BaseModel):
-    """What the program asks for."""
+    """The type of the result that the Task must give."""
 
     can_ship: bool
     reason: str
 
 
 def declare(sdk: DualeAISDK, count: Callable[[str], object]) -> None:
-    """The functions of the program, in one function that receives the client."""
+    """Declare the functions of the tests, as a customer does it for a live client and for a mock."""
 
     @sdk.tool(description="Return the units available for one product.", timeout=timedelta(minutes=1))
     def lookup_stock(sku: str) -> object:
@@ -65,18 +65,18 @@ async def result_of(agent: Agent) -> str:
         return await (await sdk.ask("Work.")).result()
 
 
-# One program
+# The mock and the platform
 
 
 def facts(error: DualeAIError) -> dict[str, object]:
-    """All that a program can read of an error, except the status of a failed Task: the mock always says 500."""
+    """All that an error tells, except the status of a failed Task: the mock always says 500."""
     seen = {"kind": type(error), "text": str(error), **vars(error)}
     if isinstance(error, TaskFailedError) and error.problem_details is not None:
         seen["problem_details"] = replace(error.problem_details, status=0)
     return seen
 
 
-async def program(given: DualeAISDK) -> list[object]:
+async def scenario(given: DualeAISDK) -> list[object]:
     """What a customer writes. Gives each value and each error that it met."""
     seen: list[object] = []
 
@@ -110,7 +110,7 @@ async def program(given: DualeAISDK) -> list[object]:
 
 
 async def played(task: MockTask) -> object:
-    """The Agent of the program, on the mock."""
+    """The Agent of `scenario()`, on the mock."""
     if task.task_id == "order-1042":
         stock = await task.call_tool("lookup_stock", {"sku": "sku-1"})
         assert stock == {"available": 8, "counted": "2026-12-28"}
@@ -150,15 +150,15 @@ class OnThePlatform(PlayedAgent):
             task.send({"type": "task.stopped", "cause": "stop_request", "reason": "Wrong list"})
 
 
-async def test_one_program_gives_the_same_values_and_the_same_errors_on_the_mock_and_on_the_platform(
+async def test_the_mock_and_the_platform_give_the_same_values_and_the_same_errors(
     platform: Platform,
 ) -> None:
     agent = OnThePlatform(platform)
     unknown = {**problem(404, "NOT_FOUND", "Library not found"), "title": "Not Found"}
     platform.on("libraries", "GET", re.compile(UNKNOWN_LIBRARY), lambda _: Reply(404, unknown))
-    on_the_platform = await program(sdk_on(platform))
+    on_the_platform = await scenario(sdk_on(platform))
     agent.end()
-    on_the_mock = await program(create_mock_sdk(played))
+    on_the_mock = await scenario(create_mock_sdk(played))
     assert on_the_mock == on_the_platform
 
     shipping, unsold, *errors = on_the_mock
@@ -185,7 +185,7 @@ async def test_a_lost_connection_gives_the_errors_of_a_real_one() -> None:
     with socket.socket() as free:
         free.bind(("127.0.0.1", 0))
         endpoint = f"https://127.0.0.1:{free.getsockname()[1]}"
-    async with connected_sdk(token="dualeai_x", endpoint=endpoint, timing=QUICK) as real:
+    async with connected_sdk(token="dualeai_x", agent_id=..., endpoint=endpoint, timing=QUICK) as real:
         lost_for_real = await lose(real)
     async with create_mock_sdk(lambda task: task.disconnect()) as mock:
         await mock.ask("Lose it.")
@@ -211,7 +211,7 @@ class Money(BaseModel):
 
 
 class Strict(BaseModel):
-    """Refuses what it does not name, and has another name for a field than the program."""
+    """Refuses what it does not name, and names a field otherwise in JSON than in Python."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -356,7 +356,7 @@ async def test_next_names_the_earlier_task_and_keeps_its_type_of_result_and_its_
         assert (await first.result()).can_ship is False
         second = await first.next("And 3?", task_id="order-1042-b")
         assert await second.result() == Shipping(can_ship=True, reason="after order-1042")
-        # The same for a program that knows only the ID of the earlier Task.
+        # The same with only the ID of the earlier Task.
         reopened = await sdk.open_task("order-1042").next("And 3?")
         assert json.loads(await reopened.result()) == {"can_ship": True, "reason": "after order-1042"}
 
@@ -549,7 +549,7 @@ class RangeError(Exception):
     """An error of the test."""
 
 
-def test_an_error_of_the_function_is_told_once_when_the_program_has_functions(
+def test_an_error_of_the_function_is_told_once_when_tools_are_declared(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     async def agent(task: MockTask) -> None:
@@ -560,7 +560,7 @@ def test_an_error_of_the_function_is_told_once_when_the_program_has_functions(
             declare(sdk, lambda _: "8 left")
             with pytest.raises(AssertionError):
                 await (await sdk.ask("Work.")).result()
-            # The program goes on, such as with the next test that shares the client.
+            # The client goes on, such as with the next test that shares it.
             await asyncio.sleep(0.01)
 
     asyncio.run(work())
@@ -720,7 +720,7 @@ async def test_a_task_that_continues_one_that_nobody_asked_for_fails() -> None:
     assert (error.value.code, error.value.retryable) == ("PARENT_TASK_UNAVAILABLE", True)
 
 
-async def test_the_program_stops_a_task_and_its_function_cannot_go_on() -> None:
+async def test_stop_ends_a_task_and_its_function_cannot_go_on() -> None:
     stops, ended, after = asyncio.Event(), asyncio.Event(), []
 
     async def agent(task: MockTask) -> str:
@@ -758,7 +758,8 @@ async def test_libraries_and_their_documents_are_kept() -> None:
     async with create_mock_sdk(lambda _: "Done.") as sdk:
         libraries = sdk.libraries
         library = await libraries.create("contracts/2026")
-        assert (library.path, await libraries.create("contracts/2026")) == ("contracts/2026", library)
+        assert (library.path, library.updated_by) == ("contracts/2026", "service_account:mock-agent")
+        assert await libraries.create("contracts/2026") == library
         assert await libraries.get(library.id) == library
         tagged = await libraries.update(library.id, tags={"year": 2026})
         assert (tagged.path, tagged.tags) == ("contracts/2026", {"year": 2026})
@@ -766,7 +767,7 @@ async def test_libraries_and_their_documents_are_kept() -> None:
         # Duale AI gives the newest first.
         assert await libraries.list() == (other, tagged)
 
-        # 100 documents at a time when the program does not say how many.
+        # 100 documents at a time when the call does not say how many.
         names = [f"{index}.txt" for index in range(101)]
         receipts = await libraries.upload(library.id, [FileData(b"a", name, f"The file {name}") for name in names])
         documents = [await libraries.wait_for_document(library.id, one.document_id) for one in receipts]
@@ -831,7 +832,7 @@ def test_one_mock_serves_several_event_loops_one_after_the_other() -> None:
         return await (await sdk.ask("Look.", task_id=task_id)).result()
 
     assert [asyncio.run(work(task_id)) for task_id in ("order-1042", "order-1043", "order-1042")] == ["8 left"] * 3
-    # Kept for a program that comes back later, such as the next page of a web server.
+    # Kept for a later call, such as the one of the next page of a web server.
     assert asyncio.run(sdk.open_task("order-1043").result()) == "8 left"
 
 
@@ -880,6 +881,7 @@ async def test_it_needs_no_network_and_no_setting_and_leaves_nothing_behind(
     monkeypatch.setattr(socket, "socket", Mock(side_effect=AssertionError("It opened a connection")))
     # Any reading of these would be refused.
     monkeypatch.setenv("DUALEAI_TOKEN", "not a token")
+    monkeypatch.setenv("DUALEAI_AGENT_ID", "not an ID")
     monkeypatch.setenv("DUALEAI_ENDPOINT", "not an address")
     sdk = create_mock_sdk(lambda task: task.call_tool("lookup_stock", {"sku": "sku-1"}))
     declare(sdk, lambda _: "8 left")

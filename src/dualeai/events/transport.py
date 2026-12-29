@@ -1,4 +1,4 @@
-"""What leaves the program for a service or for the file storage, as the rest of the SDK sees it.
+"""What goes to a service or to the file storage, as the rest of the SDK sees it.
 
 The real one encrypts (`http_transport.py`), the one of `dualeai.testing` answers from memory.
 """
@@ -7,21 +7,24 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Final, Literal, Protocol, TypeAlias
+from typing import Literal, Protocol, TypeAlias
 
 Service: TypeAlias = Literal["http-bridge", "libraries"]
 """The services that take encrypted requests, each by its public path."""
-TASKS: Final = "/v1/hpke/tasks"
-"""The path of the Tasks. The same for every Agent: the credential says which one asks."""
 Method: TypeAlias = Literal["GET", "POST", "PATCH", "DELETE"]
 
 
 @dataclass(frozen=True)
-class Caller:
-    """Who the credential speaks for."""
+class Target:
+    """Where the requests of a client go: the Tenant of its credential, and the Agent that does its Tasks."""
 
     tenant_id: str
     agent_id: str
+
+    @property
+    def tasks_path(self) -> str:
+        """Give the path of the Tasks of this Agent."""
+        return f"/v1/hpke/tenants/{self.tenant_id}/agents/{self.agent_id}/tasks"
 
 
 @dataclass(frozen=True)
@@ -69,7 +72,7 @@ class Transport(Protocol):
     """
 
     def send(
-        self, service: Service, request: Callable[[Caller], OutgoingRequest]
+        self, service: Service, request: Callable[[Target], OutgoingRequest]
     ) -> AbstractAsyncContextManager[Answer]:
         """Give the answer of the service, whatever its status. Renews a refused credential once by itself.
 

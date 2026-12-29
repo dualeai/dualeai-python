@@ -10,13 +10,14 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then:
 git clone https://github.com/dualeai/dualeai-python.git
 cd dualeai-python
 export DUALEAI_TOKEN=dualeai_your_token_here
+export DUALEAI_AGENT_ID=your-agent-id
 ```
 
 Set `DUALEAI_ENDPOINT` too when your administrator gives you another address.
 
 ## Run an example
 
-The examples run live. Duale AI bills the time of each Task that they delegate, and your model provider bills its model calls. Ctrl+C ends the program, but a Task that Duale AI accepted goes on to its end.
+The examples run live. Duale AI bills the time of each Task that they delegate, and your model provider bills its model calls. Ctrl+C ends the example, but a Task that Duale AI accepted goes on to its end.
 
 Each example is one file that names its packages at its top, so uv installs them and runs it:
 
@@ -32,24 +33,22 @@ uv run examples/streaming_minimal.py
 | [`tool_execution.py`](tool_execution.py)                     | Let a Task call one of your functions                                                 | [An Agent of its own](#run-the-tool-examples)                    |
 | [`inventory_agent.py`](inventory_agent.py)                   | Declare several Tools, make one safe to call twice, and keep a secret out of an error | [An Agent of its own](#run-the-tool-examples)                    |
 | [`document_upload.py`](document_upload.py)                   | Send a file with a Task                                                               | [A file](#run-the-document-examples)                             |
-| [`library_management.py`](library_management.py)             | Create a Library, add a document, and read both back                                  | [A permission](#run-the-document-examples)                       |
+| [`library_management.py`](library_management.py)             | Create a Library, add a document, and read both back                                  | Nothing                                                          |
 | [`follow_task.py`](follow_task.py)                           | Follow a Task from a web page, with FastAPI                                           | [Your sign-in, to put it online](#follow-a-task-from-a-web-page) |
 
 ## Run the Tool examples
 
-A Tool example replaces the Tools that any other program offers to the same Agent. So before you run one, ask your administrator for an Agent that serves only the examples, and use its token.
+A Tool example replaces the Tools that any other SDK Tool Host offers to the same Agent. So before you run one, ask your administrator for an Agent that serves only the examples, and use its ID, with a token of the service account supplied with it.
 
 ## Run the document examples
 
-Each document example leaves a Library, which only a person can delete, in the Dashboard.
+Each document example creates a Library that the service account supplied with your Agent can already use. Only a person can delete this Library, in the Dashboard.
 
-- **`document_upload.py`** takes the path of a file of a [supported kind](https://duale.ai/en/docs/libraries/limits#what-one-file-can-be). Your Agent can already use the Library that the example creates.
+`document_upload.py` takes the path of a file of a [supported kind](https://duale.ai/en/docs/libraries/limits#what-one-file-can-be):
 
-  ```bash
-  uv run examples/document_upload.py path/to/file.pdf
-  ```
-
-- **`library_management.py`** creates its Library under `examples/library-management/`. Ask your administrator to grant your Agent `library:read` and `library:write` on `library:examples/library-management/*`.
+```bash
+uv run examples/document_upload.py path/to/file.pdf
+```
 
 ## Follow a Task from a web page
 

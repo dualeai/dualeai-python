@@ -1,4 +1,4 @@
-"""Every encrypted request, and every file, leaves the program here.
+"""Sends every encrypted request, and every file.
 
 What a service reads travels inside an encrypted request (HPKE, RFC 9180), so that whoever stands on the way sees
 neither its path nor its content. Files use HTTPS alone. So does the exchange of the credential, which leaves from
@@ -40,7 +40,7 @@ from dualeai._failures import (
     system_word,
     unreachable,
 )
-from dualeai.events.transport import Caller, OutgoingRequest, Service, StorageAnswer
+from dualeai.events.transport import OutgoingRequest, Service, StorageAnswer, Target
 from dualeai.exceptions import BusinessError, ConfigurationError, DualeAIError
 from dualeai.types import ErrorCode
 from dualeai.version import __version__
@@ -83,9 +83,11 @@ class _ServiceKey:
 class HttpTransport:
     """The real way out. It belongs to the event loop that makes it."""
 
-    def __init__(self, endpoint: str, credentials: "Credentials") -> None:
+    def __init__(self, endpoint: str, credentials: "Credentials", agent_id: str | None) -> None:
         self._endpoint = endpoint
         self._credentials = credentials
+        self._agent_id = agent_id
+        """`None` for the ID of the token's service account: the one supplied with an Agent has the ID of this Agent."""
         # Without a limit: each reader of a Task holds one connection.
         self._connector = aiohttp.TCPConnector(limit=0)
         self._keys: dict[Service, _ServiceKey] = {}
@@ -94,7 +96,7 @@ class HttpTransport:
 
     @asynccontextmanager
     async def send(
-        self, service: Service, request: Callable[[Caller], OutgoingRequest]
+        self, service: Service, request: Callable[[Target], OutgoingRequest]
     ) -> AsyncGenerator[HPKEStreamResponse, None]:
         """Give the answer of the service, whatever its status. Renews a refused credential once by itself."""
         outer = _Outer()
@@ -105,8 +107,9 @@ class HttpTransport:
                 async with self._key_of(service) as key:
                     # At the same time: the first request needs both, and the next ones have them.
                     token, _ = await asyncio.gather(self._credentials.get(), key.source.get_key())
+                    target = Target(token.tenant_id, self._agent_id or token.service_account_id)
                     try:
-                        async with self._exchange(key, token, request(token.caller)) as answer:
+                        async with self._exchange(key, token, request(target)) as answer:
                             if last or not _refuses_credential(answer) or not self._credentials.refused(token.psk_id):
                                 if outer.clock_gap is not None:
                                     self._clock_gap = outer.clock_gap
@@ -244,7 +247,7 @@ def _gap_to(date: str) -> timedelta | None:
 
 
 def _trace() -> aiohttp.TraceConfig:
-    """Do what the encryption library does not: name this program, and keep what an answer says outside."""
+    """Do what the encryption library does not: name the SDK, and keep what an answer says outside."""
 
     async def on_start(_: aiohttp.ClientSession, __: SimpleNamespace, sent: aiohttp.TraceRequestStartParams) -> None:
         sent.headers["User-Agent"] = USER_AGENT

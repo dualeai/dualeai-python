@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["dualeai~=0.5.0", "pydantic~=2.12"]
 # ///
-"""Declares one Tool, and delegates a Task that calls it. Needs DUALEAI_TOKEN."""
+"""Declares one Tool, and delegates a Task that calls it. Needs DUALEAI_TOKEN and DUALEAI_AGENT_ID."""
 
 import asyncio
 from datetime import timedelta

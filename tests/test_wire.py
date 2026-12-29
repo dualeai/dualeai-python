@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator
 import pytest
 
 from dualeai import DualeAIConnectionError, DualeAIError, DualeAISDK, TaskFailedError, TaskStoppedError
-from tests.support.live_task import LiveTask
+from tests.support.live_task import TASKS, LiveTask
 from tests.support.platform import Platform
 from tests.support.shared import sdk_on
 
@@ -76,7 +76,7 @@ async def test_a_wrong_answer_is_refused_for_good_with_the_place_and_never_the_v
 ) -> None:
     data = "" if answer is None else f"data: {json.dumps({'type': name, 'timestamp': TIME, **answer})}\n"
     last = f"event: {name}\n{data}\n"
-    platform.on("http-bridge", "GET", f"/v1/hpke/tasks/{TASK}", lambda _: [last])
+    platform.on("http-bridge", "GET", f"{TASKS}/{TASK}", lambda _: [last])
     with pytest.raises(DualeAIConnectionError) as caught:
         await sdk.open_task(TASK).result()
     assert f"cannot read: {place}" in str(caught.value)

@@ -1,4 +1,4 @@
-"""Runs the functions of the program for the Tasks that one SDK hands over."""
+"""Runs the declared functions for the Tasks that one SDK hands over."""
 
 import asyncio
 import contextvars
@@ -23,7 +23,7 @@ from typing_extensions import TypeVar
 from dualeai._failures import for_caller
 from dualeai.context import Context
 from dualeai.events.client import TaskStep, call, follow_task, nothing
-from dualeai.events.transport import TASKS, Caller, OutgoingRequest
+from dualeai.events.transport import OutgoingRequest, Target
 from dualeai.exceptions import BusinessError, DualeAIError
 from dualeai.models.bridge import (
     AgentRegistrationMessage,
@@ -42,7 +42,7 @@ log = logging.getLogger("dualeai")
 T = TypeVar("T")
 
 _LATE: Final = "The function gave no answer in time."
-_STOPPED: Final = "The program stopped before this function ended."
+_STOPPED: Final = "The SDK Tool Host stopped before this function ended."
 
 
 @dataclass(frozen=True)
@@ -128,7 +128,7 @@ class ToolHost:
         tools = dict(self._tools)
         offered = [tool.published for _, tool in sorted(tools.items())]
         written = json.dumps([tool.model_dump(mode="json", by_alias=True) for tool in offered], sort_keys=True)
-        # Not before: a client can be made before `os.fork()`, and each program has its own.
+        # Not before: a client can be made before `os.fork()`, and each process has its own.
         self._process_id = self._process_id or uuid4()
         # Not checked here: each function was, and Duale AI says itself that there are too many of them.
         message = AgentRegistrationMessage.model_construct(
@@ -141,8 +141,8 @@ class ToolHost:
             sdk_version=__version__,
         )
 
-        def request(caller: Caller) -> OutgoingRequest:
-            body = message.model_copy(update={"agent_id": caller.agent_id})
+        def request(target: Target) -> OutgoingRequest:
+            body = message.model_copy(update={"agent_id": target.agent_id})
             return OutgoingRequest(
                 "POST",
                 "/v1/hpke/agent/registration",
@@ -227,7 +227,7 @@ class ToolHost:
         tool = self._tools.get(use.name)
         if tool is None:
             log.warning(
-                'A Task called "%s", which this program does not declare: another program uses the same Agent. This '
+                'A Task called "%s", which this SDK Tool Host does not declare: another one uses the same Agent. This '
                 "one declares %s.",
                 use.name,
                 ", ".join(sorted(self._tools)),
@@ -287,7 +287,7 @@ async def _answer(asked: _Call) -> None:
         await call(
             context,
             "http-bridge",
-            lambda _: OutgoingRequest("POST", TASKS, body, None),
+            lambda target: OutgoingRequest("POST", target.tasks_path, body, None),
             read=nothing,
             task_id=asked.ctx.task_id,
             patient=True,
@@ -318,7 +318,7 @@ async def _answer(asked: _Call) -> None:
 
 
 async def _result_of(asked: _Call) -> BridgeToolResultSuccess | BridgeToolResultError:
-    """Run the function until its time limit, or until the program stops waiting for it."""
+    """Run the function until its time limit, or until the SDK stops waiting for it."""
     name, stopped = asked.use.name, asked.context.serving.stopped
     function = asked.context.start(_run(asked), name=f"running {name}", variables=contextvars.copy_context())
     try:
@@ -373,7 +373,7 @@ async def _run(asked: _Call) -> str | dict[str, JsonValue]:
 
 
 def _in_thread(asked: _Call, arguments: dict[str, object]) -> asyncio.Future[object]:
-    """Run a plain function in a thread of its own, which never holds the end of the program."""
+    """Run a plain function in a thread of its own, which never holds the end of the process."""
     loop = asyncio.get_running_loop()
     done: asyncio.Future[object] = loop.create_future()
     context = contextvars.copy_context()
@@ -395,10 +395,10 @@ def _in_thread(asked: _Call, arguments: dict[str, object]) -> asyncio.Future[obj
         except Exception as error:  # noqa: BLE001 -- for the caller, in the other thread
             # A future refuses `StopIteration`.
             failure = _as_failure(error) if isinstance(error, StopIteration) else error
-        except BaseException as error:  # noqa: BLE001 -- such as `sys.exit()`, which ends no program from a thread
+        except BaseException as error:  # noqa: BLE001 -- such as `sys.exit()`, which ends no process from a thread
             failure = _as_failure(error)
         with suppress(RuntimeError):
-            # The event loop is closed when the program ended without waiting.
+            # The event loop can be closed already: nobody waits for this thread.
             loop.call_soon_threadsafe(settle, value, failure)
 
     # Not a pool: Python waits for each thread of a pool before it ends.
@@ -414,7 +414,7 @@ def _as_failure(error: BaseException) -> RuntimeError:
 
 @types.coroutine
 def _watched(asked: _Call, work: Coroutine[object, object, T]) -> Generator[object, object, T]:
-    """Run a coroutine as `await` does, and name the one that holds the whole program: another one would fail for it."""
+    """Run a coroutine as `await` does, and name the one that holds the whole event loop: others would fail for it."""
     step = partial(work.send, None)
     while True:
         started = time.monotonic()
@@ -426,8 +426,8 @@ def _watched(asked: _Call, work: Coroutine[object, object, T]) -> Generator[obje
             held = time.monotonic() - started
             if held > asked.context.timing.held.total_seconds():
                 log.warning(
-                    '"%s" held the whole program for %.1f s without an await. Declare it with def: the SDK then runs '
-                    "it in a thread.",
+                    '"%s" held the whole event loop for %.1f s without an await. Declare it with def: the SDK then '
+                    "runs it in a thread.",
                     asked.use.name,
                     held,
                     extra=asked.facts,

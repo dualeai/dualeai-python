@@ -15,12 +15,11 @@ from typing_extensions import TypedDict
 
 from dualeai import DualeAISDK, ResultValidationError, create_sdk
 from dualeai.models.response_format import JsonSchemaResponseFormat
-from tests.support.live_task import LiveTask
+from tests.support.live_task import TASKS, LiveTask
 from tests.support.platform import Platform, Received, Reply
 from tests.support.shared import sdk_on
 
 TASK = "order-1042"
-TASKS = "/v1/hpke/tasks"
 
 
 class Offer(BaseModel):
@@ -47,7 +46,7 @@ class Color(Enum):
 
 
 class Asked:
-    """One Task that asks for a form of result: what Duale AI receives, and what the program gets back."""
+    """One Task that asks for a form of result: what Duale AI receives, and what `result()` gives."""
 
     def __init__(self, platform: Platform, sdk: DualeAISDK) -> None:
         self.platform = platform

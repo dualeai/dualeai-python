@@ -170,3 +170,4 @@ async def refused(sdk: DualeAISDK, schema: Mapping[str, object]) -> None:
     sdk.tool(why_it_stopped)  # type: ignore
     sdk.tool(description="x", timeout=5)  # type: ignore
     create_sdk("dualeai_0")  # type: ignore
+    create_sdk(agent="invoice-review")  # type: ignore

@@ -1,4 +1,4 @@
-"""CodSpeed benchmarks of the work that a program pays for each request, each event of a Task and each call of a Tool.
+"""CodSpeed benchmarks of what the SDK costs for each request, each event of a Task and each call of a Tool.
 
 Run them with `make test-bench`. CodSpeed keeps the CPU and memory signals: this file sets no threshold. Each benchmark
 checks what its fixed input gives, outside of what is measured.
@@ -54,12 +54,15 @@ class TestConfigValidation:
     """The options of a client."""
 
     def test_config_create_minimal(self, benchmark: BenchmarkFixture) -> None:
-        settings = benchmark(lambda: Settings(token=TOKEN, endpoint=...))
+        settings = benchmark(lambda: Settings(token=TOKEN, agent_id=..., endpoint=...))
         assert settings.read().token.get_secret_value() == TOKEN
 
     def test_config_create_full(self, benchmark: BenchmarkFixture) -> None:
-        settings = benchmark(lambda: Settings(token=TOKEN, endpoint="https://api.example.com"))
-        assert settings.read().endpoint == "https://api.example.com"
+        settings = benchmark(
+            lambda: Settings(token=TOKEN, agent_id="invoice-review", endpoint="https://api.example.com")
+        )
+        config = settings.read()
+        assert (config.agent_id, config.endpoint) == ("invoice-review", "https://api.example.com")
 
 
 class TestModelValidation:

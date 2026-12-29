@@ -21,11 +21,12 @@ from dualeai import (
     FileData,
     RoutingPolicy,
 )
-from tests.support.live_task import LiveTask
-from tests.support.platform import CUT, EXCHANGE, Platform, Received, Reply, problem, refused
+from dualeai.sdk import connected_sdk
+from tests.support.libraries import Libraries
+from tests.support.live_task import TASKS, LiveTask
+from tests.support.platform import CUT, EXCHANGE, Platform, Received, Reply, Service, problem, refused
 from tests.support.shared import OPENING, QUICK, completed, event, sdk_on
 
-TASKS = "/v1/hpke/tasks"
 REGISTRATION = "/v1/hpke/agent/registration"
 TENANT = "/v1/hpke/tenants/acme-tenant"
 
@@ -87,7 +88,7 @@ async def test_every_option_reaches_duale_ai_in_its_own_words(platform: Platform
             "response_stream": True,
         }
     ]
-    assert platform.received[0].identity == "agent:stock-desk"
+    assert platform.received[0].identity == "service_account:stock-desk"
 
 
 async def test_a_request_without_options_leaves_every_choice_to_duale_ai(platform: Platform, sdk: DualeAISDK) -> None:
@@ -159,7 +160,7 @@ async def test_the_files_come_first_then_the_functions_then_the_task_which_names
     file = FileData(data=data, filename="stock.txt", description="Counted today")
     await sdk.ask("How many units?", files=[file], task_id="order-1042")
     paths = [one.path for one in platform.received]
-    files = [index for index, path in enumerate(paths) if path.startswith(TENANT)]
+    files = [index for index, one in enumerate(platform.received) if one.service == "libraries"]
     assert max(files) < paths.index(REGISTRATION) < paths.index(TASKS)
     assert platform.bodies(TENANT) == [{"path": "agent/stock-desk/task/order-1042"}]
     assert handed_over(platform)[0]["attachments"] == [
@@ -167,9 +168,7 @@ async def test_the_files_come_first_then_the_functions_then_the_task_which_names
     ]
 
 
-async def test_without_a_function_nothing_reads_the_task_until_the_program_does(
-    platform: Platform, sdk: DualeAISDK
-) -> None:
+async def test_without_a_function_the_sdk_never_reads_the_task_by_itself(platform: Platform, sdk: DualeAISDK) -> None:
     LiveTask(platform, "order-1042")
     await sdk.ask("Work.", task_id="order-1042")
     # Time for a reading, if something starts one.
@@ -221,7 +220,7 @@ async def test_a_lost_submission_says_how_to_never_start_a_second_task(platform:
     assert "can be running" not in str(crowded.value)
 
 
-async def test_a_program_that_stops_waiting_learns_how_to_go_on(platform: Platform, sdk: DualeAISDK) -> None:
+async def test_a_call_that_is_given_up_says_how_to_go_on(platform: Platform, sdk: DualeAISDK) -> None:
     arrived = asyncio.Event()
 
     async def never(_: Received) -> Reply:
@@ -268,13 +267,100 @@ async def test_a_refusal_says_why_and_for_which_task_and_is_not_tried_again(
         await sdk.ask("Say hello.")
 
 
+async def test_two_clients_with_one_token_each_work_for_their_own_agent(platform: Platform) -> None:
+    libraries = Libraries(platform)
+    platform.on("http-bridge", "POST", REGISTRATION, lambda _: Reply(202))
+    platform.on("http-bridge", "POST", re.compile("/tasks$"), lambda _: Reply(202))
+
+    async def work(agent_id: str) -> None:
+        async with connected_sdk(
+            token=platform.token, agent_id=agent_id, endpoint=platform.endpoint, timing=QUICK
+        ) as sdk:
+            declare(sdk)
+            await sdk.ask("Read it.", task_id=f"task-of-{agent_id}", files=[FileData(agent_id.encode(), "order.txt")])
+
+    await asyncio.gather(work("invoice-review"), work("contract-review"))
+    tasks = [
+        (one.path, one.body["task_id"])
+        for one in platform.received
+        if one.path.endswith("/tasks") and isinstance(one.body, dict)
+    ]
+    assert sorted(tasks) == [
+        ("/v1/hpke/tenants/acme-tenant/agents/contract-review/tasks", "task-of-contract-review"),
+        ("/v1/hpke/tenants/acme-tenant/agents/invoice-review/tasks", "task-of-invoice-review"),
+    ]
+    offers = [one["agent_id"] for one in platform.bodies(REGISTRATION) if isinstance(one, dict)]
+    assert sorted(offers) == ["contract-review", "invoice-review"]
+    assert sorted(libraries.paths) == [
+        "agent/contract-review/task/task-of-contract-review",
+        "agent/invoice-review/task/task-of-invoice-review",
+    ]
+    assert {one.identity for one in platform.received} == {"service_account:stock-desk"}
+    assert platform.outer_count("POST", EXCHANGE) == 1
+
+
+async def ask_with_a_file(sdk: DualeAISDK) -> object:
+    return await sdk.ask("Read it.", task_id="order-1042", files=[FileData(b"Four desks.", "order.txt")])
+
+
+async def ask_with_a_function(sdk: DualeAISDK) -> object:
+    declare(sdk)
+    return await sdk.ask("Read it.", task_id="order-1042")
+
+
+FORBIDDEN = Reply(403, problem(403, "AUTHORIZATION_FAILED", "The caller lacks permission for this request."))
+
+
+@pytest.mark.parametrize(
+    ("service", "method", "path", "work"),
+    [
+        ("libraries", "POST", TENANT, ask_with_a_file),
+        ("http-bridge", "POST", REGISTRATION, ask_with_a_function),
+        ("http-bridge", "POST", TASKS, lambda sdk: sdk.ask("Read it.", task_id="order-1042")),
+        ("http-bridge", "GET", f"{TASKS}/order-1042", lambda sdk: sdk.open_task("order-1042").result()),
+        ("http-bridge", "POST", f"{TASKS}/order-1042/stop", lambda sdk: sdk.open_task("order-1042").stop("Wrong list")),
+    ],
+    ids=["the folder of its files", "its functions", "the Task", "its events", "its stop"],
+)
+async def test_when_the_agent_is_refused_the_error_names_the_setting(
+    platform: Platform,
+    sdk: DualeAISDK,
+    *,
+    service: Service,
+    method: str,
+    path: str,
+    work: Callable[[DualeAISDK], Awaitable[object]],
+) -> None:
+    platform.on(service, method, path, lambda _: FORBIDDEN)
+    with pytest.raises(DualeAIAuthError) as wrong:
+        await work(sdk)
+    for words in ("The caller lacks permission", "DUALEAI_AGENT_ID", "create_sdk(agent_id=…)"):
+        assert words in str(wrong.value)
+    assert (wrong.value.code, wrong.value.retryable) == ("AUTHORIZATION_FAILED", False)
+    assert wrong.value.task_id == "order-1042"
+
+
+async def test_a_refusal_that_the_agent_does_not_cause_names_no_setting(platform: Platform, sdk: DualeAISDK) -> None:
+    platform.on("libraries", "GET", TENANT, lambda _: FORBIDDEN)
+    with pytest.raises(DualeAIAuthError) as wrong:
+        await sdk.libraries.list()
+    ended = problem(401, "AUTHENTICATION_FAILED", "The presented platform token is invalid or expired")
+    platform.on("http-bridge", "POST", TASKS, lambda _: Reply(401, ended))
+    with pytest.raises(DualeAIAuthError, match="token is invalid or expired") as late:
+        await sdk.ask("Read it.")
+    invalid = problem(422, "VALIDATION_ERROR", "The request is not valid.")
+    platform.on("http-bridge", "POST", TASKS, lambda _: Reply(422, invalid))
+    with pytest.raises(BusinessError) as refusal:
+        await sdk.ask("Read it.")
+    assert "agent" not in f"{wrong.value} {late.value} {refusal.value}".lower()
+
+
 async def test_when_the_functions_cannot_be_offered_each_call_raises_for_its_own_task(platform: Platform) -> None:
     platform.on("http-bridge", "POST", TASKS, lambda _: Reply(202))
     async with sdk_on(platform, replace(QUICK, attempts=1)) as sdk:
         declare(sdk)
-        platform.intercept(
-            lambda one: refused(403, "AUTHORIZATION_FAILED", "Not accepted") if one.path == EXCHANGE else None
-        )
+        refusal = refused(401, "AUTHENTICATION_FAILED", "Service token is not valid")
+        platform.intercept(lambda one: refusal if one.path == EXCHANGE else None)
         with pytest.raises(DualeAIAuthError) as wrong:
             await sdk.ask("One.", task_id="order-1042")
         assert wrong.value.task_id == "order-1042"

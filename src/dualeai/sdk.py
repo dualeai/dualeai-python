@@ -23,14 +23,14 @@ FunctionT = TypeVar("FunctionT", bound=Callable[..., object])
 
 
 class DualeAISDK:
-    """A client of one Agent. `create_sdk()` makes it, and `create_mock_sdk()` of `dualeai.testing` for a test."""
+    """A client of Duale AI. `create_sdk()` makes it, and `create_mock_sdk()` of `dualeai.testing` for a test."""
 
     def __init__(self, contexts: Contexts) -> None:
         self._contexts = contexts
         self._tools = ToolHost()
         self._shared = Shared(contexts, self._tools)
         self.libraries = LibrariesClient(contexts)
-        """The Libraries that this Agent can reach."""
+        """The Libraries that the service account can access."""
 
     # `TypeForm[T]` stands alone in its overload: in a union, mypy refuses `result=int | None`. Only a text can be sent
     # while it is written, so the two other forms refuse `streaming=True`.
@@ -85,7 +85,7 @@ class DualeAISDK:
         result: object = None,
         streaming: bool | None = None,
     ) -> AgentResponse[object]:
-        """Delegate a Task. Returns when Duale AI has accepted it: from then on, your program can end without losing it.
+        """Delegate a Task. Returns when Duale AI has accepted it: from then on, your process can end without losing it.
 
         A Task that fails raises in `result()`, not here. When `asyncio.timeout()` ends this call, the Task can have
         started: choose the `task_id` yourself, and the same request finds it.
@@ -126,7 +126,7 @@ class DualeAISDK:
     @overload
     def open_task(self, task_id: str, *, result: TypeForm[T]) -> AgentResponse[T]: ...
     def open_task(self, task_id: str, *, result: object = None) -> AgentResponse[object]:
-        """Open a Task by its ID, and send nothing: an ID that no Task has gives no error.
+        """Open a Task by its ID, and send nothing: a wrong ID, such as the ID of another Agent's Task, gives no error.
 
         Give the `result` of the request to get the same type back. A Task opened this way never calls your functions:
         for that, send the same request again, with the same `task_id`.
@@ -136,7 +136,7 @@ class DualeAISDK:
     def tool(
         self, *function: Never, description: str, timeout: timedelta, name: str | None = None
     ) -> Callable[[FunctionT], FunctionT]:
-        """Declare a function that the Tasks delegated by this program can call.
+        """Declare a function for the Tasks of this client to call.
 
         Do it before `ask()`, and keep the event loop of `ask()` running until the Task ends: give one `asyncio.run()`
         both `ask()` and `result()`.
@@ -145,12 +145,12 @@ class DualeAISDK:
         pydantic. The SDK checks the inputs against the types of the parameters. A parameter of the type `ToolContext`
         gets the call itself.
 
-        A `def` runs in a thread of its own. An `async def` runs with the rest of your program, so it must never block.
+        A `def` runs in a thread of its own. An `async def` runs in your event loop, so it must never block.
         The function returns text, a value that JSON can hold, a model of pydantic, a dataclass, or nothing. When it
         raises, the model reads the name and the message of the error: keep secrets out of both.
 
-        The functions of this program replace those that another one gave the same Agent: use one Agent for each program
-        with functions, in each environment.
+        Your process is then an SDK Tool Host. The last one to offer functions to an Agent replaces those of the others:
+        use one Agent for each set of functions, in each environment.
 
         Args:
             function: Nothing: this goes above a function.
@@ -193,27 +193,43 @@ class DualeAISDK:
         await self.close()
 
 
-def create_sdk(*, token: str | EllipsisType | None = ..., endpoint: str | EllipsisType = ...) -> DualeAISDK:
+def create_sdk(
+    *,
+    token: str | EllipsisType | None = ...,
+    agent_id: str | EllipsisType | None = ...,
+    endpoint: str | EllipsisType = ...,
+) -> DualeAISDK:
     """Make a client. Opens nothing: the first call reads the environment and connects. A wrong option raises here.
 
-    One client serves your whole program, in each event loop and thread: make it once, at the top of a module.
+    One client serves your whole process, in each event loop and thread: make it once, at the top of a module.
 
     Args:
-        token: The API token of your Agent. Without this option, the SDK reads `DUALEAI_TOKEN` at the first call. When
-            the option is there and its value is `None` or empty, the first call is refused: a customer whose token is
-            missing never acts with yours.
+        token: The service token that signs the SDK in. Without this option, the SDK reads `DUALEAI_TOKEN` at the first
+            call. When the option is there and its value is `None` or empty, the first call is refused: a customer whose
+            token is missing never acts with yours.
+        agent_id: The ID of the Agent that does the Tasks, such as `"invoice-review"`. For a second Agent, make a second
+            client. Leave it out when you only use Libraries. Default: `DUALEAI_AGENT_ID`, then the ID of the token's
+            service account: only the account supplied with an Agent has the ID of this Agent. `None` or an empty text
+            is refused as for `token`.
         endpoint: The https address, without a path, that your administrator gives you. Default: `DUALEAI_ENDPOINT`,
             then Duale AI's own address.
     """
-    return connected_sdk(token=token, endpoint=endpoint, timing=TIMING)
+    return connected_sdk(token=token, agent_id=agent_id, endpoint=endpoint, timing=TIMING)
 
 
-def connected_sdk(*, token: str | EllipsisType | None, endpoint: str | EllipsisType, timing: Timing) -> DualeAISDK:
-    """Do `create_sdk()` with the waits of `timing`, so that a test does not wait as long as a program. Not exported."""
-    settings = Settings(token=token, endpoint=endpoint)
+def connected_sdk(
+    *,
+    token: str | EllipsisType | None,
+    agent_id: str | EllipsisType | None,
+    endpoint: str | EllipsisType,
+    timing: Timing,
+) -> DualeAISDK:
+    """Do `create_sdk()` with the waits of `timing`, so that a test waits less than a real call. Not exported."""
+    settings = Settings(token=token, agent_id=agent_id, endpoint=endpoint)
 
     def connect() -> HttpTransport:
         config = settings.read()
-        return HttpTransport(config.endpoint, Credentials(config.endpoint, config.token, CREDENTIAL_TIMING))
+        credentials = Credentials(config.endpoint, config.token, CREDENTIAL_TIMING)
+        return HttpTransport(config.endpoint, credentials, config.agent_id)
 
     return DualeAISDK(Contexts(connect, timing))

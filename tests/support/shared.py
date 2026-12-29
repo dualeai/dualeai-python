@@ -14,12 +14,12 @@ QUICK = replace(TIMING, first_wait=_SOON, last_wait=10 * _SOON, crowded_wait=_SO
 
 
 def sdk_on(platform: Platform, timing: Timing = QUICK) -> DualeAISDK:
-    """A client of the Agent `stock-desk`, on the platform of the test.
+    """A client with a token of the service account supplied with the Agent `stock-desk`.
 
     Only a limit that the test expects to reach is short. One that it must not reach leaves room for a slow computer: no
     test here checks a speed.
     """
-    return connected_sdk(token=platform.token, endpoint=platform.endpoint, timing=timing)
+    return connected_sdk(token=platform.token, agent_id=..., endpoint=platform.endpoint, timing=timing)
 
 
 def event(number: int, data: dict[str, object]) -> str:

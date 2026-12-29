@@ -12,12 +12,12 @@ import pytest
 from dualeai import DualeAIConnectionError, DualeAISDK, ErrorCode
 from dualeai.context import TIMING
 from tests.support.libraries import ROOT
-from tests.support.live_task import LiveTask, settled, until
+from tests.support.live_task import TASKS, LiveTask, settled, until
 from tests.support.platform import CUT, Answer, Cut, Handler, Platform, Received, Reply, problem
 from tests.support.shared import OPENING, QUICK, SIGN_OF_LIFE, completed, delta, sdk_on
 
 TASK = "order-1042"
-READING = f"/v1/hpke/tasks/{TASK}"
+READING = f"{TASKS}/{TASK}"
 NO_LIBRARY = Reply(200, {"libraries": []})
 OUTAGE = Reply(503, problem(503, "SERVICE_UNAVAILABLE", "Try again"))
 

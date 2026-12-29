@@ -5,10 +5,11 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Self
 
-from tests.support.platform import CUT, Answer, Cut, Platform, Received
+from tests.support.platform import CUT, TENANT, Answer, Cut, Platform, Received
 from tests.support.shared import OPENING, event
 
-TASKS = "/v1/hpke/tasks"
+TASKS = f"/v1/hpke/tenants/{TENANT}/agents/stock-desk/tasks"
+"""Those of the Agent `stock-desk`."""
 _ENDS = ("task.completed", "task.error", "task.stopped")
 
 

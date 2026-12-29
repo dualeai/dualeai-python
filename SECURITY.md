@@ -31,11 +31,11 @@ The latest version on PyPI gets the security fixes. The README lists the [suppor
 
 ### In scope
 
-- The SDK shows an API token, a Task's instructions or result, the values of a Tool call, or an upload address in a log line or an error, or sends it to the wrong place.
-- A Task, a file, or a credential that leaks from one client of `create_sdk()` to another one in the same program.
+- The SDK shows a service token, a Task's instructions or result, the values of a Tool call, or an upload address in a log line or an error, or sends it to the wrong place.
+- A Task, a file, or a credential that leaks from one client of `create_sdk()` to another one in the same process.
 - A defect in the authentication or the encryption of the SDK.
 - An answer of Duale AI, or an input from a model, that makes the SDK run code, read or write a file, open an unexpected connection, or exhaust memory or the processor.
-- A value from a visitor that makes `files` read the disk of your server, unless your program made a `Path` of it.
+- A value from a visitor that makes `files` read the disk of your server, unless you made a `Path` of it.
 - A published package that does not match this repository.
 
 ### Out of scope
@@ -46,7 +46,7 @@ The latest version on PyPI gets the security fixes. The README lists the [suppor
 
 ## What the SDK protects
 
-- **Requests and results are encrypted end to end** between your program and Duale AI, on top of HTTPS. Files, and the request that signs the SDK in with your API token, use HTTPS alone. [End-to-end encryption](https://duale.ai/en/docs/security/end-to-end-encryption) says what a network observer still sees, and what the protection relies on.
+- **Requests and results are encrypted end to end** between the SDK and Duale AI, on top of HTTPS. Files, and the request that signs the SDK in with your service token, use HTTPS alone. [End-to-end encryption](https://duale.ai/en/docs/security/end-to-end-encryption) says what a network observer still sees, and what the protection relies on.
 - **Errors and log lines stay clean.** Those of the SDK never show a token, the text of a request, a result, or an upload address, with two exceptions: `TaskStoppedError` quotes the reason given to `stop()`, and a refused Tool call shows the names that the model wrote in it, never the values. `ResultValidationError` keeps the result in its field `result`, and out of its text. An error of your own function goes to the log as it is.
 - **Only a `Path` reads the disk.** A `str`, such as a name that a visitor sends, is refused. Duale AI receives the name of the file, never its folder. The SDK writes nothing to the disk.
 - **A Tool gets checked input.** The SDK checks what the model sends against the types of your function before it calls it. When the function raises, the model reads the name and the message of the error, never its cause or its traceback.

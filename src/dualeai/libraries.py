@@ -1,4 +1,4 @@
-"""The Libraries that the Agent can reach."""
+"""The Libraries that the service account can access."""
 
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -47,14 +47,14 @@ class LibrariesClient:
     async def create(self, path: str) -> Library:
         """Create the Library, or give back the one that has this path.
 
-        `path` is the whole path, such as `agent/purchasing/contracts` for the Agent `purchasing`. By default, an Agent
-        can use only the paths under `agent/<its ID>/`: any other raises a `DualeAIAuthError`.
+        `path` is the whole path, such as `agent/purchasing/contracts` for the Agent `purchasing`. The service account
+        supplied with this Agent can use only paths under `agent/purchasing/`: any other raises a `DualeAIAuthError`.
         """
         body = checked_request(LibraryCreateRequest, {"path": path}, {})
         return await self._call("POST", [], body, _read_library)
 
     async def list(self) -> tuple[Library, ...]:
-        """Give every Library that this Agent can reach."""
+        """Give every Library that the service account can access."""
         return await self._call("GET", [], None, _read_libraries)
 
     async def get(self, library_id: str) -> Library:
@@ -65,7 +65,7 @@ class LibrariesClient:
     async def update(self, library_id: str, *, path: str | None = None, tags: Tags | None = None) -> Library:
         """Change a Library. What you leave out stays, and `tags` replaces all the tags.
 
-        A new `path` changes who can reach the Library.
+        A new `path` changes who can access the Library.
         """
         change: dict[str, object] = {}
         if path is not None:
@@ -80,7 +80,7 @@ class LibrariesClient:
         return await self._call("PATCH", place, body, _read_library)
 
     async def delete(self, library_id: str) -> None:
-        """Delete a whole Library. Only a person can: with an API token, this raises a `DualeAIAuthError`."""
+        """Delete a whole Library. Only a person can: with a service token, this raises a `DualeAIAuthError`."""
         path = [_checked_id(library_id)]
         await self._call("DELETE", path, None, nothing)
 
@@ -126,9 +126,9 @@ class LibrariesClient:
         return await poll(await self._contexts.current(task_id=None), ended)
 
     async def delete_document(self, library_id: str, document_id: str) -> None:
-        """Delete one document. An Agent needs a permission that the default policy does not give.
+        """Delete one document, which the Dashboard can restore for 30 days.
 
-        The Dashboard can restore the document for 30 days.
+        Needs the permission `library:delete`, which the service account supplied with an Agent does not have.
         """
         path = [_checked_id(library_id), "documents", _checked_id(document_id)]
         await self._call("DELETE", path, None, nothing)

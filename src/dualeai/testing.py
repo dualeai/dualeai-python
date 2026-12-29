@@ -1,7 +1,7 @@
 """A client whose Agent is a function of your test.
 
-Only what leaves the program is replaced: the options, your functions and their checks, the live text, the check of the
-result and the errors are the real ones.
+Only the network is replaced: the options, your functions and their checks, the live text, the check of the result and
+the errors are the real ones.
 """
 
 import asyncio
@@ -26,7 +26,7 @@ from dualeai._failures import connection_lost, known_code, unreachable
 from dualeai._wire import checked_request
 from dualeai.context import TIMING, Contexts
 from dualeai.events.client import TaskEnd, TaskStep
-from dualeai.events.transport import Caller, Method, OutgoingRequest, Service, StorageAnswer
+from dualeai.events.transport import Method, OutgoingRequest, Service, StorageAnswer, Target
 from dualeai.models.bridge import (
     AgentRegistrationMessage,
     BridgeContentDeltaResponse,
@@ -62,7 +62,7 @@ from dualeai.types import ErrorCode
 
 __all__ = ["MockFile", "MockTask", "create_mock_sdk"]
 
-_CALLER: Final = Caller(tenant_id="mock-tenant", agent_id="mock-agent")
+_TARGET: Final = Target(tenant_id="mock-tenant", agent_id="mock-agent")
 _SHORT: Final = replace(
     TIMING,
     # The mock sends no sign of life: a silent Task stays silent.
@@ -283,7 +283,7 @@ class _Tasks:
         """The names of the declared functions."""
         self.lost = False
 
-    # What the program asks
+    # What the SDK asks
 
     def submit(self, request: _NewTask) -> _HeldTask | None:
         """Hold a new Task, and give it when its function must run.
@@ -305,7 +305,7 @@ class _Tasks:
         return held
 
     def known(self, task_id: str) -> _HeldTask | None:
-        """Give a Task, or raise what its function raised: the test is wrong, not the program."""
+        """Give a Task, or raise what its function raised: the test is wrong, not the code that it tests."""
         held = self._tasks.get(task_id)
         if held is not None and held.fault is not None:
             _raise_fault(*held.fault)
@@ -390,7 +390,7 @@ class _Tasks:
             self._break(held, error)
 
     async def call(self, held: _HeldTask, name: str, inputs: Mapping[str, object]) -> _ToolOutput:
-        """Ask the program for a call, and wait for its answer."""
+        """Ask the SDK for a call, and wait for its answer."""
         if name not in self.offered:
             others = f" Declared: {', '.join(self.offered)}." if self.offered else ""
             raise ValueError(
@@ -440,7 +440,7 @@ class _Tasks:
 
     def _tell(self) -> None:
         for loop, changed in list(self._readers):
-            # A program can close its event loop without ending what still reads.
+            # An event loop can be closed while something still reads in it.
             if not loop.is_closed():
                 loop.call_soon_threadsafe(changed.set)
 
@@ -513,7 +513,7 @@ class _Libraries:
             id=UUID(f"{text[:14]}7{text[15:]}"),
             path=path,
             tags={},
-            updated_by=f"agent:{_CALLER.agent_id}",
+            updated_by=f"service_account:{_TARGET.agent_id}",
             updated_at=now,
             created_at=now,
             deleted_at=None,
@@ -575,7 +575,7 @@ def _added(held: _HeldLibrary, sent: LibraryDocumentCreateRequest) -> LibraryDoc
         document_id=document_id,
         library_id=library_id,
         status="queued",
-        location=f"/v1/hpke/tenants/{_CALLER.tenant_id}/{library_id}/documents/{document_id}",
+        location=f"/v1/hpke/tenants/{_TARGET.tenant_id}/{library_id}/documents/{document_id}",
     )
 
 
@@ -601,11 +601,10 @@ class _MemoryTransport:
 
     @asynccontextmanager
     async def send(
-        self, service: Service, request: Callable[[Caller], OutgoingRequest]
+        self, service: Service, request: Callable[[Target], OutgoingRequest]
     ) -> AsyncGenerator[_Answer, None]:
-        asked = request(_CALLER)
-        steps = asked.path.split("/")[3:]
-        sent = _REQUEST.validate_json(asked.body or b"") if steps == ["tasks"] else None
+        asked = request(_TARGET)
+        sent = _REQUEST.validate_json(asked.body or b"") if asked.path == _TARGET.tasks_path else None
         if self._tasks.lost:
             loss = unreachable(ConnectionRefusedError(errno.ECONNREFUSED, ""))
             # The connection never comes back. The answer of a function would be tried until the time limit of its call,
@@ -617,16 +616,18 @@ class _MemoryTransport:
         elif sent is not None:
             await self._take(sent)
             yield _whole(HTTPStatus.ACCEPTED, None)
-        elif asked.method == "GET":
-            async with aclosing(self._tasks.follow(steps[1])) as events:
-                yield _Answer(HTTPStatus.OK, events)
-        elif steps[0] == "agent":
+        elif asked.path.startswith(f"{_TARGET.tasks_path}/"):
+            task_id = asked.path.removeprefix(f"{_TARGET.tasks_path}/").partition("/")[0]
+            if asked.method == "GET":
+                async with aclosing(self._tasks.follow(task_id)) as events:
+                    yield _Answer(HTTPStatus.OK, events)
+            else:
+                stop = TaskStopRequest.model_validate_json(asked.body or b"")
+                yield _whole(HTTPStatus.ACCEPTED, self._tasks.stop(task_id, stop.reason))
+        else:
             offer = AgentRegistrationMessage.model_validate_json(asked.body or b"")
             self._tasks.offered = [one.tool.name for one in offer.tools]
             yield _whole(HTTPStatus.ACCEPTED, None)
-        else:
-            stop = TaskStopRequest.model_validate_json(asked.body or b"")
-            yield _whole(HTTPStatus.ACCEPTED, self._tasks.stop(steps[1], stop.reason))
 
     async def _take(self, request: _NewTask | BridgeToolResultsRequest) -> None:
         """Take a new Task, or the answer of a function."""

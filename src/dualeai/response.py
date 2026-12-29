@@ -19,7 +19,7 @@ from dualeai.attachments import attach_files
 from dualeai.context import Contexts
 from dualeai.events.client import TaskEnd, TaskStep, call, follow_task, log_end, nothing
 from dualeai.events.text import text_steps
-from dualeai.events.transport import TASKS, OutgoingRequest
+from dualeai.events.transport import OutgoingRequest
 from dualeai.exceptions import DualeAIConnectionError
 from dualeai.models.bridge import (
     BridgeTaskCompletedResponse,
@@ -100,7 +100,7 @@ async def hand_over(
         await call(
             context,
             "http-bridge",
-            lambda _: OutgoingRequest("POST", TASKS, body, None),
+            lambda target: OutgoingRequest("POST", target.tasks_path, body, None),
             read=nothing,
             task_id=task_id,
             patient=False,
@@ -114,7 +114,7 @@ async def hand_over(
             error.args = (f"{error} {can_be_running(task_id)}",)
         raise
     log.info("Task %s was accepted.", task_id, extra={"task_id": task_id})
-    # This call can end while the program closes: a function that starts then would be cut in the middle.
+    # This call can end while the SDK closes: a function that starts then would be cut in the middle.
     if not shared.contexts.refused:
         shared.tools.serve(context, task_id)
     return AgentResponse(shared, task_id, reader)
@@ -187,9 +187,10 @@ class AgentResponse(Generic[T_co]):
     async def result(self) -> T_co:
         """Wait for the end of the Task and give its result.
 
-        With a wrong ID, or after 30 days, it waits without an error: `asyncio.timeout()` around it ends the wait, never
-        the Task. Raises a `TaskFailedError`, a `TaskStoppedError`, or a `ResultValidationError` when the result does
-        not have the type that was asked for. A `DualeAIConnectionError` says nothing of the Task: call it again.
+        With a wrong ID, such as the ID of another Agent's Task, or after 30 days, it waits without an error:
+        `asyncio.timeout()` around it ends the wait, never the Task. Raises a `TaskFailedError`, a `TaskStoppedError`,
+        or a `ResultValidationError` when the result does not have the type that was asked for. A
+        `DualeAIConnectionError` says nothing of the Task: call it again.
         """
         context = await self._shared.contexts.current(task_id=self.task_id)
         try:
@@ -241,7 +242,7 @@ class AgentResponse(Generic[T_co]):
         accepted = await call(
             await self._shared.contexts.current(task_id=self.task_id),
             "http-bridge",
-            lambda _: OutgoingRequest("POST", f"{TASKS}/{self.task_id}/stop", body, None),
+            lambda target: OutgoingRequest("POST", f"{target.tasks_path}/{self.task_id}/stop", body, None),
             read=lambda data: read_wire_model(WireStopAccepted, data, "the answer to stop()"),
             task_id=self.task_id,
             patient=False,

@@ -42,7 +42,7 @@ LIBRARY_SENT: dict[str, object] = {
     "id": LIBRARY,
     "path": "contracts/2026",
     "tags": TAGS,
-    "updated_by": "agent:stock-desk",
+    "updated_by": "service_account:stock-desk",
     "updated_at": "2026-12-27T20:00:00.123456Z",
     "created_at": "2026-12-01T08:30:00+01:00",
     "deleted_at": None,
@@ -51,7 +51,7 @@ LIBRARY_READ = Library(
     id=LIBRARY,
     path="contracts/2026",
     tags=TAGS,
-    updated_by="agent:stock-desk",
+    updated_by="service_account:stock-desk",
     updated_at=datetime(2026, 12, 27, 20, 0, 0, 123456, tzinfo=UTC),
     created_at=datetime(2026, 12, 1, 8, 30, tzinfo=timezone(timedelta(hours=1))),
 )
@@ -165,7 +165,7 @@ async def test_a_document_says_why_it_failed_also_with_the_words_of_a_later_vers
             retryable=False,
             trace_id=trace_id,
         )
-        # A program that saves or prints a document finds the words of Duale AI, and nothing of this package.
+        # A document that is saved or printed shows the words of Duale AI, and nothing of this package.
         assert (repr(document.status), repr(document.failure.code)) == (repr(status), repr(code))
 
 
@@ -224,7 +224,7 @@ async def test_wait_for_document_reads_often_at_first_then_at_the_longest_wait(p
     assert first < longest <= last < 2 * longest
 
 
-async def test_only_the_program_limits_the_wait_for_a_document(platform: Platform, sdk: DualeAISDK) -> None:
+async def test_only_the_caller_limits_the_wait_for_a_document(platform: Platform, sdk: DualeAISDK) -> None:
     async with asyncio.timeout(10):
         with pytest.raises(TimeoutError):
             async with asyncio.timeout(None) as limit:

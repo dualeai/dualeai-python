@@ -4,7 +4,7 @@
 # ///
 """A page that delegates a Task and follows it: uv run examples/follow_task.py, then http://localhost:8000.
 
-Needs DUALEAI_TOKEN. Before you put it online, put your own sign-in in `signed_in_person()`.
+Needs DUALEAI_TOKEN and DUALEAI_AGENT_ID. Before you put it online, put your own sign-in in `signed_in_person()`.
 """
 
 import json

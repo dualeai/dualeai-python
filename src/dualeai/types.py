@@ -98,7 +98,7 @@ class RoutingPolicy(TypedDict, total=False):
 
 @dataclass(frozen=True)
 class FileData:
-    """A file that your program holds in memory or has open.
+    """A file that you hold in memory or have open.
 
     An open file is one that `open(…, "rb")` gives, or the file inside an upload, such as `upload.file` in FastAPI. The
     SDK reads it from its start and never closes it. Do not give it to two calls at the same time. The Agent reads
@@ -137,7 +137,7 @@ class Library:
     path: str
     tags: Tags
     updated_by: str
-    """`"agent:"` or `"user:"`, then the ID."""
+    """`"user:"`, `"agent:"` or `"service_account:"`, then the ID."""
     updated_at: datetime
     created_at: datetime
 

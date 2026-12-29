@@ -13,7 +13,7 @@ from typing_extensions import TypeVar
 from dualeai._failures import answer_error, connection_lost, for_caller, problem_of
 from dualeai._wire import read_wire_model
 from dualeai.context import Context, Limit
-from dualeai.events.transport import TASKS, Answer, Caller, OutgoingRequest, Service
+from dualeai.events.transport import Answer, OutgoingRequest, Service, Target
 from dualeai.exceptions import DualeAIError
 from dualeai.models.bridge import (
     BridgeContentDeltaResponse,
@@ -40,6 +40,12 @@ _EVENTS: Final[dict[str, type[TaskEnd | TaskStep]]] = {
 _LONGEST_WAIT: Final = timedelta(seconds=60)
 """A longer wait asked by Duale AI becomes an error that says how long. A `patient` caller waits it."""
 
+_CHECK_THE_AGENT: Final = (
+    "Check the Agent: DUALEAI_AGENT_ID or create_sdk(agent_id=…) names it, by the ID on its page in the Platform. "
+    "Without this setting, the SDK uses the ID of the token's service account."
+)
+"""A service token does not say which Agent works, and a wrong Agent is refused in the words of a missing permission."""
+
 Progress: TypeAlias = Callable[[], None]
 """Something works: the failures before it no longer count."""
 
@@ -51,7 +57,7 @@ def nothing(_: bytes) -> None:
 async def call(
     context: Context,
     service: Service,
-    request: Callable[[Caller], OutgoingRequest],
+    request: Callable[[Target], OutgoingRequest],
     *,
     read: Callable[[bytes], T],
     task_id: str | None,
@@ -62,16 +68,21 @@ async def call(
     async def once(limit: Limit, _: Progress) -> T:
         limit.within(context.timing.call)
         async with context.transport.send(service, request) as answer:
-            await refuse_failure(answer)
+            # The files of a Task go to the folder of its Agent.
+            await _refuse_failure(answer, names_agent=service == "http-bridge" or task_id is not None)
             return read(await answer.read())
 
     return await attempt(context, once, task_id=task_id, patient=patient)
 
 
-async def refuse_failure(answer: Answer) -> None:
-    """Raise the error of an answer that is not a success."""
-    if not HTTPStatus.OK <= answer.status < HTTPStatus.MULTIPLE_CHOICES:
-        raise answer_error(answer.status, problem_of(await answer.read()))
+async def _refuse_failure(answer: Answer, *, names_agent: bool) -> None:
+    """Raise the error of an answer that is not a success. `names_agent` says that the request depends on the Agent."""
+    if HTTPStatus.OK <= answer.status < HTTPStatus.MULTIPLE_CHOICES:
+        return
+    error = answer_error(answer.status, problem_of(await answer.read()))
+    if names_agent and answer.status == HTTPStatus.FORBIDDEN:
+        error.args = (f"{error} {_CHECK_THE_AGENT}",)
+    raise error
 
 
 async def attempt(
@@ -139,14 +150,14 @@ async def follow_task(context: Context, task_id: str, on_step: Callable[[TaskSte
     silence = context.timing.silence
     last_event_id: str | None = None
 
-    def request(_: Caller) -> OutgoingRequest:
-        return OutgoingRequest("GET", f"{TASKS}/{task_id}", None, last_event_id)
+    def request(target: Target) -> OutgoingRequest:
+        return OutgoingRequest("GET", f"{target.tasks_path}/{task_id}", None, last_event_id)
 
     async def once(limit: Limit, progress: Progress) -> TaskEnd:
         nonlocal last_event_id
         limit.within(silence)
         async with context.transport.send("http-bridge", request) as answer:
-            await refuse_failure(answer)
+            await _refuse_failure(answer, names_agent=True)
             async for data in answer.iter_sse():
                 limit.within(silence)
                 # The encryption gives whole blocks, whose lines end with LF.

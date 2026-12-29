@@ -2,12 +2,10 @@
 # requires-python = ">=3.11"
 # dependencies = ["dualeai~=0.5.0"]
 # ///
-"""Creates a Library, adds a document, and reads both back.
-
-Needs DUALEAI_TOKEN, and `library:read` and `library:write` on `library:examples/library-management/*`.
-"""
+"""Creates a Library, adds a document, and reads both back. Needs DUALEAI_TOKEN and DUALEAI_AGENT_ID."""
 
 import asyncio
+import os
 from uuid import uuid4
 
 from dualeai import FileData, create_sdk
@@ -16,7 +14,7 @@ sdk = create_sdk()
 
 
 async def main() -> None:
-    library = await sdk.libraries.create(f"examples/library-management/{uuid4()}")
+    library = await sdk.libraries.create(f"agent/{os.environ['DUALEAI_AGENT_ID']}/library-management/{uuid4()}")
     library = await sdk.libraries.update(library.id, tags={"purpose": "example"})
     print(f"Library {library.id}: {library.path}")
 

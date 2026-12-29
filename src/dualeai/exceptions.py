@@ -43,7 +43,7 @@ class DualeAIError(Exception):
 
 
 class DualeAIAuthError(DualeAIError):
-    """The token or a permission is refused."""
+    """The token or a permission is refused. A wrong `agent_id` shows as a missing permission."""
 
 
 class BusinessError(DualeAIError):

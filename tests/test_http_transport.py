@@ -1,4 +1,4 @@
-"""What leaves the program, over real TLS and real encryption."""
+"""What the SDK sends, over real TLS and real encryption."""
 
 import asyncio
 import gc
@@ -16,9 +16,15 @@ from pydantic import SecretStr
 from dualeai._platform_token import CREDENTIAL_TIMING, Credentials
 from dualeai.events.http_transport import HttpTransport
 from dualeai.events.transport import Method, OutgoingRequest, Transport
-from dualeai.exceptions import BusinessError, ConfigurationError, DualeAIConnectionError, DualeAIError
+from dualeai.exceptions import (
+    BusinessError,
+    ConfigurationError,
+    DualeAIAuthError,
+    DualeAIConnectionError,
+    DualeAIError,
+)
 from tests.support.certificate import server_context
-from tests.support.live_task import until
+from tests.support.live_task import TASKS, until
 from tests.support.platform import (
     BRIDGE,
     CUT,
@@ -29,6 +35,8 @@ from tests.support.platform import (
     Platform,
     Received,
     Reply,
+    problem,
+    refused,
     running_platform,
 )
 from tests.support.proxy import running_proxy
@@ -44,7 +52,7 @@ async def transport(platform: Platform) -> AsyncIterator[Transport]:
 
 
 def open_transport(endpoint: str, token: str) -> HttpTransport:
-    return HttpTransport(endpoint, Credentials(endpoint, SecretStr(token), CREDENTIAL_TIMING))
+    return HttpTransport(endpoint, Credentials(endpoint, SecretStr(token), CREDENTIAL_TIMING), None)
 
 
 async def send(to: Transport, path: str, *, method: Method = "GET", body: bytes | None = None) -> tuple[int, bytes]:
@@ -52,7 +60,7 @@ async def send(to: Transport, path: str, *, method: Method = "GET", body: bytes 
         return answer.status, await answer.read()
 
 
-async def failure_of(to: Transport, path: str = "/v1/hpke/tasks", *, body: bytes | None = None) -> DualeAIError:
+async def failure_of(to: Transport, path: str = TASKS, *, body: bytes | None = None) -> DualeAIError:
     with pytest.raises(DualeAIError) as caught:
         await send(to, path, method="GET" if body is None else "POST", body=body)
     return caught.value
@@ -67,21 +75,21 @@ def sent(platform: Platform) -> dict[str, int]:
 
 
 async def twenty(to: Transport) -> list[int]:
-    return [status for status, _ in await asyncio.gather(*(send(to, "/v1/hpke/tasks/task-0001") for _ in range(20)))]
+    return [status for status, _ in await asyncio.gather(*(send(to, f"{TASKS}/task-0001") for _ in range(20)))]
 
 
 async def test_a_service_reads_the_request_and_its_answer_comes_back(platform: Platform, transport: Transport) -> None:
-    platform.on("http-bridge", "POST", "/v1/hpke/tasks", lambda _: Reply(202, {"accepted": True}))
+    platform.on("http-bridge", "POST", TASKS, lambda _: Reply(202, {"accepted": True}))
     body = '{"objective": "Compare the offers — été 🚚"}'.encode()
-    assert await send(transport, "/v1/hpke/tasks?a=1", method="POST", body=body) == (202, b'{"accepted": true}')
+    assert await send(transport, f"{TASKS}?a=1", method="POST", body=body) == (202, b'{"accepted": true}')
     assert platform.received == [
         Received(
             service="http-bridge",
             method="POST",
-            path="/v1/hpke/tasks?a=1",
+            path=f"{TASKS}?a=1",
             headers={"content-type": "application/json"},
             body={"objective": "Compare the offers — été 🚚"},
-            identity="agent:stock-desk",
+            identity="service_account:stock-desk",
         )
     ]
 
@@ -94,9 +102,9 @@ async def test_a_stream_gives_its_events_as_they_come(platform: Platform, transp
         await first_was_read.wait()
         yield "id: 9:1\ndata: second\n\n"
 
-    platform.on("http-bridge", "GET", "/v1/hpke/tasks/task-0001", lambda _: events())
+    platform.on("http-bridge", "GET", f"{TASKS}/task-0001", lambda _: events())
     blocks = []
-    request = OutgoingRequest("GET", "/v1/hpke/tasks/task-0001", None, "7:1")
+    request = OutgoingRequest("GET", f"{TASKS}/task-0001", None, "7:1")
     async with transport.send("http-bridge", lambda _: request) as answer:
         async for block in answer.iter_sse():
             blocks.append(block)
@@ -105,10 +113,10 @@ async def test_a_stream_gives_its_events_as_they_come(platform: Platform, transp
     assert platform.received[0].headers == {"last-event-id": "7:1"}
 
 
-async def test_on_the_way_a_request_shows_its_program_and_nothing_of_its_content(
+async def test_on_the_way_a_request_shows_the_sdk_and_nothing_of_its_content(
     platform: Platform, transport: Transport
 ) -> None:
-    await send(transport, "/v1/hpke/tasks", method="POST", body=b'{"objective": "a secret plan"}')
+    await send(transport, TASKS, method="POST", body=b'{"objective": "a secret plan"}')
     assert sent(platform) == {"exchanges": 1, "keys": 1, "requests": 1}
     for one in platform.outer:
         assert one.headers["User-Agent"] == f"dualeai-python/{version('dualeai')}"
@@ -136,7 +144,7 @@ async def test_the_first_call_asks_for_the_credential_and_the_key_at_the_same_ti
 async def test_every_call_succeeds_after_a_revocation_and_after_a_new_key_of_the_service(
     platform: Platform, transport: Transport, caplog: pytest.LogCaptureFixture
 ) -> None:
-    platform.on("http-bridge", "GET", "/v1/hpke/tasks/task-0001", lambda _: Reply(200))
+    platform.on("http-bridge", "GET", f"{TASKS}/task-0001", lambda _: Reply(200))
     assert await twenty(transport) == [200] * 20
     assert sent(platform) == {"exchanges": 1, "keys": 1, "requests": 20}
     platform.revoke()
@@ -160,9 +168,9 @@ async def test_an_open_stream_goes_on_when_the_credential_and_the_key_are_replac
         await replaced.wait()
         yield "data: after\n\n"
 
-    platform.on("http-bridge", "GET", "/v1/hpke/tasks/task-0001", lambda _: events())
+    platform.on("http-bridge", "GET", f"{TASKS}/task-0001", lambda _: events())
     blocks = []
-    request = OutgoingRequest("GET", "/v1/hpke/tasks/task-0001", None, None)
+    request = OutgoingRequest("GET", f"{TASKS}/task-0001", None, None)
     async with transport.send("http-bridge", lambda _: request) as answer:
         async for block in answer.iter_sse():
             blocks.append(block)
@@ -214,6 +222,24 @@ async def test_a_service_that_refuses_every_credential_does_not_start_an_exchang
     platform.on("http-bridge", "GET", "/v1/hpke/never", lambda _: Reply(401))
     assert [(await send(transport, "/v1/hpke/never"))[0] for _ in range(5)] == [401] * 5
     assert sent(platform)["exchanges"] == 2
+
+
+async def test_a_service_token_revoked_while_it_is_used_ends_its_calls_with_the_words_of_duale_ai(
+    platform: Platform, transport: Transport
+) -> None:
+    assert (await send(transport, "/v1/hpke/orders"))[0] == 404
+    ended = problem(401, "AUTHENTICATION_FAILED", "The presented platform token is invalid or expired")
+    platform.on("http-bridge", "GET", "/v1/hpke/orders", lambda _: Reply(401, ended))
+    words = (
+        "The service token ...k3Qz was revoked on 3 January 2027. "
+        "An administrator can create a new one on the page of its account."
+    )
+    refusal = refused(401, "AUTHENTICATION_FAILED", words)
+    platform.intercept(lambda one: refusal if one.path == EXCHANGE else None)
+    error = await failure_of(transport, "/v1/hpke/orders")
+    assert type(error) is DualeAIAuthError
+    assert words in str(error)
+    assert (error.code, error.retryable) == ("AUTHENTICATION_FAILED", False)
 
 
 # The encryption accepts a clock from 30 s ahead of the platform to 330 s behind it. The platform gives its time in
@@ -332,11 +358,13 @@ async def test_an_encrypted_answer_that_was_altered_on_the_way_is_an_error_of_th
     assert type(error) is DualeAIConnectionError
 
 
-async def test_a_refusal_of_the_exchange_keeps_the_words_of_duale_ai(platform: Platform) -> None:
+async def test_a_refused_service_token_keeps_the_words_of_duale_ai(platform: Platform) -> None:
     wrong = open_transport(platform.endpoint, "dualeai_not_a_token_of_this_platform")
     error = await failure_of(wrong)
     await wrong.close()
-    assert str(error) == ("Duale AI refused the token or a permission. API token is not valid. (AUTHORIZATION_FAILED)")
+    assert str(error) == (
+        "Duale AI refused the token or a permission. Service token is not valid. (AUTHENTICATION_FAILED)"
+    )
     assert not error.retryable
 
 
@@ -360,8 +388,8 @@ async def test_a_connection_that_is_lost_or_never_opens_can_be_tried_later_and_n
 async def test_an_answer_that_stops_before_its_end_is_a_lost_connection(
     platform: Platform, transport: Transport
 ) -> None:
-    platform.on("http-bridge", "GET", "/v1/hpke/tasks/task-0001", lambda _: ["data: 1\n\n", CUT])
-    request = OutgoingRequest("GET", "/v1/hpke/tasks/task-0001", None, None)
+    platform.on("http-bridge", "GET", f"{TASKS}/task-0001", lambda _: ["data: 1\n\n", CUT])
+    request = OutgoingRequest("GET", f"{TASKS}/task-0001", None, None)
     with pytest.raises(DualeAIConnectionError, match=r"was lost \(\w.*\)\.$") as caught:
         async with transport.send("http-bridge", lambda _: request) as answer:
             async for _ in answer.iter_sse():
@@ -387,14 +415,14 @@ async def test_a_call_that_is_given_up_leaves_no_connection(platform: Platform, 
 async def test_a_request_longer_than_the_encryption_accepts_is_refused_before_it_leaves(
     platform: Platform, transport: Transport
 ) -> None:
-    platform.on("http-bridge", "POST", "/v1/hpke/tasks", lambda one: Reply(202, len(str(one.body))))
+    platform.on("http-bridge", "POST", TASKS, lambda one: Reply(202, len(str(one.body))))
     longest = b'"' + b"x" * (8 * MEBIBYTE - 2) + b'"'
-    assert await send(transport, "/v1/hpke/tasks", method="POST", body=longest) == (202, b"8388606")
+    assert await send(transport, TASKS, method="POST", body=longest) == (202, b"8388606")
     before = len(platform.outer)
     error = await failure_of(transport, body=longest + b" ")
     assert type(error) is BusinessError
     assert "8388609 bytes" in str(error)
-    # The code of a service that answers 413: a program branches on one word.
+    # The code of a service that answers 413: the caller branches on one word.
     assert (error.code, error.retryable, len(platform.outer)) == ("REQUEST_BODY_TOO_LARGE", False, before)
 
 
@@ -419,13 +447,13 @@ async def test_a_part_of_a_file_goes_to_the_storage_with_nothing_of_ours(
     assert len(platform.outer) == 2, "no redirect is followed"
 
 
-async def test_two_tokens_in_one_program_never_act_for_each_other(platform: Platform) -> None:
-    owns = {agent: open_transport(platform.endpoint, platform.token_of(agent)) for agent in ("stock", "night")}
-    await asyncio.gather(*(send(own, f"/v1/hpke/{agent}") for agent, own in owns.items() for _ in range(50)))
+async def test_two_tokens_in_one_process_never_act_for_each_other(platform: Platform) -> None:
+    owns = {account: open_transport(platform.endpoint, platform.token_of(account)) for account in ("stock", "night")}
+    await asyncio.gather(*(send(own, f"/v1/hpke/{account}") for account, own in owns.items() for _ in range(50)))
     for own in owns.values():
         await own.close()
     assert len(platform.received) == 100
-    assert all(one.identity == f"agent:{one.path.removeprefix('/v1/hpke/')}" for one in platform.received)
+    assert all(one.identity == f"service_account:{one.path.removeprefix('/v1/hpke/')}" for one in platform.received)
     assert sent(platform)["exchanges"] == 2
 
 
@@ -444,11 +472,11 @@ async def test_a_proxy_of_a_kind_that_cannot_be_used_is_named(
 async def test_every_request_goes_through_the_proxy_of_the_environment(
     platform: Platform, monkeypatch: pytest.MonkeyPatch, given: str
 ) -> None:
-    platform.on("http-bridge", "GET", "/v1/hpke/tasks", lambda _: Reply(200))
+    platform.on("http-bridge", "GET", TASKS, lambda _: Reply(200))
     async with running_proxy() as proxy:
         monkeypatch.setenv("HTTPS_PROXY", given.format(address=proxy.address))
         transport = open_transport(platform.endpoint, platform.token)
-        assert (await send(transport, "/v1/hpke/tasks"))[0] == 200
+        assert (await send(transport, TASKS))[0] == 200
         await transport.close()
         # The exchange, and the connection that the key and the request share.
         host = platform.endpoint.removeprefix("https://")
@@ -457,7 +485,7 @@ async def test_every_request_goes_through_the_proxy_of_the_environment(
 
         monkeypatch.setenv("NO_PROXY", "localhost")
         direct = open_transport(platform.endpoint, platform.token)
-        assert (await send(direct, "/v1/hpke/tasks"))[0] == 200
+        assert (await send(direct, TASKS))[0] == 200
         await direct.close()
         assert len(proxy.heads) == 2
 
@@ -470,7 +498,7 @@ async def test_a_proxy_that_refuses_is_named_without_its_password(
         monkeypatch.setenv("HTTPS_PROXY", f"http://user:s3cret@{proxy.address}")
         transport = open_transport(platform.endpoint, platform.token)
         if later:
-            # The program has its credential, and its connection is lost.
+            # The SDK has its credential, and its connection is lost.
             platform.on("http-bridge", "GET", "/v1/hpke/cut", lambda _: CUT)
             await failure_of(transport, "/v1/hpke/cut")
         proxy.refusal = "407 Proxy Authentication Required"

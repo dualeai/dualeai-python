@@ -1,4 +1,4 @@
-"""The functions of the program: they are called, they answer, and they end."""
+"""The declared functions: they are called, they answer, and they end."""
 
 import asyncio
 import contextvars
@@ -374,7 +374,7 @@ async def test_half_a_character_in_an_error_reaches_the_model_repaired(desk: Des
     assert await outcome(desk, lookup) == error("StockError: cut \ufffd")
 
 
-async def test_a_plain_function_that_ends_its_thread_does_not_end_the_program(desk: Desk) -> None:
+async def test_a_plain_function_that_ends_its_thread_does_not_end_the_process(desk: Desk) -> None:
     def lookup() -> None:
         sys.exit("wrong setting")
 
@@ -451,7 +451,7 @@ async def test_a_method_and_a_decorated_function_work_as_they_are(desk: Desk) ->
     }
 
 
-async def test_a_function_that_holds_the_whole_program_is_named(
+async def test_a_function_that_holds_the_whole_event_loop_is_named(
     platform: Platform, caplog: pytest.LogCaptureFixture
 ) -> None:
     async with a_desk(platform, caplog, replace(CLOSING, held=timedelta(milliseconds=200))) as desk:
@@ -472,8 +472,8 @@ async def test_a_function_that_holds_the_whole_program_is_named(
         await until(lambda: len(desk.results) == 2)
         [told] = desk.problems()
         assert re.fullmatch(
-            r'"slow" held the whole program for 0\.\d s without an await\. Declare it with def: the SDK then runs it '
-            r"in a thread\.",
+            r'"slow" held the whole event loop for 0\.\d s without an await\. Declare it with def: the SDK then runs '
+            r"it in a thread\.",
             told.getMessage(),
         )
         assert vars(told)["task_id"] == TASK
@@ -707,21 +707,23 @@ async def test_the_calls_are_served_through_lost_connections_however_long_they_l
     assert [record.levelname for record in desk.problems()] == ["WARNING"]
 
 
-async def test_a_reading_that_is_refused_is_told_once_and_the_program_goes_on(desk: Desk) -> None:
+async def test_a_reading_that_is_refused_is_told_once_and_the_sdk_goes_on(desk: Desk) -> None:
     @desk.sdk.tool(description="Look.", timeout=LONG)
     async def lookup() -> str:
         return "ran"
 
-    desk.task.instead.append(Reply(403, problem(403, "AUTHORIZATION_FAILED", "The token was revoked.")))
+    desk.task.instead.append(
+        Reply(403, problem(403, "AUTHORIZATION_FAILED", "The caller lacks permission for this request."))
+    )
     await desk.serve()
     await until(desk.problems)
-    # The same Task can be delegated again, with a token that works.
+    # The same Task can be delegated again, once the permission is back.
     await desk.serve()
     desk.task.call("lookup", {})
     await until(lambda: desk.results)
     [told] = desk.problems()
     assert told.levelname == "ERROR"
-    assert "The token was revoked." in told.getMessage()
+    assert "The caller lacks permission for this request." in told.getMessage()
 
 
 async def test_a_function_that_runs_when_the_reading_is_refused_still_answers(desk: Desk) -> None:
@@ -736,7 +738,9 @@ async def test_a_function_that_runs_when_the_reading_is_refused_still_answers(de
     await desk.serve()
     desk.task.call("lookup", {})
     await runs.wait()
-    desk.task.instead.append(Reply(403, problem(403, "AUTHORIZATION_FAILED", "The token was revoked.")))
+    desk.task.instead.append(
+        Reply(403, problem(403, "AUTHORIZATION_FAILED", "The caller lacks permission for this request."))
+    )
     desk.task.lose()
     await until(desk.problems)
     ends.set()
@@ -749,7 +753,7 @@ async def test_a_reading_that_must_wait_an_hour_is_not_given_up(desk: Desk) -> N
     async def lookup() -> str:
         return "ran"
 
-    # A call of the program would end in an error here, which says how long to wait.
+    # Elsewhere, this answer ends the call in an error, which says how long to wait.
     later = problem(503, "SERVICE_UNAVAILABLE", "Later", retry_after_seconds=3600)
     desk.task.instead.append(Reply(503, later))
     await desk.serve()
@@ -863,13 +867,13 @@ async def test_a_call_that_finds_no_function_is_told_and_a_tool_of_the_platform_
     assert desk.results == [success("ran", "mine")]
     [told] = desk.problems()
     assert told.getMessage() == (
-        'A Task called "book_truck", which this program does not declare: another program uses the same Agent. '
+        'A Task called "book_truck", which this SDK Tool Host does not declare: another one uses the same Agent. '
         "This one declares count, lookup."
     )
     assert "Secretville" not in desk.log.text
 
 
-async def test_a_program_without_functions_reads_no_task_and_offers_nothing(desk: Desk) -> None:
+async def test_without_a_function_the_sdk_reads_no_task_and_offers_nothing(desk: Desk) -> None:
     await desk.serve()
     await desk.sdk.close()
     assert [(one.method, one.path) for one in desk.platform.received] == [("POST", TASKS)]
@@ -939,13 +943,13 @@ async def test_close_answers_in_the_place_of_a_function_that_does_not_finish(
         await desk.sdk.close()
         assert time.monotonic() - started < 2
         assert given[0].remaining_seconds() == 0
-        assert desk.results == [error("The program stopped before this function ended.")]
+        assert desk.results == [error("The SDK Tool Host stopped before this function ended.")]
     stop.set()
 
 
-def test_a_plain_function_never_holds_the_end_of_the_program() -> None:
+def test_a_plain_function_never_holds_the_end_of_the_process() -> None:
     # In a process of its own, whose end is what the test sees.
-    program = dedent(
+    script = dedent(
         """
         import asyncio, threading, time
         from datetime import timedelta
@@ -967,5 +971,5 @@ def test_a_plain_function_never_holds_the_end_of_the_program() -> None:
         print("ended")
         """
     )
-    ended = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=20, check=True)
+    ended = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=20, check=True)
     assert (ended.stdout, ended.stderr) == ("ended\n", "")

@@ -1,8 +1,8 @@
 """The credential of each request.
 
-The API token is exchanged for a platform token that lives for hours. Only this exchange carries the API token, and
-nothing ever carries the secret of the platform token: both sides compute it from the public keys that they give each
-other.
+The service token is exchanged for a platform token, which a call renews before its end. Only this exchange carries the
+service token, and nothing ever carries the secret of the platform token: both sides compute it from the public keys
+that they give each other.
 """
 
 import asyncio
@@ -24,7 +24,6 @@ from pydantic import SecretBytes, SecretStr
 from dualeai._failures import answer_error, outer_failure, problem_of, silent, unreachable
 from dualeai._wire import read_wire_model
 from dualeai.events.http_transport import USER_AGENT, http_session
-from dualeai.events.transport import Caller
 from dualeai.exceptions import DualeAIError
 from dualeai.models.platform_token import PlatformTokenIssueRequest, PlatformTokenIssueResponse
 
@@ -33,12 +32,16 @@ log = logging.getLogger("dualeai")
 
 @dataclass(frozen=True)
 class PlatformToken:
-    """What encrypts a request, and who it speaks for. Only `psk_id` travels."""
+    """What encrypts a request, and who it speaks for. Only `psk_id` travels.
+
+    Clients with different Agents share it, so it names none.
+    """
 
     psk_id: bytes
     """Names the token in each request. It is public."""
     psk: SecretBytes
-    caller: Caller
+    tenant_id: str
+    service_account_id: str
 
 
 @dataclass(frozen=True)
@@ -69,7 +72,7 @@ class _Held:
 
 @dataclass
 class _Shelf:
-    """The platform token of one Agent. No timer renews it, a call does."""
+    """The platform token of one service token. No timer renews it, a call does."""
 
     held: _Held | None = None
     exchanges: dict[asyncio.AbstractEventLoop, "asyncio.Task[_Held | DualeAIError]"] = field(default_factory=dict)
@@ -79,13 +82,13 @@ class _Shelf:
 
 
 _SHELVES: Final[dict[tuple[str, SecretStr], _Shelf]] = {}
-"""For all the clients of the program: a server can make one for each request. Found by address and whole token.
+"""For all the clients of the process: a server can make one for each request. Found by address and whole token.
 
 Each value is written at once, in one step, so threads share it without a lock, and nothing is held at `os.fork()`."""
 
 
 class Credentials:
-    """The credential of an Agent, for one client."""
+    """The credential of a service token, for one client."""
 
     def __init__(self, endpoint: str, token: SecretStr, timing: CredentialTiming) -> None:
         self._endpoint = endpoint
@@ -171,7 +174,7 @@ class Credentials:
 
 
 async def _issue(endpoint: str, token: SecretStr) -> _Held:
-    """Exchange the API token.
+    """Exchange the service token.
 
     It follows no redirect: aiohttp would drop the token at another address, whose refusal would then hide that
     something on the way answered.
@@ -204,7 +207,7 @@ async def _issue(endpoint: str, token: SecretStr) -> _Held:
             # Without a text of Duale AI, its status says all.
             raise outer_failure(status, retry_after) if problem is None else answer_error(status, problem)
         return _held(key, read_wire_model(PlatformTokenIssueResponse, data, "the credential"))
-    # Raised out here: the error of aiohttp holds the request, whose header is the API token.
+    # Raised out here: the error of aiohttp holds the request, whose header is the service token.
     raise failure
 
 
@@ -214,13 +217,11 @@ def _held(key: X25519PrivateKey, answer: PlatformTokenIssueResponse) -> _Held:
         token=PlatformToken(
             psk_id=bytes.fromhex(answer.psk_id),
             psk=SecretBytes(derive_psk(key, bytes.fromhex(answer.issuer_public_key))),
-            caller=Caller(
-                tenant_id=answer.tenant_id,
-                # An API token always acts as its Agent: `agent:<ID>`.
-                agent_id=answer.identity.removeprefix("agent:"),
-            ),
+            tenant_id=answer.tenant_id,
+            # A service token always signs in as its account: `service_account:<ID>`.
+            service_account_id=answer.identity.removeprefix("service_account:"),
         ),
-        # The random part spreads the programs that started together.
+        # The random part spreads the processes that started together.
         renew_at=answer.valid_until - left * (0.25 + 0.05 * random.random()),
         ends_at=answer.valid_until,
     )

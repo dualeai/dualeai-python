@@ -1,7 +1,7 @@
 """The README and the examples run as they are written, against the platform of the tests.
 
-Each program runs in a process of its own. The other blocks of the README run here: each section alone, after the first
-program, as the README says.
+Each example runs in a process of its own. The other blocks of the README run here: each section alone, after the first
+example, as the README says.
 """
 
 import ast
@@ -75,7 +75,7 @@ def blocks_of(text: str) -> list[Block]:
 
 BLOCKS: Final = blocks_of(README)
 [MOCKED, LIVE] = [block for block in BLOCKS if block.section == FIRST]
-"""The first program, and its two lines that make it live."""
+"""The first example, and its two lines that make it live."""
 SECTIONS: Final = list(dict.fromkeys(block.section for block in BLOCKS if block.section != FIRST))
 
 
@@ -94,7 +94,7 @@ class Agent(PlayedAgent):
     def __init__(self, platform: Platform) -> None:
         super().__init__(platform)
         self.output = ""
-        """What the program printed so far."""
+        """What the example printed so far."""
         self.libraries = Libraries(platform)
         self.libraries.look = lambda document: setattr(document, "status", "ready")
         platform.on("libraries", "GET", re.compile(rf"^{DOCUMENTS}/"), self._document)
@@ -123,7 +123,7 @@ def failure(code: str, *, retryable: bool = False) -> dict[str, object]:
 
 
 def says(text: str, *pieces: str) -> Script:
-    """Write each piece when the program has printed those before, then end with the final text."""
+    """Write each piece when the example has printed those before, then end with the final text."""
 
     async def script(agent: Agent, task: LiveTask, body: Mapping[str, JsonValue]) -> None:
         written = ""
@@ -268,13 +268,13 @@ async def pay_once(key: str, order: str) -> None:
 THEIRS: Final = (save_owner, owns_task, owner_of, has_ordered, pay_once)
 
 
-# The programs
+# The first example
 
 
 async def ran(
     *command: str | Path, env: Mapping[str, str] | None = None, agent: Agent | None = None
 ) -> tuple[str, str]:
-    """Run a program to its end. Give what it printed, and its log, with one name for each random ID."""
+    """Run a command to its end. Give what it printed, and its log, with one name for each random ID."""
     running = await asyncio.create_subprocess_exec(
         *command,
         stdout=asyncio.subprocess.PIPE,
@@ -300,7 +300,11 @@ async def _pieces(stream: asyncio.StreamReader) -> AsyncIterator[str]:
 
 def settings(platform: Platform) -> dict[str, str]:
     """What the README says to export."""
-    return {"DUALEAI_ENDPOINT": platform.endpoint, "DUALEAI_TOKEN": platform.token}
+    return {
+        "DUALEAI_ENDPOINT": platform.endpoint,
+        "DUALEAI_TOKEN": platform.token_of("nightly-orders"),
+        "DUALEAI_AGENT_ID": "stock-desk",
+    }
 
 
 def shown(block: Block) -> str:
@@ -308,25 +312,25 @@ def shown(block: Block) -> str:
     return UUID.sub("ID", block.output)
 
 
-def live_program() -> str:
-    """The first program, with the two lines that make it live."""
+def live_quickstart() -> str:
+    """The first example, with the two lines that make it live."""
     [imported, made] = LIVE.code.strip().split("\n\n")
-    program = re.sub(r"^from dualeai\.testing import create_mock_sdk$", imported, MOCKED.code, flags=re.MULTILINE)
-    return re.sub(r"^sdk = .*$", made, program, flags=re.MULTILINE)
+    quickstart = re.sub(r"^from dualeai\.testing import create_mock_sdk$", imported, MOCKED.code, flags=re.MULTILINE)
+    return re.sub(r"^sdk = .*$", made, quickstart, flags=re.MULTILINE)
 
 
-async def test_the_first_program_prints_what_the_readme_shows_without_a_token(tmp_path: Path) -> None:
-    program = tmp_path / "quickstart.py"
-    program.write_text(MOCKED.code)
-    assert await ran(sys.executable, "-W", "error", program) == (shown(MOCKED), "")
+async def test_the_first_example_prints_what_the_readme_shows_without_a_token(tmp_path: Path) -> None:
+    quickstart = tmp_path / "quickstart.py"
+    quickstart.write_text(MOCKED.code)
+    assert await ran(sys.executable, "-W", "error", quickstart) == (shown(MOCKED), "")
 
 
-async def test_two_other_lines_and_a_token_make_the_first_program_live(
+async def test_two_other_lines_and_a_token_make_the_first_example_live(
     tmp_path: Path, platform: Platform, agent: Agent
 ) -> None:
-    program = tmp_path / "quickstart.py"
-    program.write_text(live_program())
-    assert await ran(sys.executable, "-W", "error", program, env=settings(platform)) == (shown(MOCKED), "")
+    quickstart = tmp_path / "quickstart.py"
+    quickstart.write_text(live_quickstart())
+    assert await ran(sys.executable, "-W", "error", quickstart, env=settings(platform)) == (shown(MOCKED), "")
     assert len(agent.asked) == 1
 
 
@@ -341,7 +345,7 @@ async def test_a_coding_assistant_reads_the_readme_of_the_installed_version() ->
 
 
 class Reader:
-    """Copies the blocks of a section after the first program, and runs each one."""
+    """Copies the blocks of a section after the first example, and runs each one."""
 
     def __init__(self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, platform: Platform) -> None:
         self.module = ModuleType("readme")
@@ -400,7 +404,7 @@ async def reader(
 
 
 @pytest.mark.parametrize("section", SECTIONS)
-async def test_each_section_runs_after_the_first_program(reader: Reader, section: str) -> None:
+async def test_each_section_runs_after_the_first_example(reader: Reader, section: str) -> None:
     await reader.read(section)
 
 
@@ -449,16 +453,16 @@ async def test_a_batch_loses_nothing_to_one_failure_and_starts_nothing_twice(rea
     tries = ["order-1042-late-reply-1", "order-1043-late-reply-1", "order-1043-late-reply-2", "order-1044-late-reply-1"]
     assert sorted(agent.asked) == ["order-1042-late-reply", *tries]
 
-    # The program stopped, and starts again.
+    # The process stopped, and starts again.
     await reader.run([block for block in BLOCKS if block.section == section][-1])
     assert reader.said == said
     assert sorted(agent.asked) == ["order-1042-late-reply", *tries]
 
 
 async def test_the_same_refund_under_two_calls_pays_once_and_only_for_the_person_who_asks(reader: Reader) -> None:
-    program = await reader.read("Let a Task call your functions")
+    readme = await reader.read("Let a Task call your functions")
     OWNERS["refund-of-ann"] = "ann"
-    task = await program.sdk.ask("Refund orders 1042 and 9999.", task_id="refund-of-ann")
+    task = await readme.sdk.ask("Refund orders 1042 and 9999.", task_id="refund-of-ann")
     refunded = "Order 1042 is refunded."
     refused = "Refused: this person did not place this order."
     assert await task.result() == f"{refunded}\n{refunded}\n{refused}"
@@ -471,9 +475,9 @@ async def test_a_task_that_was_handed_over_stops_when_the_person_leaves(
     async def never_ends(agent: Agent, task: LiveTask, body: Mapping[str, JsonValue]) -> None: ...
 
     monkeypatch.setitem(SCRIPTS, "Read every contract.", never_ends)
-    program = await reader.read("Let a Task call your functions")
+    readme = await reader.read("Let a Task call your functions")
     before = set(agent.tasks)
-    work = asyncio.create_task(program.research("Read every contract."))
+    work = asyncio.create_task(readme.research("Read every contract."))
     await until(lambda: agent.tasks.keys() - before)
     [task_id] = agent.tasks.keys() - before
     # One reader answers the calls of the functions, and `result()` is the other.
@@ -508,7 +512,7 @@ PRINTS: Final[dict[str, str]] = {
         f"> Set the price of sku-gadget to 90000 cents.\n{PRICE}\n{PRICE}\n\n"
     ),
     "library_management.py": (
-        "Library ID: examples/library-management/ID\nsynthetic-policy.txt: ready\n"
+        "Library ID: agent/stock-desk/library-management/ID\nsynthetic-policy.txt: ready\n"
         "The Library stays until a person who can delete it does so in the Dashboard.\n"
     ),
     "streaming_minimal.py": "Roses are blue\n[corrected]\nRoses are red.\n",
@@ -527,8 +531,8 @@ async def test_each_example_prints_what_its_task_gives(
     if name == "document_upload.py":
         arguments = [tmp_path / "offer.txt"]
         (tmp_path / "offer.txt").write_text("Four desks.")
-    program = PACKAGE / "examples" / name
-    printed, log = await ran(sys.executable, "-W", "error", program, *arguments, env=settings(platform), agent=agent)
+    example = PACKAGE / "examples" / name
+    printed, log = await ran(sys.executable, "-W", "error", example, *arguments, env=settings(platform), agent=agent)
     assert printed == PRINTS[name]
     # An error of a function is whole in the log alone.
     assert ("not-a-real-password" in log) if name == "inventory_agent.py" else (log == "")

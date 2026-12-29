@@ -59,7 +59,7 @@ class Received:
     body: object
     """Read from JSON. `None` when the request has no body."""
     identity: str
-    """Whom its credential speaks for, such as `agent:stock-desk`."""
+    """Whom its credential speaks for, such as `service_account:stock-desk`."""
 
 
 @dataclass(frozen=True)
@@ -121,7 +121,7 @@ class _Route:
 
 
 class Platform:
-    """What a test programs, and what it reads afterwards."""
+    """What a test sets, and what it reads afterwards."""
 
     def __init__(self) -> None:
         self.endpoint = ""
@@ -134,7 +134,7 @@ class Platform:
         self.open_streams = 0
         self.lifetime = timedelta(hours=8)
         """Of the next credentials."""
-        # The SDK keeps the credential of a token for the whole program: a new platform needs a new token.
+        # The SDK keeps the credential of a token for the whole process: a new platform needs a new token.
         self._token_prefix = f"dualeai_{secrets.token_hex(8)}_"
         self._issuer = X25519PrivateKey.generate()
         self._credentials: dict[bytes, tuple[bytes, str]] = {}
@@ -148,16 +148,16 @@ class Platform:
         self._connections: Callable[[], int] = lambda: 0
         self.rotate_key()
 
-    # What a test programs
+    # What a test sets
 
     @property
     def token(self) -> str:
-        """The API token of the Agent `stock-desk`. No other platform accepts it."""
+        """A token of the service account supplied with the Agent `stock-desk`. No other platform accepts it."""
         return self.token_of("stock-desk")
 
-    def token_of(self, agent_id: str) -> str:
-        """The API token of any other Agent of the same Tenant."""
-        return self._token_prefix + agent_id
+    def token_of(self, service_account_id: str) -> str:
+        """A token of any other service account of the same Tenant."""
+        return self._token_prefix + service_account_id
 
     def on(self, service: Service, method: str, path: str | re.Pattern[str], answer: Handler) -> None:
         """Answer a request. A string is the path without its query, a pattern reads all of it. The last one wins."""
@@ -168,7 +168,7 @@ class Platform:
         self._interceptor = answer
 
     def revoke(self) -> None:
-        """Forget every credential issued so far. The API token still gives a new one."""
+        """Forget every credential issued so far. The service token still gives a new one."""
         self._credentials.clear()
 
     def rotate_key(self) -> None:
@@ -194,7 +194,7 @@ class Platform:
 
     @property
     def every_secret(self) -> list[str]:
-        """What only the program and Duale AI know: the API token, and the secret of each credential."""
+        """What only the SDK and Duale AI know: the service token, and the secret of each credential."""
         return [self.token, *(psk.decode().removeprefix("dualeai_") for psk, _ in self._credentials.values())]
 
     def outer_count(self, method: str, path: str) -> int:
@@ -260,13 +260,13 @@ class Platform:
     def _exchange(self, outer: OuterRequest) -> OuterReply:
         token = outer.headers.get("Authorization", "").removeprefix("Bearer ")
         if not token.startswith(self._token_prefix):
-            return refused(403, "AUTHORIZATION_FAILED", "API token is not valid")
+            return refused(401, "AUTHENTICATION_FAILED", "Service token is not valid")
         public_key = X25519PublicKey.from_public_bytes(bytes.fromhex(json.loads(outer.body)["client_public_key"]))
         # As the SDK derives it. The credential tests settle it for both, with a value calculated outside this package.
         shared = self._issuer.exchange(public_key)
         psk = HKDF(algorithm=SHA256(), length=32, salt=None, info=b"dualeai-platform-token/1").derive(shared)
         psk_id = secrets.token_bytes(64)
-        identity = f"agent:{token.removeprefix(self._token_prefix)}"
+        identity = f"service_account:{token.removeprefix(self._token_prefix)}"
         self._credentials[psk_id] = (b"dualeai_" + psk.hex().encode(), identity)
         answer = {
             "psk_id": psk_id.hex(),
@@ -340,7 +340,7 @@ class Platform:
         self._connections = count
 
     def raise_failures(self) -> None:
-        """Fail the test for a fault of what it programmed."""
+        """Fail the test for a fault of what it set."""
         if self._failures:
             raise self._failures[0]
 
