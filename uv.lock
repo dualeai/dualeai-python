@@ -792,7 +792,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=48.0.1" },
     { name = "cryptography", marker = "platform_machine == 'x86_64' and sys_platform == 'darwin'", specifier = "<49" },
     { name = "fastapi", marker = "extra == 'dev'", specifier = "~=0.115" },
-    { name = "hpke-http", extras = ["aiohttp"], specifier = ">=5.1.1,<6" },
+    { name = "hpke-http", extras = ["aiohttp"], specifier = "~=5.1" },
     { name = "pydantic", specifier = "~=2.12" },
     { name = "pytest", marker = "extra == 'dev'", specifier = "~=9.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = "~=1.3" },

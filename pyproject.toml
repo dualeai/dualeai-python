@@ -29,12 +29,12 @@ classifiers = [
 dependencies = [
     # An earlier one repeats by itself an upload whose connection was cut, without its bytes, and waits for an answer that
     # never comes.
+    # TODO: name the minor version alone (`~=3.14`), as every other selector does: uv.lock pins the patch.
     "aiohttp~=3.14,>=3.14.4",
     "cryptography>=48.0.1",  # X25519 and HKDF; no upper bound: the project that installs the SDK picks the release
     # From 49 on, cryptography publishes no wheel for Intel Macs, so an install there would build it from source.
     "cryptography<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",
-    # An earlier one runs an encryption step that a cancel came before.
-    "hpke-http[aiohttp]~=5.1,>=5.1.1",  # The version of the encryption that Duale AI speaks
+    "hpke-http[aiohttp]~=5.1",  # The version of the encryption that Duale AI speaks
     # Generated optional-but-non-null fields use Field(exclude_if=...), added in 2.12.
     "pydantic~=2.12",
     "typing-extensions~=4.14",  # TypeForm, and TypeVar with a default
