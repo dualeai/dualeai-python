@@ -146,7 +146,7 @@ class PublicErrorCode(StrEnum):
             PublicErrorCode.document_upload_cancelled: "The document was deleted while it was still queued, so it was not added.",
             PublicErrorCode.document_upload_too_large: None,
             PublicErrorCode.encrypted_document: "The file is protected by a password, so Duale AI cannot read it. Remove the protection.",
-            PublicErrorCode.expired_upload: "The document had not started processing 24 hours after its upload started, so it was not added.",
+            PublicErrorCode.expired_upload: "The uploaded file expired before Duale AI processed it, so the document was not added.",
             PublicErrorCode.extraction_failed: "Duale AI failed to read any content in this file. Check that the file opens in the application that created it, then fix or convert the file and upload the result.",
             PublicErrorCode.format_unsupported: "Duale AI does not read this type of file. Convert the file to a supported type, then upload the result.",
             PublicErrorCode.gone: None,
@@ -246,7 +246,7 @@ class PublicErrorCode(StrEnum):
                 {
                     "const": "EXPIRED_UPLOAD",
                     "title": "Upload Expired",
-                    "description": "The document had not started processing 24 hours after its upload started, so it was not added.",
+                    "description": "The uploaded file expired before Duale AI processed it, so the document was not added.",
                 },
                 {
                     "const": "EXTRACTION_FAILED",

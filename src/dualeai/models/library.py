@@ -319,7 +319,7 @@ class LibraryErrorCode(StrEnum):
     @property
     def description(self) -> str:
         return {
-            LibraryErrorCode.expired_upload: "The document had not started processing 24 hours after its upload started, so it was not added.",
+            LibraryErrorCode.expired_upload: "The uploaded file expired before Duale AI processed it, so the document was not added.",
             LibraryErrorCode.document_upload_cancelled: "The document was deleted while it was still queued, so it was not added.",
             LibraryErrorCode.hash_mismatch: "The uploaded bytes do not match the SHA-256 hash declared for the file. Upload the file again from an unchanged copy.",
             LibraryErrorCode.size_mismatch: "The uploaded bytes do not match the size declared for the file. Upload the file again from an unchanged copy.",
@@ -345,7 +345,7 @@ class LibraryErrorCode(StrEnum):
                 {
                     "const": "EXPIRED_UPLOAD",
                     "title": "Upload Expired",
-                    "description": "The document had not started processing 24 hours after its upload started, so it was not added.",
+                    "description": "The uploaded file expired before Duale AI processed it, so the document was not added.",
                 },
                 {
                     "const": "DOCUMENT_UPLOAD_CANCELLED",
