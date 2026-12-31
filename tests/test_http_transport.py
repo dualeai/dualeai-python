@@ -104,7 +104,11 @@ async def test_a_service_reads_the_request_and_its_answer_comes_back(platform: P
             service="http-bridge",
             method="POST",
             path=f"{TASKS}?a=1",
-            headers={"user-agent": f"dualeai-python/{version('dualeai')}", "content-type": "application/json"},
+            headers={
+                "user-agent": f"dualeai-python/{version('dualeai')}",
+                "content-type": "application/json",
+                "content-length": "50",  # in bytes, of the body before its encryption
+            },
             body={"objective": "Compare the offers — été 🚚"},
             identity="service_account:stock-desk",
         )
