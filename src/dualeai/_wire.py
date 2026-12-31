@@ -10,6 +10,8 @@ minor versions.
 import operator
 import re
 from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from enum import Enum
 from functools import cache
 from typing import Annotated, Union, get_args, get_origin
@@ -34,6 +36,11 @@ def read_wire_model(model: type[ModelT], data: bytes | str, what: str) -> ModelT
     except ValueError:
         where = f"{what} is not JSON"
     raise unreadable(where)
+
+
+def clock_gap(date: str) -> timedelta:
+    """Say how far Duale AI is ahead of the clock of this computer. `date` is the header of an encrypted answer."""
+    return parsedate_to_datetime(date) - datetime.now(UTC)
 
 
 def unreadable(where: str) -> DualeAIConnectionError:

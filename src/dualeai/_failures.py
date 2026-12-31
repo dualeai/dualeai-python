@@ -3,16 +3,18 @@
 A sentence that only one module needs stands in that module.
 """
 
+import asyncio
 import copy
 import os
 import re
 import socket
 import ssl
+from collections.abc import Mapping
 from datetime import timedelta
 from errno import errorcode
 from http import HTTPStatus
 
-from dualeai._wire import read_wire_model
+from dualeai._wire import clock_gap, read_wire_model
 from dualeai.exceptions import (
     BusinessError,
     DualeAIAuthError,
@@ -28,6 +30,15 @@ from dualeai.types import ErrorCode, ProblemDetails, ProblemError
 SEND_LESS = 'Send large content as "files", and return less from a Tool.'
 """What to do about a request that is too large."""
 
+_WRONG_DATE = b'"https://iana.org/assignments/http-problem-types#date"'
+"""The `type` of the refusal of a request whose time is too far from the clock of Duale AI (RFC 9458, section 6.5.2).
+
+With its quotes, it is never found inside a longer text: JSON writes a quote there as `\\"`."""
+
+_FURTHEST_AHEAD = timedelta(seconds=30)
+_FURTHEST_BEHIND = timedelta(seconds=330)
+"""Between them, Duale AI accepts the clock of this machine: "Check the time" in `PROTOCOL.md` of hpke-http."""
+
 _CHECK_THE_WAY = 'Check the network, "endpoint", and any proxy or firewall on the way.'
 
 
@@ -41,6 +52,28 @@ def problem_of(data: bytes) -> WireProblem | None:
     except DualeAIConnectionError:
         # The status says enough to choose the error.
         return None
+
+
+def refused_inside(status: int, headers: Mapping[str, str], data: bytes) -> DualeAIError | None:
+    """Give the error of a request that the encryption opened, then refused. `None` for any other answer.
+
+    A service gives a `content-type` with each 400, 409 and 421. The encryption gives a status alone, except for a wrong
+    date. Its 500 and 503 also give `None`: they mean the same as those of a service.
+    """
+    if _WRONG_DATE in data:
+        return date_error(clock_gap(headers["date"]))
+    if "content-type" in headers:
+        return None
+    if status == HTTPStatus.BAD_REQUEST:
+        # Something on the way cut it: a request that is too large never leaves.
+        return unopened()
+    if status == HTTPStatus.CONFLICT:
+        # It arrived twice, or Duale AI cannot tell that it came once. The next try is another request.
+        return lost("Duale AI received a request twice.")
+    if status == HTTPStatus.MISDIRECTED_REQUEST:
+        # It arrived under the name of another host: "endpoint", or something on the way, is wrong.
+        return outer_failure(status, None)
+    return None
 
 
 def answer_error(status: int, problem: WireProblem | None) -> DualeAIError:
@@ -130,6 +163,11 @@ def lost(sentence: str) -> DualeAIConnectionError:
     return DualeAIConnectionError(sentence, retryable=True)
 
 
+def unopened() -> DualeAIConnectionError:
+    """Give the error of a request that Duale AI could not decrypt, or not to its end."""
+    return lost("Duale AI could not open an encrypted request.")
+
+
 def unreachable(word: str) -> DualeAIConnectionError:
     """Give the error of a request that did not reach Duale AI. `word` names the cause, such as `system_word()`."""
     return lost(f"Duale AI could not be reached ({word}). {_CHECK_THE_WAY}")
@@ -150,7 +188,8 @@ def system_word(error: BaseException) -> str:
     word = None
     deepest = error
     link: BaseException | None = error
-    while link is not None:
+    # Python ends a wait at its time limit with a cancellation, which says less than the limit.
+    while link is not None and not isinstance(link, asyncio.CancelledError):
         deepest = link
         if isinstance(link, ssl.SSLCertVerificationError):
             # The one of aiohttp has no word of its own: its cause, the next link, has it.
@@ -169,9 +208,9 @@ def silent(delay: timedelta) -> DualeAIConnectionError:
 
 
 def outer_failure(status: int, retry_after: str | None) -> DualeAIConnectionError:
-    """Say what an HTTP answer outside the encryption means: from the edge of Duale AI, or from something on the way.
+    """Give the error of a refusal that comes without a word of Duale AI, from its HTTP status.
 
-    `retry_after` is the header of that name.
+    `retry_after` is the header of that name, or `None` when nobody can read it.
     """
     if status == HTTPStatus.TOO_MANY_REQUESTS:
         sentence = "Duale AI received too many requests at once from this address."
@@ -204,13 +243,16 @@ def outer_failure(status: int, retry_after: str | None) -> DualeAIConnectionErro
     )
 
 
-def clock_error(gap: timedelta | None) -> DualeAIConnectionError:
-    """Name a wrong clock. `gap` says how far Duale AI is ahead, when it says it."""
-    how_far = ""
-    if gap is not None:
-        how_far = f", {round(abs(gap).total_seconds())} s {'ahead' if gap < timedelta(0) else 'behind'}"
+def date_error(gap: timedelta) -> DualeAIConnectionError:
+    """Give the error of a request whose date Duale AI refuses. `gap` says how far Duale AI is ahead now."""
+    if -_FURTHEST_AHEAD < gap < _FURTHEST_BEHIND:
+        # Duale AI accepts this clock: the machine slept after it wrote the request, or something on the way kept it.
+        # The next try has a new date.
+        return lost("An encrypted request arrived too late at Duale AI.")
+    side = "ahead" if gap < timedelta(0) else "behind"
     return DualeAIConnectionError(
-        f"The clock of this machine is wrong{how_far}: Duale AI refuses its encrypted requests. Set it, then try again."
+        f"The clock of this machine is wrong, {round(abs(gap).total_seconds())} s {side}: Duale AI refuses its "
+        "encrypted requests. Set it, then try again."
     )
 
 

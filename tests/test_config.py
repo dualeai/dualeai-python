@@ -336,7 +336,7 @@ def _damaged() -> str:
         (lambda folder: folder, None, "cannot be read (Is a directory)"),
         (None, "", "holds no root public key"),
         (None, CA.cert_pem.bytes().decode(), "holds a certificate, not a root public key"),
-        (None, generate_key_pair(b"svc").public_key, "holds a block that is not a root public key"),
+        (None, generate_key_pair(1).public_key, "holds a block that is not a root public key"),
         (None, f"-----BEGIN {TOKEN}-----\nAAAA\n-----END {TOKEN}-----\n", "holds a block that is not a root"),
         (None, generate_root_key_pair().private_key, "holds a private key"),
         (None, ROOT.public_key + generate_root_key_pair().private_key, "holds a private key"),

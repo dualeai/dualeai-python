@@ -8,6 +8,7 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, tzinfo
+from importlib.metadata import version
 from types import SimpleNamespace
 from typing import Self
 
@@ -62,6 +63,7 @@ async def test_a_service_token_says_alone_whom_it_acts_for(platform: Platform) -
     [request] = platform.outer
     assert request.headers["Authorization"] == f"Bearer {platform.token}"
     assert request.headers["Content-Type"] == "application/json"
+    assert request.headers["User-Agent"] == f"dualeai-python/{version('dualeai')}"
     assert list(json.loads(request.body)) == ["client_public_key"]
 
 

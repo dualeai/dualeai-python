@@ -68,6 +68,14 @@ async def test_a_text_comes_back_as_it_was_written_as_many_times_as_it_is_read(
     assert await sdk.open_task(TASK).result() == "Hello."
 
 
+async def test_a_result_longer_than_one_piece_of_the_encryption_comes_back_whole(
+    sdk: DualeAISDK, live: LiveTask
+) -> None:
+    text = "é" * 200_000
+    live.complete(text)
+    assert await sdk.open_task(TASK).result() == text
+
+
 @dataclass
 class Order:
     """A plain dataclass."""

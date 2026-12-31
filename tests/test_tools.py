@@ -885,9 +885,13 @@ async def test_the_log_says_which_function_answered_and_never_with_what(desk: De
     def lookup(sku: str) -> str:
         return f"private {sku}"
 
-    await outcome(desk, lookup, {"sku": "private"})
-    told = [one.getMessage() for one in desk.log.records]
-    assert [one for one in told if re.fullmatch(r'"lookup" answered in 0\.\d s\.', one)]
+    desk.sdk.tool(name="lookup", description="Look.", timeout=LONG)(lookup)
+    await desk.serve()
+    desk.task.call("lookup", {"sku": "private"})
+    # Before the end of the Task, which cancels an answer that still travels.
+    says = re.compile(r'"lookup" answered in 0\.\d s\.')
+    await until(lambda: any(says.fullmatch(one.getMessage()) for one in desk.log.records))
+    await desk.end()
     assert "private" not in desk.log.text
 
 

@@ -159,6 +159,7 @@ def create_mock_sdk(agent: Callable[[MockTask], object]) -> DualeAISDK:
 @dataclass(frozen=True)
 class _Answer:
     status: int
+    headers: dict[str, str]
     blocks: AsyncIterator[bytes]
     """The events of a Task, or one whole body."""
 
@@ -174,7 +175,7 @@ def _whole(status: HTTPStatus, body: BaseModel | None) -> _Answer:
         if body is not None:
             yield body.model_dump_json().encode()
 
-    return _Answer(status, once())
+    return _Answer(status, {"content-type": "application/json"}, once())
 
 
 def _refused(status: HTTPStatus, code: ErrorCode, detail: str) -> _Answer:
@@ -621,7 +622,7 @@ class _MemoryTransport:
             task_id = asked.path.removeprefix(f"{_TARGET.tasks_path}/").partition("/")[0]
             if asked.method == "GET":
                 async with aclosing(self._tasks.follow(task_id)) as events:
-                    yield _Answer(HTTPStatus.OK, events)
+                    yield _Answer(HTTPStatus.OK, {"content-type": "text/event-stream"}, events)
             else:
                 stop = TaskStopRequest.model_validate_json(asked.body or b"")
                 yield _whole(HTTPStatus.ACCEPTED, self._tasks.stop(task_id, stop.reason))

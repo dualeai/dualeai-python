@@ -34,7 +34,7 @@ dependencies = [
     "cryptography>=48.0.1",  # X25519 and HKDF; no upper bound: the project that installs the SDK picks the release
     # From 49 on, cryptography publishes no wheel for Intel Macs, so an install there would build it from source.
     "cryptography<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",
-    "hpke-http[aiohttp]~=5.1",  # The version of the encryption that Duale AI speaks
+    "hpke-http[aiohttp]~=6.0",  # The version of the encryption that Duale AI speaks
     # Generated optional-but-non-null fields use Field(exclude_if=...), added in 2.12.
     "pydantic~=2.12",
     "typing-extensions~=4.14",  # TypeForm, and TypeVar with a default
@@ -43,6 +43,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "fastapi~=0.115",  # For an example, like uvicorn
+    "hpke-http[fastapi]~=6.0",  # The other end of the encryption, on the platform of the tests
     "ty~=0.0.115",  # Knows every rule that [tool.ty] names
     "pytest-socket~=0.7",  # Enforce self-contained tests (no real network egress)
     "pytest-asyncio~=1.3",

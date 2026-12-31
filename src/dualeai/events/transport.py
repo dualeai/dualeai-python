@@ -3,7 +3,7 @@
 The real one encrypts (`http_transport.py`), the one of `dualeai.testing` answers from memory.
 """
 
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime
@@ -40,11 +40,16 @@ class OutgoingRequest:
 
 
 class Answer(Protocol):
-    """What a service answered."""
+    """What came back inside the encryption: the answer of a service, or a refusal of the encryption."""
 
     @property
     def status(self) -> int:
-        """Give the status of the service itself, inside the encryption."""
+        """Give the status inside the encryption."""
+        ...
+
+    @property
+    def headers(self) -> Mapping[str, str]:
+        """Give the headers inside the encryption. Their names are in lowercase."""
         ...
 
     async def read(self) -> bytes:
@@ -74,7 +79,7 @@ class Transport(Protocol):
     def send(
         self, service: Service, request: Callable[[Target], OutgoingRequest]
     ) -> AbstractAsyncContextManager[Answer]:
-        """Give the answer of the service, whatever its status. Renews a refused credential once by itself.
+        """Give what came back inside the encryption, whatever its status. Renews a refused credential once itself.
 
         A failure while the answer is read, inside the block, becomes the same errors as one before it.
         """

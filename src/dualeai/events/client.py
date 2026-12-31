@@ -10,7 +10,7 @@ from typing import Final, TypeAlias, get_args
 
 from typing_extensions import TypeVar
 
-from dualeai._failures import answer_error, connection_lost, for_caller, problem_of
+from dualeai._failures import answer_error, connection_lost, for_caller, problem_of, refused_inside
 from dualeai._wire import read_wire_model
 from dualeai.context import Context, Limit
 from dualeai.events.transport import Answer, OutgoingRequest, Service, Target
@@ -79,7 +79,8 @@ async def _refuse_failure(answer: Answer, *, names_agent: bool) -> None:
     """Raise the error of an answer that is not a success. `names_agent` says that the request depends on the Agent."""
     if HTTPStatus.OK <= answer.status < HTTPStatus.MULTIPLE_CHOICES:
         return
-    error = answer_error(answer.status, problem_of(await answer.read()))
+    data = await answer.read()
+    error = refused_inside(answer.status, answer.headers, data) or answer_error(answer.status, problem_of(data))
     if names_agent and answer.status == HTTPStatus.FORBIDDEN:
         error.args = (f"{error} {_CHECK_THE_AGENT}",)
     raise error

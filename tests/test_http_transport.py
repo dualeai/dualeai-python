@@ -7,11 +7,13 @@ import traceback
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from email.utils import format_datetime
+from functools import partial
 from importlib.metadata import version
 
 import pytest
 import trustme
+from hpke_http.middleware.aiohttp import HPKEEndpoint  # noqa: TID251 -- to make it wait less
+from hpke_http.transport import RESPONSE_MEDIA_TYPE  # noqa: TID251 -- what an altered answer still names
 
 from dualeai._platform_token import CREDENTIAL_TIMING, Credentials
 from dualeai.config import Settings
@@ -31,7 +33,7 @@ from tests.support.platform import (
     BRIDGE,
     CUT,
     EXCHANGE,
-    RESPONSE_MEDIA_TYPE,
+    Fault,
     OuterReply,
     OuterRequest,
     Platform,
@@ -42,10 +44,18 @@ from tests.support.platform import (
     running_platform,
 )
 from tests.support.proxy import running_proxy
-from tests.support.roots import record_of, signed_key
 from tests.support.shared import QUICK, sdk_on
 
 MEBIBYTE = 1024 * 1024
+TWO_TRIES = replace(QUICK, attempts=2)
+LIBRARIES_KEY = "/libraries/v1/hpke"
+WRONG_DATE = Reply(
+    400,
+    {"type": "https://iana.org/assignments/http-problem-types#date"},
+    {"content-type": "application/problem+json"},
+)
+"""What tells that the encryption refused a date: "Date refusal" in `PROTOCOL.md` of hpke-http. It reads the clock of
+this computer, which a test cannot move, so a service answers it here: the SDK reads the two alike."""
 
 
 @pytest.fixture
@@ -94,7 +104,7 @@ async def test_a_service_reads_the_request_and_its_answer_comes_back(platform: P
             service="http-bridge",
             method="POST",
             path=f"{TASKS}?a=1",
-            headers={"content-type": "application/json"},
+            headers={"user-agent": f"dualeai-python/{version('dualeai')}", "content-type": "application/json"},
             body={"objective": "Compare the offers — été 🚚"},
             identity="service_account:stock-desk",
         )
@@ -117,16 +127,13 @@ async def test_a_stream_gives_its_events_as_they_come(platform: Platform, transp
             blocks.append(block)
             first_was_read.set()
     assert blocks == [b"id: 8:1\ndata: first\n\n", b"id: 9:1\ndata: second\n\n"]
-    assert platform.received[0].headers == {"last-event-id": "7:1"}
+    assert platform.received[0].headers["last-event-id"] == "7:1"
 
 
-async def test_on_the_way_a_request_shows_the_sdk_and_nothing_of_its_content(
-    platform: Platform, transport: Transport
-) -> None:
+async def test_on_the_way_a_request_shows_nothing_of_its_content(platform: Platform, transport: Transport) -> None:
     await send(transport, TASKS, method="POST", body=b'{"objective": "a secret plan"}')
     assert sent(platform) == {"exchanges": 1, "keys": 1, "requests": 1}
     for one in platform.outer:
-        assert one.headers["User-Agent"] == f"dualeai-python/{version('dualeai')}"
         expected = f"Bearer {platform.token}" if one.path == EXCHANGE else None
         assert one.headers.get("Authorization") == expected
         assert not re.search(rb"a secret plan|/tasks|dualeai_", one.body)
@@ -192,7 +199,7 @@ async def test_an_open_stream_goes_on_when_the_credential_and_the_key_are_replac
 async def test_a_request_that_cannot_be_opened_twice_can_be_tried_later(
     platform: Platform, transport: Transport
 ) -> None:
-    platform.intercept(lambda one: OuterReply(400) if (one.method, one.path) == ("POST", BRIDGE) else None)
+    platform.intercept(lambda one: platform.revoke() if one.path == BRIDGE else None)
     error = await failure_of(transport)
     assert (type(error), error.retryable) == (DualeAIConnectionError, True)
     assert sent(platform)["requests"] == 2
@@ -249,24 +256,67 @@ async def test_a_service_token_revoked_while_it_is_used_ends_its_calls_with_the_
     assert (error.code, error.retryable) == ("AUTHENTICATION_FAILED", False)
 
 
-# The encryption accepts a clock from 30 s ahead of the platform to 330 s behind it. The platform gives its time in
-# whole seconds. After nine hours, the credential itself looks ended.
+# The encryption accepts a clock from 30 s ahead of its own to 330 s behind it. The platform gives its time in whole
+# seconds. After nine hours, the credential itself looks ended.
 @pytest.mark.parametrize(
     ("ahead", "words"),
     [
-        (timedelta(seconds=60), r"clock .* 6[01] s ahead"),
-        (timedelta(seconds=-400), r"clock .* (399|400) s behind"),
+        (timedelta(seconds=40), r"clock .* 4[01] s ahead"),
+        (timedelta(seconds=-340), r"clock .* (339|340) s behind"),
         (timedelta(hours=9), r"clock .* s ahead"),
     ],
 )
 async def test_a_wrong_clock_is_named_and_nothing_is_sent_again(
-    platform: Platform, transport: Transport, ahead: timedelta, words: str
+    platform: Platform, ahead: timedelta, words: str
 ) -> None:
     platform.clock_skew(ahead)
-    error = await failure_of(transport)
-    assert re.search(words, str(error))
-    assert not error.retryable
-    assert sent(platform) == {"exchanges": 1, "keys": 1, "requests": 1}
+    platform.on("libraries", "GET", LIBRARIES, lambda _: WRONG_DATE)
+    async with sdk_on(platform, TWO_TRIES) as sdk:
+        with pytest.raises(DualeAIConnectionError, match=words) as caught:
+            await sdk.libraries.list()
+    assert not caught.value.retryable
+    assert [one.path for one in platform.outer if one.path != EXCHANGE] == [LIBRARIES_KEY] * 2, "the key, one request"
+    assert platform.outer_count("POST", EXCHANGE) == 1
+
+
+# None of these clocks is refused by itself.
+@pytest.mark.parametrize("ahead", [timedelta(0), timedelta(seconds=20), timedelta(seconds=-320)])
+async def test_a_request_that_arrives_too_late_is_sent_again_and_no_clock_is_blamed(
+    platform: Platform, ahead: timedelta
+) -> None:
+    answers = [WRONG_DATE] * (TWO_TRIES.attempts + 1) + [Reply(200, {"libraries": []})]
+    platform.on("libraries", "GET", LIBRARIES, lambda _: answers.pop(0))
+    platform.clock_skew(ahead)
+    async with sdk_on(platform, TWO_TRIES) as sdk:
+        with pytest.raises(DualeAIConnectionError, match=r"^An encrypted request arrived too late") as caught:
+            await sdk.libraries.list()
+        assert caught.value.retryable
+        assert await sdk.libraries.list() == ()
+    assert answers == []
+
+
+@pytest.mark.parametrize(
+    ("fault", "words", "retryable"),
+    [
+        (Fault.SHORTENED, r"could not open an encrypted request", True),
+        (Fault.TWICE, r"received a request twice", True),
+        (Fault.ELSEWHERE, r'before Duale AI could read it \(HTTP 421\).*"endpoint"', False),
+        (Fault.NO_STORE, r"could not answer.* HTTP 503", True),
+    ],
+)
+async def test_a_request_that_the_encryption_refuses_once_opened_says_why(
+    platform: Platform, *, fault: Fault, words: str, retryable: bool
+) -> None:
+    platform.on("libraries", "GET", LIBRARIES, lambda _: Reply(200, {"libraries": []}))
+    tries = TWO_TRIES.attempts if retryable else 1
+    platform.faults = [fault] * tries
+    async with sdk_on(platform, TWO_TRIES) as sdk:
+        with pytest.raises(DualeAIConnectionError, match=words) as caught:
+            await sdk.libraries.list()
+        assert platform.outer_count("POST", LIBRARIES_KEY) == tries
+        assert await sdk.libraries.list() == ()
+    assert caught.value.retryable is retryable
+    assert "clock" not in str(caught.value)
 
 
 @pytest.mark.parametrize(
@@ -282,46 +332,23 @@ async def test_the_time_of_duale_ai_is_known_on_a_machine_whose_clock_is_wrong(
     assert gap - 0.1 <= shown <= gap + 1.1
 
 
-async def test_the_date_of_a_key_that_comes_from_a_cache_is_never_taken_for_the_time(
+async def test_a_date_outside_the_encryption_is_never_taken_for_the_time(
     platform: Platform, transport: Transport
 ) -> None:
-    def yesterday_for_the_key(one: OuterRequest) -> None:
-        platform.clock_skew(timedelta(days=1 if one.method == "GET" else 0))
-
-    platform.intercept(yesterday_for_the_key)
-    platform.hide_date()
-    assert (await send(transport, "/v1/hpke/none"))[0] == 404
-    assert abs(transport.now() - datetime.now(UTC)) < timedelta(seconds=2)
-
-
-async def test_the_clock_of_a_proxy_is_never_taken_for_the_one_of_duale_ai(
-    platform: Platform, transport: Transport
-) -> None:
-    ahead = format_datetime(datetime.now(UTC) + timedelta(hours=1), usegmt=True)
-    platform.intercept(
-        lambda one: OuterReply(502, b"x", {"Date": ahead}) if (one.method, one.path) == ("POST", BRIDGE) else None
-    )
+    """The platform of the tests writes a wrong one in every answer, that of the credential and of the key included."""
+    platform.intercept(lambda one: OuterReply(502) if (one.method, one.path) == ("POST", BRIDGE) else None)
     await failure_of(transport)
     assert abs(transport.now() - datetime.now(UTC)) < timedelta(seconds=2)
-
-
-async def test_a_request_that_arrived_twice_can_be_tried_later_and_blames_no_clock(
-    platform: Platform, transport: Transport
-) -> None:
-    refusal = OuterReply(409, b"protected request replay rejected")
-    platform.intercept(lambda one: refusal if (one.method, one.path) == ("POST", BRIDGE) else None)
-    error = await failure_of(transport)
-    assert error.retryable
-    assert "clock" not in str(error)
 
 
 @pytest.mark.parametrize("step", [("POST", EXCHANGE), ("GET", BRIDGE), ("POST", BRIDGE)])
 @pytest.mark.parametrize(
     ("status", "words", "retryable"),
     [
-        (429, r"too many requests.* Try again in 7 s\.", True),
+        (429, r"too many requests", True),
         (408, r"could not answer \(HTTP 408\)", True),
         (503, r"could not answer \(HTTP 503\)", True),
+        (400, r"before Duale AI could read it \(HTTP 400\)", False),
         (403, r'before Duale AI could read it \(HTTP 403\).*"endpoint"', False),
         (302, r"before Duale AI could read it \(HTTP 302\)", False),
         (200, r'did not come from Duale AI.*"endpoint"', True),
@@ -332,7 +359,7 @@ async def test_an_answer_from_outside_the_encryption_says_who_answered(
 ) -> None:
     if (step, status) == (("POST", EXCHANGE), 200):
         words, retryable = r"before Duale AI could read it \(HTTP 200\)", False
-    headers = {"Location": f"{platform.endpoint}/elsewhere", "Content-Type": "text/html", "Retry-After": "7"}
+    headers = {"Location": f"{platform.endpoint}/elsewhere", "Content-Type": "text/html"}
     blocked = OuterReply(status, b"<p>blocked</p>", headers)
     platform.intercept(lambda one: blocked if (one.method, one.path) == step else None)
     error = await failure_of(transport)
@@ -340,19 +367,17 @@ async def test_an_answer_from_outside_the_encryption_says_who_answered(
     assert re.search(words, str(error))
     assert error.retryable is retryable
     assert error.code == ("RATE_LIMIT_EXCEEDED" if status == 429 else None)
-    waits = error.problem_details and error.problem_details.retry_after_seconds
-    assert waits == (7 if status == 429 else None)
     assert platform.outer_count("POST", "/elsewhere") + platform.outer_count("GET", "/elsewhere") == 0
 
 
-@pytest.mark.parametrize("status", [400, 409])
-async def test_a_gateway_that_refuses_the_request_of_the_key_blames_no_clock(
-    platform: Platform, transport: Transport, status: int
+async def test_a_gateway_that_refuses_the_request_of_the_key_refuses_no_credential(
+    platform: Platform, transport: Transport
 ) -> None:
-    platform.intercept(lambda one: OuterReply(status, b"no") if (one.method, one.path) == ("GET", BRIDGE) else None)
+    platform.intercept(lambda one: OuterReply(422) if (one.method, one.path) == ("GET", BRIDGE) else None)
     error = await failure_of(transport)
-    assert f"before Duale AI could read it (HTTP {status})" in str(error)
+    assert "before Duale AI could read it (HTTP 422)" in str(error)
     assert not error.retryable
+    assert sent(platform) == {"exchanges": 1, "keys": 1, "requests": 0}
 
 
 def answer_the_key_with(platform: Platform, record: bytes) -> None:
@@ -361,14 +386,10 @@ def answer_the_key_with(platform: Platform, record: bytes) -> None:
     platform.intercept(lambda one: given if one.method == "GET" and one.path.endswith("/v1/hpke") else None)
 
 
-TWO_TRIES = replace(QUICK, attempts=2)
-LIBRARIES_KEY = "/libraries/v1/hpke"
-
-
 async def test_a_key_of_an_earlier_version_asks_to_upgrade_the_installation_or_the_sdk_and_ends_the_call(
     platform: Platform,
 ) -> None:
-    # A record of the version before, which the earlier releases of the SDK read.
+    # A record that the earlier releases of the SDK read.
     answer_the_key_with(platform, b"HHKD\x02\x03key" + bytes(32) + (887).to_bytes(4, "big"))
     async with sdk_on(platform, TWO_TRIES) as sdk:
         with pytest.raises(DualeAIError) as caught:
@@ -386,14 +407,14 @@ async def test_a_key_of_an_earlier_version_asks_to_upgrade_the_installation_or_t
 async def test_a_key_past_its_end_date_asks_to_check_the_clock_and_passes_once_the_key_is_new(
     platform: Platform,
 ) -> None:
-    answer_the_key_with(platform, record_of(signed_key(ends_at=1_000_000_000)))
+    platform.rotate_key(ends_at=1_000_000_000)
     platform.on("libraries", "GET", LIBRARIES, lambda _: Reply(200, {"libraries": []}))
     async with sdk_on(platform, TWO_TRIES) as sdk:
         with pytest.raises(DualeAIError) as caught:
             await sdk.libraries.list()
         # Each try asked for the key again.
         assert platform.outer_count("GET", LIBRARIES_KEY) == TWO_TRIES.attempts
-        platform.intercept(lambda _: None)
+        platform.rotate_key()
         assert await sdk.libraries.list() == ()
     assert (type(caught.value), caught.value.retryable) == (DualeAIConnectionError, True)
     assert str(caught.value) == (
@@ -479,7 +500,7 @@ async def test_a_call_that_is_given_up_leaves_no_connection(platform: Platform, 
     await until(lambda: platform.open_streams == 0)
 
 
-async def test_a_request_longer_than_the_encryption_accepts_is_refused_before_it_leaves(
+async def test_a_request_longer_than_duale_ai_opens_is_refused_before_it_leaves(
     platform: Platform, transport: Transport
 ) -> None:
     platform.on("http-bridge", "POST", TASKS, lambda one: Reply(202, len(str(one.body))))
@@ -576,29 +597,56 @@ async def test_a_proxy_that_refuses_is_named_without_its_password(
     assert "s3cret" not in "".join(traceback.format_exception(error))
 
 
-@pytest.mark.parametrize("status", [429, 502])
-@pytest.mark.parametrize(
-    "header",
-    [
-        {"Date": ""},
-        {"Date": "yesterday"},
-        {"Date": "Mon, 28 Dec 2026 10:00:00 -0000"},
-        {"Retry-After": "9" * 5000},
-        {"Retry-After": "Wed, 21 Oct 2037 07:28:00 GMT"},
-        {"Retry-After": "\N{SUPERSCRIPT TWO}"},
-    ],
-    ids=str,
-)
-async def test_whatever_a_proxy_writes_in_its_headers_the_failure_is_one_that_can_pass(
-    platform: Platform, transport: Transport, header: dict[str, str], status: int
+async def test_the_wait_that_a_gateway_asks_for_the_credential_is_told(
+    platform: Platform, transport: Transport
+) -> None:
+    crowded = OuterReply(429, b"<p>slow down</p>", {"Retry-After": "7"})
+    platform.intercept(lambda one: crowded if (one.method, one.path) == ("POST", EXCHANGE) else None)
+    error = await failure_of(transport)
+    assert str(error).endswith("Try again in 7 s.")
+    assert error.problem_details is not None
+    assert error.problem_details.retry_after_seconds == 7
+
+
+async def test_a_refusal_that_quotes_the_type_of_a_wrong_date_keeps_the_words_of_the_service(
+    platform: Platform,
+) -> None:
+    says = 'Read "https://iana.org/assignments/http-problem-types#date".'
+    platform.on("libraries", "GET", LIBRARIES, lambda _: Reply(400, problem(400, "VALIDATION_ERROR", says)))
+    async with sdk_on(platform, TWO_TRIES) as sdk:
+        with pytest.raises(BusinessError) as caught:
+            await sdk.libraries.list()
+    assert says in str(caught.value)
+
+
+@pytest.mark.parametrize("wait", ["9" * 5000, "Wed, 21 Oct 2037 07:28:00 GMT", "\N{SUPERSCRIPT TWO}"])
+async def test_whatever_a_proxy_writes_as_the_wait_the_failure_is_one_that_can_pass(
+    platform: Platform, transport: Transport, wait: str
 ) -> None:
     platform.intercept(
-        lambda one: OuterReply(status, b"x", header) if (one.method, one.path) == ("POST", BRIDGE) else None
+        lambda one: (
+            OuterReply(429, b"x", {"Retry-After": wait}) if (one.method, one.path) == ("POST", EXCHANGE) else None
+        )
     )
-    error = await failure_of(transport, body=b"{}")
+    error = await failure_of(transport)
     assert type(error) is DualeAIConnectionError
     assert error.retryable
     assert "again in" not in str(error)
+
+
+async def test_a_key_that_never_comes_is_named_as_a_time_limit(
+    platform: Platform, transport: Transport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The SDK leaves the limit to the encryption, which waits longer than a test should.
+    impatient = partial(HPKEEndpoint, get_timeout_s=0.1)
+    monkeypatch.setattr("dualeai.events.http_transport.HPKEEndpoint", impatient)
+
+    async def never(one: OuterRequest) -> None:
+        if one.method == "GET":
+            await asyncio.Event().wait()
+
+    platform.intercept(never)
+    assert "could not be reached (TimeoutError). Check the network" in str(await failure_of(transport))
 
 
 async def test_a_certificate_of_an_unknown_authority_is_named() -> None:
