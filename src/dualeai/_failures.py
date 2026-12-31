@@ -27,6 +27,8 @@ from dualeai.models.bridge import BridgeTaskErrorResponse, BridgeTaskStoppedResp
 from dualeai.models.problem_details import ProblemDetails as WireProblem
 from dualeai.types import ErrorCode, ProblemDetails, ProblemError
 
+REFUSED = "Duale AI refused the token or a permission."
+"""A refused request, and a refused Task in the answer to a list, read alike."""
 SEND_LESS = 'Send large content as "files", and return less from a Tool.'
 """What to do about a request that is too large."""
 
@@ -100,7 +102,7 @@ def answer_error(status: int, problem: WireProblem | None) -> DualeAIError:
 
 def _meaning(status: int) -> tuple[type[DualeAIError], str]:
     if status in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN):
-        return DualeAIAuthError, "Duale AI refused the token or a permission."
+        return DualeAIAuthError, REFUSED
     if status == HTTPStatus.TOO_MANY_REQUESTS:
         # The request itself is right, so this is no BusinessError.
         return DualeAIConnectionError, "Duale AI received too many requests at once."

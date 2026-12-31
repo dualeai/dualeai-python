@@ -14,6 +14,7 @@ from concurrent.futures import Future
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from http import HTTPStatus
 from types import TracebackType
 from typing import Annotated, Final, Literal, Never, TypeAlias
@@ -57,6 +58,16 @@ from dualeai.models.library import (
 )
 from dualeai.models.problem_details import ProblemDetails
 from dualeai.models.response_format import JsonSchemaResponseFormat, PredefinedResponseFormat
+from dualeai.models.task_llm_cost import (
+    TaskCostByCurrency,
+    TaskListLLMCostQueryRequest,
+    TaskListLLMCostResponse,
+    TaskLLMCostEntry,
+    TaskLLMCostFound,
+    TaskLLMCostNotFound,
+    TaskRef,
+)
+from dualeai.models.task_outcome import TaskOutcome, TaskStatus
 from dualeai.models.task_stop import TaskStopAccepted, TaskStopRequest
 from dualeai.sdk import DualeAISDK
 from dualeai.types import ErrorCode
@@ -74,7 +85,19 @@ _SHORT: Final = replace(
 )
 """Short waits: nothing is far, so a new try comes at once."""
 _RETRYABLE: Final = (ErrorCode.llm_providers_unavailable, ErrorCode.parent_task_unavailable)
-"""The failures after which a new Task with the same request can succeed."""
+"""The failures after which a new Task with the same request can succeed. Nothing enforces this list."""
+_REFUSALS: Final = (
+    ErrorCode.billing_limit_exceeded,
+    ErrorCode.parent_task_not_found,
+    ErrorCode.parent_task_unavailable,
+)
+"""The failures that refuse a Task before it starts. Nothing enforces this list."""
+_STATUSES: Final = {
+    "task.completed": TaskStatus.completed,
+    "task.error": TaskStatus.failed,
+    "task.stopped": TaskStatus.stopped,
+}
+"""The status of a Task after each event that ends it."""
 
 _NewTask: TypeAlias = BridgeTaskCreateRequest | BridgeTaskContinueRequest
 _REQUEST: Final = TypeAdapter[_NewTask | BridgeToolResultsRequest](
@@ -121,6 +144,18 @@ class MockTask:
             fields = {"type": "content.delta", "delta": text, "generation": 1, "sequence": len(self._held.events)}
             self._tasks.add(self._held, checked_request(BridgeContentDeltaResponse, fields, {"delta": "text"}))
 
+    def add_llm_cost(self, currency: str, amount: Decimal) -> None:
+        """Add to the cost that `llm_cost()` gives, such as `add_llm_cost("USD", Decimal("0.42"))`.
+
+        Without it, `by_currency` is empty. It also works after the end of the Task, when the cost can still grow.
+        """
+        if not isinstance(amount, Decimal):
+            raise TypeError('"amount" takes a Decimal, such as Decimal("0.42").')
+        _cost_in(currency, amount)
+        costs = self._held.llm_costs
+        # Duale AI adds whole millionths.
+        costs[currency] = round(costs.get(currency, Decimal(0)) + amount, 6)
+
     def fail(self, code: ErrorCode | str) -> Never:
         """End the Task as failed: `result()` raises a `TaskFailedError` with this code.
 
@@ -142,6 +177,9 @@ def create_mock_sdk(agent: Callable[[MockTask], object]) -> DualeAISDK:
 
     Your functions and the check of the result really run. Not checked here, because Duale AI does it: a plain JSON
     Schema, and permissions, such as the one on the path of a Library.
+
+    `status()` and `llm_cost()` change at once. Test the other answers too: `None`, with an ID that no request used, and
+    `"running"`, read before your function returns.
 
     Args:
         agent: Called once for each Task. It can be a `def` or an `async def`, and returns what the Agent answers: text,
@@ -198,6 +236,12 @@ def _stopped(cause: str, reason: str) -> BridgeTaskStoppedResponse:
 
 def _problem(status: HTTPStatus, code: ErrorCode, detail: str) -> ProblemDetails:
     return ProblemDetails(title=code.display_title, status=status.value, detail=detail, error_code=code.value)
+
+
+def _cost_in(currency: str, amount: Decimal) -> TaskCostByCurrency:
+    """Give a cost without its categories, which the SDK does not read, or refuse what Duale AI never gives."""
+    fields = {"currency": currency, "total_cost": float(amount), "categories": []}
+    return checked_request(TaskCostByCurrency, fields, {"total_cost": "amount"})
 
 
 def _written(value: object, what: str) -> JsonValue:
@@ -261,15 +305,37 @@ class _TaskOver(BaseException):
 
 @dataclass
 class _HeldTask:
-    """What the request of a Task asked for, and each event so far."""
+    """What the request of a Task asked for, each event so far, and its LLM cost."""
 
     response_format: PredefinedResponseFormat | JsonSchemaResponseFormat | None
     streaming: bool
+    started_at: datetime
     events: list[bytes] = field(default_factory=list)
-    over: bool = False
-    """No event follows: the Task ended, or the function of the test raised."""
+    end: TaskEnd | None = None
+    """The event that ended it."""
+    llm_costs: dict[str, Decimal] = field(default_factory=dict)
+    """By currency."""
     fault: tuple[BaseException, TracebackType | None] | None = None
-    """What that function raised: every later reading of the Task raises it."""
+    """What the function of the test raised: every later reading of the Task raises it."""
+
+    @property
+    def over(self) -> bool:
+        """No event follows: the Task ended, or the function of the test raised."""
+        return self.end is not None or self.fault is not None
+
+    def outcome(self) -> TaskOutcome:
+        """Give its status at once: Duale AI takes some seconds."""
+        end = self.end
+        code = ErrorCode(end.data.error_code) if isinstance(end, BridgeTaskErrorResponse) else None
+        return TaskOutcome(
+            status=TaskStatus.running if end is None else _STATUSES[end.type],
+            public_error_code=code,
+            started_at=None if code in _REFUSALS else self.started_at,
+            ended_at=None if end is None else end.timestamp,
+            # The SDK reads neither of these two.
+            task_time_seconds=None,
+            observed_at=datetime.now(UTC),
+        )
 
 
 class _Tasks:
@@ -299,7 +365,7 @@ class _Tasks:
         if parent is not None:
             response_format = response_format or parent.response_format
             streaming = parent.streaming if streaming is None else streaming
-        held = self._tasks[request.task_id] = _HeldTask(response_format, bool(streaming))
+        held = self._tasks[request.task_id] = _HeldTask(response_format, bool(streaming), datetime.now(UTC))
         if parent is None and isinstance(request, BridgeTaskContinueRequest):
             # Duale AI accepts the request, then waits for the parent until the deadline.
             self.add(held, _failure(ErrorCode.parent_task_unavailable))
@@ -333,6 +399,25 @@ class _Tasks:
                 await changed.wait()
         finally:
             self._readers.discard(reader)
+
+    def status(self, task_id: str) -> _Answer:
+        """Give the status of a Task."""
+        held = self.known(task_id)
+        if held is None:
+            return _refused(HTTPStatus.NOT_FOUND, ErrorCode.not_found, "Nothing is recorded for this Task")
+        return _whole(HTTPStatus.OK, held.outcome())
+
+    def llm_costs(self, request: TaskListLLMCostQueryRequest) -> _Answer:
+        """Give the LLM cost of each Task that the request names. One that never started has none."""
+
+        def entry(task: TaskRef) -> TaskLLMCostEntry:
+            held = self.known(task.task_id)
+            if held is None or held.outcome().started_at is None:
+                return TaskLLMCostNotFound(result="not_found", task=task)
+            costs = [_cost_in(currency, amount) for currency, amount in sorted(held.llm_costs.items())]
+            return TaskLLMCostFound(result="found", task=task, cost_by_currency=costs)
+
+        return _whole(HTTPStatus.OK, TaskListLLMCostResponse(tasks=[entry(task) for task in request.tasks]))
 
     def stop(self, task_id: str, reason: str) -> TaskStopAccepted:
         """Stop a Task that has not ended. Says nothing of the others, as Duale AI does."""
@@ -419,8 +504,9 @@ class _Tasks:
         if held.over:
             raise _TaskOver("This Task is over.")
         number, data = len(held.events) + 1, event.model_dump_json()
+        if isinstance(event, TaskEnd):
+            held.end = event
         held.events.append(f"id: {number}:1\nevent: {event.type}\ndata: {data}\n\n".encode())
-        held.over = isinstance(event, TaskEnd)
         self._tell()
 
     def end(self, held: _HeldTask, event: TaskEnd) -> Never:
@@ -437,7 +523,6 @@ class _Tasks:
     def _break(self, held: _HeldTask, error: BaseException) -> None:
         if not held.over:
             held.fault = (error, error.__traceback__)
-            held.over = True
             self._tell()
 
     def _tell(self) -> None:
@@ -615,6 +700,11 @@ class _MemoryTransport:
             raise loss
         if service == "libraries":
             yield self._libraries.answer(asked)
+        elif service == "analytics" and asked.method == "POST":
+            yield self._tasks.llm_costs(TaskListLLMCostQueryRequest.model_validate_json(asked.body or b""))
+        elif service == "analytics":
+            # `…/tasks/<ID>/status`
+            yield self._tasks.status(urlsplit(asked.path).path.split("/")[-2])
         elif sent is not None:
             await self._take(sent)
             yield _whole(HTTPStatus.ACCEPTED, None)

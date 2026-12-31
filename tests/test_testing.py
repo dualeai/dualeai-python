@@ -11,6 +11,7 @@ from collections.abc import Callable, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, TypeAlias
 from unittest.mock import AsyncMock, Mock
@@ -29,6 +30,8 @@ from dualeai import (
     LibraryUploadError,
     ResultValidationError,
     TaskFailedError,
+    TaskLLMCost,
+    TaskOutcome,
     TaskStoppedError,
     ToolContext,
 )
@@ -424,6 +427,106 @@ async def test_the_function_stops_the_task_with_a_cause_and_a_reason() -> None:
     assert (error.value.cause, error.value.reason) == ("wallet_empty", "The wallet is empty")
 
 
+async def test_the_status_says_that_a_task_runs_then_how_it_ended() -> None:
+    answers = asyncio.Event()
+
+    async def agent(_: MockTask) -> str:
+        await answers.wait()
+        return "Done."
+
+    async with create_mock_sdk(agent) as sdk:
+        before = datetime.now(UTC)
+        task = await sdk.ask("Work.")
+        runs = await task.status()
+        assert runs is not None
+        assert runs.started_at is not None
+        assert before <= runs.started_at <= datetime.now(UTC)
+        assert runs == TaskOutcome(status="running", error_code=None, started_at=runs.started_at, ended_at=None)
+
+        answers.set()
+        await task.result()
+        ended = await task.status()
+        assert ended is not None
+        assert ended.ended_at is not None
+        assert runs.started_at <= ended.ended_at <= datetime.now(UTC)
+        assert ended == replace(runs, status="completed", ended_at=ended.ended_at)
+
+
+async def test_the_status_says_why_a_task_failed_and_nothing_of_why_it_stopped() -> None:
+    ends: list[tuple[Agent, tuple[str, str | None]]] = [
+        (lambda task: task.fail("TASK_DEADLINE_EXCEEDED"), ("failed", "TASK_DEADLINE_EXCEEDED")),
+        (lambda task: task.stop("wallet_empty", "The wallet is empty"), ("stopped", None)),
+    ]
+    for agent, end in ends:
+        async with create_mock_sdk(agent) as sdk:
+            outcome = await (await sdk.ask("Work.")).status()
+        assert outcome is not None
+        assert (outcome.status, outcome.error_code) == end
+        assert outcome.started_at is not None
+        assert outcome.ended_at is not None
+
+
+async def test_a_task_that_was_refused_before_it_started_has_a_status_without_a_start_and_no_cost() -> None:
+    async with create_mock_sdk(lambda task: task.fail(task.objective)) as sdk:
+        refused = {
+            "BILLING_LIMIT_EXCEEDED": await sdk.ask("BILLING_LIMIT_EXCEEDED"),
+            "PARENT_TASK_NOT_FOUND": await sdk.ask("PARENT_TASK_NOT_FOUND"),
+            # Nobody asked for the Task that this one continues.
+            "PARENT_TASK_UNAVAILABLE": await sdk.open_task("order-1042").next("And then?"),
+        }
+        for code, task in refused.items():
+            outcome = await task.status()
+            assert outcome is not None
+            assert outcome.ended_at is not None
+            assert outcome == TaskOutcome(status="failed", error_code=code, started_at=None, ended_at=outcome.ended_at)
+            assert await task.llm_cost() is None
+
+
+async def test_a_task_that_nobody_asked_for_has_no_status_and_no_cost() -> None:
+    async with create_mock_sdk(lambda _: "Done.") as sdk:
+        await sdk.ask("Work.", task_id="order-1042")
+        unknown = sdk.open_task("order-1043")
+        assert (await unknown.status(), await unknown.llm_cost()) == (None, None)
+
+
+async def test_the_cost_adds_what_the_function_gives_in_each_currency_also_after_the_end_of_the_task() -> None:
+    played = []
+
+    def agent(task: MockTask) -> None:
+        played.append(task)
+        task.add_llm_cost("USD", Decimal("0.1"))
+        task.add_llm_cost("EUR", Decimal("0.000104"))
+        # Duale AI counts whole millionths, and this rounds to none.
+        task.add_llm_cost("EUR", Decimal("0.0000004"))
+        task.add_llm_cost("USD", Decimal("0.2"))
+        task.fail("TASK_DEADLINE_EXCEEDED")
+
+    async with create_mock_sdk(agent) as sdk:
+        task = await sdk.ask("Work.")
+        with pytest.raises(TaskFailedError):
+            await task.result()
+        costs = {"EUR": Decimal("0.000104"), "USD": Decimal("0.3")}
+        assert await task.llm_cost() == TaskLLMCost(by_currency=costs)
+        # The memory of the Agent learns from it.
+        played[0].add_llm_cost("USD", Decimal("0.05"))
+        grown = await task.llm_cost()
+        assert grown is not None
+        # Duale AI gives the currencies in alphabetical order.
+        assert [*grown.by_currency.items()] == [("EUR", Decimal("0.000104")), ("USD", Decimal("0.35"))]
+
+
+async def test_the_task_that_continues_another_has_a_cost_of_its_own_and_none_is_known() -> None:
+    def agent(task: MockTask) -> str:
+        if task.parent_task_id is None:
+            task.add_llm_cost("USD", Decimal("0.42"))
+        return "Done."
+
+    async with create_mock_sdk(agent) as sdk:
+        following = await (await sdk.ask("Work.")).next("And then?")
+        await following.result()
+        assert await following.llm_cost() == TaskLLMCost(by_currency={})
+
+
 async def test_no_except_of_the_function_holds_back_the_end_of_its_task() -> None:
     after = []
 
@@ -458,7 +561,13 @@ async def test_the_connection_is_lost_for_good_even_while_a_function_runs() -> N
     # A test never waits: neither for a new try, nor for an answer that nobody takes.
     async with asyncio.timeout(2):
         task = await sdk.ask("Can we ship?", task_id="order-1042")
-        for call in (task.result, sdk.libraries.list, lambda: sdk.ask("Can we ship?", task_id="order-1042")):
+        for call in (
+            task.result,
+            task.status,
+            task.llm_cost,
+            sdk.libraries.list,
+            lambda: sdk.ask("Can we ship?", task_id="order-1042"),
+        ):
             with pytest.raises(DualeAIConnectionError) as error:
                 await call()
             assert error.value.retryable
@@ -520,6 +629,8 @@ async def test_an_error_of_the_function_comes_out_as_it_is() -> None:
         for read in (
             task.result,
             lambda: anext(task.stream_text()),
+            task.status,
+            task.llm_cost,
             lambda: task.stop("Late"),
             lambda: task.next("On."),
         ):
@@ -576,6 +687,10 @@ async def test_the_function_cannot_say_what_duale_ai_never_says() -> None:
         (lambda task: task.fail("NO_SUCH_CODE"), ValueError, 'Duale AI has no error code "NO_SUCH_CODE".'),
         (lambda task: task.stop("wallet_empty", ""), ValueError, '"reason" is refused: String should have at least 1'),
         (lambda task: task.stop("bored", "Enough"), ValueError, '"cause" is refused: Input should be'),  # ty: ignore[invalid-argument-type] -- the fault itself
+        (lambda task: task.add_llm_cost("usd", Decimal(1)), ValueError, '"currency" is refused: String should match'),
+        (lambda task: task.add_llm_cost("USD", Decimal(-1)), ValueError, '"amount" is refused: Input should be'),
+        (lambda task: task.add_llm_cost("USD", Decimal("NaN")), ValueError, '"amount" is refused: Input should be'),
+        (lambda task: task.add_llm_cost("USD", 0.42), TypeError, '"amount" takes a Decimal'),  # ty: ignore[invalid-argument-type] -- the fault itself
     ]
     for agent, kind, says in wrong:
         with pytest.raises(kind) as error:

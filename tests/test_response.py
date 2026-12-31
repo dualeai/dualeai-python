@@ -1,4 +1,4 @@
-"""What a handle gives: the result, the live text, and the stop."""
+"""What a handle gives: the result, the status, the live text, and the stop."""
 
 import asyncio
 import copy
@@ -16,14 +16,18 @@ from pydantic import BaseModel
 
 from dualeai import (
     BusinessError,
+    DualeAIAuthError,
     DualeAIConnectionError,
+    DualeAIError,
     DualeAISDK,
     ResultValidationError,
     TaskFailedError,
+    TaskLLMCost,
+    TaskOutcome,
     TaskStopAccepted,
     TaskStoppedError,
 )
-from tests.support.live_task import TASKS, LiveTask, until
+from tests.support.live_task import LLM_COSTS, TASKS, LiveTask, status_path, until
 from tests.support.platform import CUT, Platform, Reply, problem
 from tests.support.shared import QUICK, sdk_on
 
@@ -154,6 +158,161 @@ async def test_one_reader_that_leaves_ends_nothing_for_the_others(sdk: DualeAISD
     await until(lambda: live.readers == 1)
     live.complete("Hello.")
     assert await stays == "Hello."
+
+
+# The status of a Task
+
+STARTED = datetime(2026, 12, 28, 9, 30, 0, 250_001, tzinfo=UTC)
+ENDED = datetime(2026, 12, 28, 9, 32, tzinfo=UTC)
+# A time can have microseconds, and any zone.
+START, END = "2026-12-28T10:30:00.250001+01:00", "2026-12-28T09:32:00Z"
+
+
+def recorded(
+    status: str, code: str | None, started_at: str | None, ended_at: str | None, seconds: int | None, **more: object
+) -> Reply:
+    """What Duale AI answers at 09:33 about a Task that it has recorded."""
+    times = {"started_at": started_at, "ended_at": ended_at, "task_time_seconds": seconds}
+    return Reply(
+        200, {"status": status, "public_error_code": code, **times, "observed_at": "2026-12-28T09:33:00Z", **more}
+    )
+
+
+def outcome_of(status: str, code: str | None, started_at: datetime | None, ended_at: datetime | None) -> TaskOutcome:
+    return TaskOutcome(status=status, error_code=code, started_at=started_at, ended_at=ended_at)
+
+
+STATUSES: dict[str, tuple[Reply, TaskOutcome]] = {
+    "running": (recorded("running", None, START, None, 179), outcome_of("running", None, STARTED, None)),
+    "completed": (recorded("completed", None, START, END, 119), outcome_of("completed", None, STARTED, ENDED)),
+    "stopped": (recorded("stopped", None, START, END, 119), outcome_of("stopped", None, STARTED, ENDED)),
+    "failed": (
+        recorded("failed", "TASK_DEADLINE_EXCEEDED", START, END, 119),
+        outcome_of("failed", "TASK_DEADLINE_EXCEEDED", STARTED, ENDED),
+    ),
+    "refused before its start": (
+        recorded("failed", "BILLING_LIMIT_EXCEEDED", None, END, None),
+        outcome_of("failed", "BILLING_LIMIT_EXCEEDED", None, ENDED),
+    ),
+    "no end recorded": (
+        recorded("outcome_not_recorded", None, START, None, None),
+        outcome_of("outcome_not_recorded", None, STARTED, None),
+    ),
+    "a word, a code and a field of a later version": (
+        recorded("paused", "LATER_CODE", START, None, 179, later={"a": [1]}),
+        outcome_of("paused", "LATER_CODE", STARTED, None),
+    ),
+}
+
+
+@pytest.mark.parametrize(("answer", "expected"), STATUSES.values(), ids=STATUSES)
+async def test_the_status_says_at_once_what_is_recorded(
+    platform: Platform, sdk: DualeAISDK, answer: Reply, expected: TaskOutcome
+) -> None:
+    platform.on("analytics", "GET", status_path(TASK), lambda _: answer)
+    outcome = await sdk.open_task(TASK).status()
+    assert outcome is not None
+    assert outcome == expected
+    # They print as plain text, without the name of a class that the SDK does not export.
+    assert repr((outcome.status, outcome.error_code)) == repr((expected.status, expected.error_code))
+    assert len(platform.received) == 1
+
+
+async def test_the_status_of_an_unknown_task_is_none_after_one_question_about_this_task(
+    platform: Platform, sdk: DualeAISDK
+) -> None:
+    refusal = problem(404, "NOT_FOUND", "Nothing is recorded for this Task", retryable=False)
+    platform.on("analytics", "GET", status_path(TASK), lambda _: Reply(404, refusal))
+    # Just sent, waiting to start, or a wrong ID: nothing tells one from the other.
+    assert await sdk.open_task(TASK).status() is None
+    [asked] = platform.received
+    assert (asked.path, asked.body) == (f"{status_path(TASK)}?tenant_id=acme-tenant", None)
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "kind", "retryable"),
+    [
+        (503, "SERVICE_UNAVAILABLE", DualeAIConnectionError, True),
+        (422, "VALIDATION_ERROR", BusinessError, False),
+    ],
+    ids=["a service that is down", "a refusal"],
+)
+async def test_any_other_answer_about_the_status_is_an_error_and_never_an_unknown_task(
+    platform: Platform, sdk: DualeAISDK, *, status: int, code: str, kind: type[DualeAIError], retryable: bool
+) -> None:
+    platform.on("analytics", "GET", status_path(TASK), lambda _: Reply(status, problem(status, code, "Not now.")))
+    with pytest.raises(DualeAIError) as wrong:
+        await sdk.open_task(TASK).status()
+    error = wrong.value
+    assert (type(error), error.code, error.task_id, error.retryable) == (kind, code, TASK, retryable)
+
+
+# The LLM cost of a Task
+
+ASKED = {"agent_id": "stock-desk", "task_id": TASK}
+"""How the request names this Task, and how the answer names it back."""
+
+
+def cost_in(currency: str, amount: float, category: str = "work") -> dict[str, object]:
+    """What Duale AI says of one currency."""
+    one = {"category": category, "total_cost": amount, "total_tokens": 1_200}
+    return {"currency": currency, "total_cost": amount, "categories": [one]}
+
+
+def found(*costs: object, **more: object) -> Reply:
+    """What Duale AI answers about the cost of a Task that started."""
+    return Reply(200, {"tasks": [{"result": "found", "task": ASKED, "cost_by_currency": costs, **more}]})
+
+
+async def test_the_cost_is_the_exact_amount_of_each_currency(platform: Platform, sdk: DualeAISDK) -> None:
+    # A float holds neither 0.000015 nor 1250.62.
+    answer = found(cost_in("EUR", 0.000015), cost_in("JPY", 93), cost_in("USD", 1250.62))
+    platform.on("analytics", "POST", LLM_COSTS, lambda _: answer)
+    assert await sdk.open_task(TASK).llm_cost() == TaskLLMCost(
+        by_currency={"EUR": Decimal("0.000015"), "JPY": Decimal(93), "USD": Decimal("1250.62")}
+    )
+
+
+async def test_an_unknown_cost_is_an_empty_mapping_and_not_an_unknown_task(platform: Platform, sdk: DualeAISDK) -> None:
+    platform.on("analytics", "POST", LLM_COSTS, lambda _: found())
+    assert await sdk.open_task(TASK).llm_cost() == TaskLLMCost(by_currency={})
+
+
+async def test_the_words_and_the_fields_of_a_later_version_do_not_hide_the_cost(
+    platform: Platform, sdk: DualeAISDK
+) -> None:
+    answer = found({**cost_in("USD", 0.62, "a_later_category"), "later": 1}, later={"a": [1]})
+    platform.on("analytics", "POST", LLM_COSTS, lambda _: answer)
+    assert await sdk.open_task(TASK).llm_cost() == TaskLLMCost(by_currency={"USD": Decimal("0.62")})
+
+
+async def test_the_cost_of_a_task_that_never_started_is_none_after_one_question_about_this_task(
+    platform: Platform, sdk: DualeAISDK
+) -> None:
+    answer = Reply(200, {"tasks": [{"result": "not_found", "task": ASKED}]})
+    platform.on("analytics", "POST", LLM_COSTS, lambda _: answer)
+    assert await sdk.open_task(TASK).llm_cost() is None
+    [asked] = platform.received
+    assert (asked.path, asked.body) == (LLM_COSTS, {"tasks": [ASKED]})
+
+
+async def test_a_task_whose_cost_is_refused_raises_an_auth_error_that_names_the_agent(
+    platform: Platform, sdk: DualeAISDK
+) -> None:
+    forbidden = Reply(200, {"tasks": [{"result": "forbidden", "task": ASKED}]})
+    platform.on("analytics", "POST", LLM_COSTS, lambda _: forbidden)
+    with pytest.raises(DualeAIAuthError, match="Check the Agent") as raised:
+        await sdk.open_task(TASK).llm_cost()
+    error = raised.value
+    assert (error.code, error.retryable, error.task_id) == ("AUTHORIZATION_FAILED", False, TASK)
+
+
+async def test_an_installation_that_gives_no_cost_is_an_error_and_never_an_unknown_task(
+    platform: Platform, sdk: DualeAISDK
+) -> None:
+    platform.on("analytics", "POST", LLM_COSTS, lambda _: Reply(404, problem(404, "NOT_FOUND", "Not Found")))
+    with pytest.raises(BusinessError):
+        await sdk.open_task(TASK).llm_cost()
 
 
 # The live text

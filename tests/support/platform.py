@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from enum import Enum
-from typing import Literal, TypeAlias, TypeVar
+from typing import Literal, TypeAlias, TypeVar, get_args
 
 from aiohttp import StreamReader, web
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
@@ -25,7 +25,7 @@ from starlette.types import Message, Receive, Scope, Send
 from tests.support.certificate import CA, server_context
 from tests.support.roots import ENDLESS, signed_key
 
-Service: TypeAlias = Literal["http-bridge", "libraries"]
+Service: TypeAlias = Literal["http-bridge", "libraries", "analytics"]
 
 T = TypeVar("T")
 TENANT = "acme-tenant"
@@ -181,7 +181,7 @@ class Platform:
 
     def rotate_key(self, *, ends_at: int = ENDLESS) -> None:
         """Change the key of every service, and forget the earlier one at once. `ends_at`: as in `signed_key()`."""
-        for service in ("http-bridge", "libraries"):
+        for service in get_args(Service):
             self._servers[service] = HPKEMiddleware(
                 self._watched,
                 *signed_key(ends_at=ends_at),
@@ -381,7 +381,8 @@ class Platform:
             if route.matches(received.service, received.method, received.path):
                 return await _settled(route.answer(received))
         text = f"This test gives no answer to {received.method} {received.path}"
-        return Reply(404, problem(404, "NOT_FOUND", text))
+        # A code of its own: "NOT_FOUND" is an answer to status(), which would hide a wrong address.
+        return Reply(404, problem(404, "NO_ANSWER_IN_THIS_TEST", text))
 
     def watch_connections(self, count: Callable[[], int]) -> None:
         """Take what counts the connections of the server."""

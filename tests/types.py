@@ -8,6 +8,7 @@ from asyncio import TaskGroup, timeout
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Literal, TypedDict, TypeVar, assert_type
 
@@ -23,6 +24,8 @@ from dualeai import (
     PriorityClass,
     ResultWord,
     RoutingPolicy,
+    TaskLLMCost,
+    TaskOutcome,
     TaskPage,
     TaskStopAccepted,
     TaskStoppedError,
@@ -87,6 +90,14 @@ async def what_a_task_gives(sdk: DualeAISDK) -> None:
     assert_type(task.stream_text(), AsyncGenerator[str, None])
     assert_type(task.to_sse(), TaskPage)
     assert_type(await task.stop("The customer cancelled."), TaskStopAccepted)
+    outcome = await task.status()
+    assert_type(outcome, TaskOutcome | None)
+    if outcome is not None and outcome.started_at is not None and outcome.ended_at is not None:
+        assert_type(outcome.ended_at - outcome.started_at, timedelta)
+    cost = await task.llm_cost()
+    assert_type(cost, TaskLLMCost | None)
+    if cost is not None:
+        assert_type(cost.by_currency["USD"], Decimal)
 
 
 # What a developer writes around it
@@ -168,6 +179,9 @@ async def refused(sdk: DualeAISDK, schema: Mapping[str, object]) -> None:
     # A deadline is a moment, not a length. A text never names a file.
     await sdk.ask("x", deadline=SOON)  # type: ignore
     await sdk.ask("x", files=["2025.pdf"])  # type: ignore
+    # Nothing can be recorded yet.
+    (await sdk.open_task("order-1042").status()).status.upper()  # type: ignore
+    (await sdk.open_task("order-1042").llm_cost()).by_currency.items()  # type: ignore
     # Opening a Task sends nothing.
     sdk.open_task("order-1042", priority="fast")  # type: ignore
     # A function is declared with its options, and a client by the names of its own.
@@ -175,3 +189,12 @@ async def refused(sdk: DualeAISDK, schema: Mapping[str, object]) -> None:
     sdk.tool(description="x", timeout=5)  # type: ignore
     create_sdk("dualeai_0")  # type: ignore
     create_sdk(agent="invoice-review")  # type: ignore
+
+
+def refused_of_what_was_read(outcome: TaskOutcome, cost: TaskLLMCost) -> None:
+    # A refused Task has no start, and one that runs has no end.
+    outcome.started_at.timestamp()  # type: ignore
+    outcome.ended_at.timestamp()  # type: ignore
+    # What was read does not change.
+    outcome.status = "completed"  # type: ignore
+    cost.by_currency["USD"] = Decimal(0)  # type: ignore

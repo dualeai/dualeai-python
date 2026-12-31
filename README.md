@@ -5,14 +5,14 @@
 A Task is one request, with its own ID, instructions, deadline, and result. An Agent of Duale AI does the work:
 
 - **The Agent comes ready to work.** Every Task can search the web, run code, read your documents, split its work, and use what earlier Tasks taught the Agent. A safety check reads each action before it runs, and its result before the Agent does.
-- **You name no model.** Say how much accuracy, speed, and cost matter. Duale AI chooses among the models that your administrator enabled, from any maker, and tries another one when a model fails.
-- **The work outlives your process.** After a restart, the Task ID is enough to read, stop, or continue the Task. For 30 days, a retry with the same ID never starts it twice.
+- **You name no model.** Say how much accuracy, speed, and cost matter. Duale AI chooses among the models that your administrator enabled, from any maker, and tries another one when a model fails. For each Task, `llm_cost()` estimates what your model providers charge.
+- **The work outlives your process.** After a restart, the Task ID is enough to check, read, stop, or continue the Task. For 30 days, a retry with the same ID never starts it twice.
 - **Your functions stay where they are.** A Task calls them in your own process, which keeps its keys and needs no public address.
 - **Your data is protected with nothing to set.** Requests and results are [encrypted end to end](https://duale.ai/en/docs/security/end-to-end-encryption) between the SDK and Duale AI, on top of HTTPS. What Duale AI stores stays [encrypted in the European Union, or on your servers](https://duale.ai/en/product/security), and trains no model.
 
 **Start:** [Before you begin](#before-you-begin) · [Install](#install) · [Run a first Task](#run-a-first-task)
 
-**Build:** [Result](#choose-the-form-of-the-result) · [Deadline, priority, and routing](#say-what-matters-for-a-task) · [Live text](#show-the-text-while-it-is-written) · [Web page](#show-a-task-in-a-web-page) · [Files](#send-files) · [Open, continue, or stop a Task](#open-a-task-again) · [Safe retry](#retry-without-a-second-task) · [Your functions](#let-a-task-call-your-functions) · [Libraries](#keep-documents-in-a-library) · [Tests](#test-without-a-network)
+**Build:** [Result](#choose-the-form-of-the-result) · [Deadline, priority, and routing](#say-what-matters-for-a-task) · [Live text](#show-the-text-while-it-is-written) · [Web page](#show-a-task-in-a-web-page) · [Files](#send-files) · [Open, continue, or stop a Task](#open-a-task-again) · [Status and LLM cost](#see-the-status-and-the-llm-cost-of-a-task) · [Safe retry](#retry-without-a-second-task) · [Your functions](#let-a-task-call-your-functions) · [Libraries](#keep-documents-in-a-library) · [Tests](#test-without-a-network)
 
 **Operate:** [Errors](#handle-a-failure) · [Configuration](#configure-the-sdk) · [Where it runs](#where-it-runs) · [Versions](#versions) · [Project links](#project-links)
 
@@ -264,10 +264,44 @@ async with asyncio.timeout(60):
 | Call                                     | What it does                                                                                                                                                                                                                                                                                             |
 | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `await task.result()`                    | Waits for the end of the Task and gives its result. `asyncio.timeout()` ends the wait, never the Task                                                                                                                                                                                                    |
+| `await task.status()`                    | Gives the status of the Task now, such as `running`. `None` when nothing is recorded                                                                                                                                                                                                                     |
+| `await task.llm_cost()`                  | Estimates what your model providers charge for the Task. `None` when nothing is recorded, or when the Task was refused                                                                                                                                                                                   |
 | `await task.next("And for 50 chairs?")`  | Starts a new Task that continues this one from the work done so far, even after a failure, unless the Task was refused before it started. It takes the options of `ask()`. Unless you give others, it keeps the `result`, `streaming`, and `routing` of this one, but never its `deadline` or `priority` |
 | `await task.stop("Wrong supplier list")` | Asks Duale AI to end the Task, for a reason of 500 characters at most. `result()` raises `TaskStoppedError` when it stopped                                                                                                                                                                              |
 
 Save each result that you need for longer than 30 days. After that, or with a wrong ID, `result()` waits without an error, until `asyncio.timeout()` ends the wait.
+
+## See the status and the LLM cost of a Task
+
+To see the status of a Task without waiting for its end, for example on a page of your own, call `status()`:
+
+```python
+async with asyncio.timeout(5):
+    outcome = await sdk.open_task("order-1042-supplier").status()
+if outcome is None:
+    print("Nothing is recorded")  # Just sent, waiting to start, a wrong ID, or more than a year old
+elif outcome.status == "failed":
+    print(f"Failed: {outcome.error_code}")
+else:
+    print(outcome.status)  # Such as "running" or "completed"
+```
+
+When Duale AI does not answer in time, this raises a `TimeoutError`: make the call again.
+
+The Task is over when its status is `completed`, `failed`, `stopped`, or `outcome_not_recorded`.
+
+`llm_cost()` estimates what your model providers charge for a Task:
+
+```python
+async with asyncio.timeout(5):
+    cost = await sdk.open_task("order-1042-supplier").llm_cost()
+if cost is not None:
+    print(cost.by_currency)  # Such as {'USD': Decimal('0.624213')}
+```
+
+The amount follows the [prices that your administrator set](https://duale.ai/en/docs/model-routing/plan-deployment#create-a-disabled-evaluation-route) for each model, and is not what Duale AI charges. A model call made before the model has its prices adds nothing. So an empty `by_currency` means that the cost is unknown, not zero.
+
+To act as soon as a Task ends, wait for `result()`: for some seconds after it returned, both calls can still give `None`, and `status()` can say `running`. The amount can then grow while the Agent's memory learns from the Task, usually within minutes. So read it again before you store or invoice it. The reference explains [each status](https://duale.ai/en/docs/sdk/reference#status) and [what the cost covers](https://duale.ai/en/docs/sdk/reference#llm-cost).
 
 ## Retry without a second Task
 
@@ -488,6 +522,8 @@ Your Tools and the check of the type really run. When your function returns a wr
 
 An error of your own that the function raises, such as the one of an `assert`, comes out of `result()` as it is. For a failure of Duale AI, use `task.fail()`, `task.stop()`, or `task.disconnect()`. The mock keeps Libraries and files in memory, and their documents are ready at once.
 
+In the mock, `status()` and `llm_cost()` change at once. Test the other answers too: `None`, with an ID that no request used, and `running`, read before your function returns. To give a Task a cost, the function calls `task.add_llm_cost("USD", Decimal("0.42"))`.
+
 So that no test starts a live Task, take the token away in `conftest.py`:
 
 ```python
@@ -516,7 +552,7 @@ Each error of Duale AI is a `DualeAIError`, with these fields:
 | `LibraryUploadError`     | A file could not be opened, sent, or read. No Task started                                                                                                                      | When `retryable`, send the same `ask()` again, with `error.task_id`, or upload the files that `completed_receipts` lacks. Otherwise, correct what the message names                              |
 | `BusinessError`          | Duale AI refused the request                                                                                                                                                    | Correct the fields that `problem_details.errors` names. For `NOT_FOUND`, check the ID                                                                                                            |
 | `DualeAIAuthError`       | The token or a permission is refused                                                                                                                                            | Check that `DUALEAI_AGENT_ID` names your Agent. Then ask your administrator for a new token, or for a service account with the [permission](https://duale.ai/en/docs/sdk/reference#task-actions) |
-| `DualeAIConnectionError` | No usable answer came. The Task can still be running                                                                                                                            | When `retryable`, send the same request again, with `error.task_id`. Otherwise, correct what the message names, such as the clock of the machine                                                 |
+| `DualeAIConnectionError` | No usable answer came. The Task can still be running                                                                                                                            | Make the same call again, with `error.task_id` for `ask()` and `next()`. When not `retryable`, first correct what the message names, such as the clock of the machine                            |
 | `ConfigurationError`     | A setting is missing or refused, such as the token, or the SDK cannot use the key that your endpoint gives: none of the trusted roots signed it, or this release cannot read it | Do what the message names: correct a setting, install another release, or replace the token. The SDK never retries this error                                                                    |
 
 A misspelled option, or a value that the SDK can check, raises a `TypeError` or a `ValueError` that says what to correct, before anything is sent. Duale AI checks the rest and refuses it with a `BusinessError`. The [error reference](https://duale.ai/en/docs/sdk/errors#task-outcomes) explains each code.
@@ -577,7 +613,7 @@ decision = asyncio.run(decide("A: 6 weeks\nB: 2 weeks"))
 
 Never give one to `ask()` and another one to `result()`: when the first ends, nothing answers the calls of your functions any more.
 
-**On a host that lives for one request,** such as AWS Lambda, wait for `ask()` before you answer. With files, `ask()` can take minutes: call it in a background job, such as a queue. Your functions go in an [MCP server](#let-a-task-call-your-functions).
+**On a host that lives for one request,** such as AWS Lambda, wait for `ask()` before you answer. With files, `ask()` can take minutes: call it in a background job, such as a queue. To get the result later, call `status()` from a scheduled job, then `result()` after the Task is over. Your functions go in an [MCP server](#let-a-task-call-your-functions).
 
 ## Versions
 
@@ -594,7 +630,7 @@ Before you write code with `dualeai`, read what this prints:
 
 ## Project links
 
-- [Examples](https://github.com/dualeai/dualeai-python/tree/main/examples): each part of the SDK, ready to run
+- [Examples](https://github.com/dualeai/dualeai-python/tree/main/examples): the main uses of the SDK, ready to run
 - [Documentation](https://duale.ai/en/docs/sdk): concepts, limits, and permissions
 - [Data protection](https://duale.ai/en/docs/security/data-protection): where your data goes, and what is kept
 - [JavaScript and TypeScript SDK](https://github.com/dualeai/dualeai-javascript)

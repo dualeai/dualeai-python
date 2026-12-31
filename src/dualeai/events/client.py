@@ -40,7 +40,7 @@ _EVENTS: Final[dict[str, type[TaskEnd | TaskStep]]] = {
 _LONGEST_WAIT: Final = timedelta(seconds=60)
 """A longer wait asked by Duale AI becomes an error that says how long. A `patient` caller waits it."""
 
-_CHECK_THE_AGENT: Final = (
+CHECK_THE_AGENT: Final = (
     "Check the Agent: DUALEAI_AGENT_ID or create_sdk(agent_id=…) names it, by the ID on its page in the Platform. "
     "Without this setting, the SDK uses the ID of the token's service account."
 )
@@ -80,9 +80,12 @@ async def _refuse_failure(answer: Answer, *, names_agent: bool) -> None:
     if HTTPStatus.OK <= answer.status < HTTPStatus.MULTIPLE_CHOICES:
         return
     data = await answer.read()
-    error = refused_inside(answer.status, answer.headers, data) or answer_error(answer.status, problem_of(data))
+    refused = refused_inside(answer.status, answer.headers, data)
+    if refused is not None:
+        raise refused
+    error = answer_error(answer.status, problem_of(data))
     if names_agent and answer.status == HTTPStatus.FORBIDDEN:
-        error.args = (f"{error} {_CHECK_THE_AGENT}",)
+        error.args = (f"{error} {CHECK_THE_AGENT}",)
     raise error
 
 

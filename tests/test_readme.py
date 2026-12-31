@@ -29,7 +29,7 @@ from pydantic import JsonValue
 from dualeai import DualeAIConnectionError
 from tests.support.agent import PlayedAgent
 from tests.support.libraries import DOCUMENTS, LIBRARY, Libraries
-from tests.support.live_task import TASKS, LiveTask, until
+from tests.support.live_task import LLM_COSTS, TASKS, LiveTask, status_path, until
 from tests.support.platform import Platform, Received, Reply, problem
 
 PACKAGE: Final = Path(__file__).parents[1]
@@ -193,6 +193,23 @@ async def uses_the_shop(agent: Agent, task: LiveTask, body: Mapping[str, JsonVal
 
 
 DECISION: Final[JsonValue] = {"supplier": "Supplier B", "reason": "It delivers within 4 weeks."}
+OUTCOME: Final[JsonValue] = {
+    "status": "completed",
+    "public_error_code": None,
+    "started_at": "2026-12-28T09:30:00.25Z",
+    "ended_at": "2026-12-28T09:32:00Z",
+    "task_time_seconds": 119,
+    "observed_at": "2026-12-28T09:33:00Z",
+}
+COSTS: Final[JsonValue] = {
+    "tasks": [
+        {
+            "result": "found",
+            "task": {"agent_id": "stock-desk", "task_id": "order-1042-supplier"},
+            "cost_by_currency": [{"currency": "USD", "total_cost": 0.62, "categories": []}],
+        }
+    ]
+}
 SCRIPTS: Final[dict[str, Script]] = {
     # The README
     "Recommend one supplier for 500 office chairs that we need in 4 weeks.": gives(DECISION),
@@ -396,6 +413,8 @@ async def reader(
     for name in ("2025.pdf", "2026.pdf"):
         (tmp_path / name).write_text(name)
     LiveTask(platform, "order-1042-supplier").complete(None, DECISION)
+    platform.on("analytics", "GET", status_path("order-1042-supplier"), lambda _: Reply(200, OUTCOME))
+    platform.on("analytics", "POST", LLM_COSTS, lambda _: Reply(200, COSTS))
     OWNERS.clear()
     PAID.clear()
     one = Reader(capsys, monkeypatch, platform)

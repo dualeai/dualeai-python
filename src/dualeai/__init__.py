@@ -34,6 +34,8 @@ from dualeai.types import (
     ResultWord,
     RoutingPolicy,
     Tags,
+    TaskLLMCost,
+    TaskOutcome,
     TaskStopAccepted,
 )
 from dualeai.version import __version__
@@ -67,6 +69,8 @@ __all__ = [
     "RoutingPolicy",
     "Tags",
     "TaskFailedError",
+    "TaskLLMCost",
+    "TaskOutcome",
     "TaskPage",
     "TaskStopAccepted",
     "TaskStoppedError",

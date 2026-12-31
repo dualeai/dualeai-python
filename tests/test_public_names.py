@@ -12,6 +12,7 @@ import pytest
 
 import dualeai
 from dualeai import exceptions, types
+from dualeai.models.task_outcome import TaskStatus
 
 PUBLIC = {name: getattr(dualeai, name) for name in dualeai.__all__}
 
@@ -50,6 +51,11 @@ def test_every_error_and_every_public_type_can_be_imported_from_dualeai() -> Non
         name for name, value in vars(exceptions).items() if inspect.isclass(value) and issubclass(value, Exception)
     }
     assert errors | set(types.__all__) <= set(dualeai.__all__)
+
+
+def test_an_editor_proposes_every_status_of_a_task() -> None:
+    words, _any_later_word = typing.get_args(typing.get_type_hints(types.TaskOutcome)["status"])
+    assert set(typing.get_args(words)) == set(TaskStatus)
 
 
 def test_the_import_and_a_new_client_print_nothing_and_leave_the_log_as_it_is() -> None:

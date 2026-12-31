@@ -10,7 +10,14 @@ from tests.support.shared import OPENING, event
 
 TASKS = f"/v1/hpke/tenants/{TENANT}/agents/stock-desk/tasks"
 """Those of the Agent `stock-desk`."""
+LLM_COSTS = f"/v1/hpke/metrics/tenant/{TENANT}/task-llm-costs"
+"""The LLM costs of the Tasks that the request names."""
 _ENDS = ("task.completed", "task.error", "task.stopped")
+
+
+def status_path(task_id: str) -> str:
+    """The path of the status of a Task of this Agent."""
+    return f"/v1/hpke/agents/stock-desk/tasks/{task_id}/status"
 
 
 class LiveTask:

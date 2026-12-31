@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol, TypeAlias
 
-Service: TypeAlias = Literal["http-bridge", "libraries"]
+Service: TypeAlias = Literal["http-bridge", "libraries", "analytics"]
 """The services that take encrypted requests, each by its public path."""
 Method: TypeAlias = Literal["GET", "POST", "PATCH", "DELETE"]
 

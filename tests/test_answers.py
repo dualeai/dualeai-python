@@ -9,7 +9,7 @@ import pytest
 
 from dualeai import BusinessError, DualeAIConnectionError, DualeAISDK, FileData, LibraryUploadError
 from tests.support.libraries import DOCUMENTS, LIBRARY, ROOT, UPLOADS, Libraries
-from tests.support.live_task import TASKS, LiveTask, settled
+from tests.support.live_task import LLM_COSTS, TASKS, LiveTask, settled, status_path
 from tests.support.platform import EXCHANGE, OuterReply, Platform, Received, Reply
 from tests.support.shared import sdk_on
 
@@ -75,6 +75,42 @@ async def test_a_wrong_answer_of_the_libraries_is_refused_once_and_named(
 async def test_a_wrong_answer_to_stop_is_refused(platform: Platform, sdk: DualeAISDK) -> None:
     platform.on("http-bridge", "POST", ANY, lambda _: Reply(200, WRONG))
     assert "cannot read: the answer to stop()" in refused(await settled(sdk.open_task(TASK).stop("Cancelled.")))
+
+
+async def test_a_wrong_status_is_refused(platform: Platform, sdk: DualeAISDK) -> None:
+    platform.on("analytics", "GET", status_path(TASK), lambda _: Reply(200, WRONG))
+    assert "cannot read: the answer to status()" in refused(await settled(sdk.open_task(TASK).status()))
+
+
+ASKED = {"agent_id": "stock-desk", "task_id": TASK}
+NOT_FOUND = {"result": "not_found", "task": ASKED}
+WRONG_COSTS: dict[str, dict[str, object]] = {
+    "no Task": {"tasks": []},
+    "this Task twice": {"tasks": [NOT_FOUND, NOT_FOUND]},
+    "another Task": {"tasks": [{"result": "not_found", "task": {**ASKED, "task_id": "Secretville"}}]},
+    "the Executors of a Task": {
+        "executors": [],
+        "combined": {"cost_by_currency": [], "input_tokens": 0, "output_tokens": 0, "models": []},
+    },
+    "a result of a later version": {"tasks": [{"result": "Secretville", "task": ASKED}]},
+    "a wrong amount": {
+        "tasks": [
+            {
+                "result": "found",
+                "task": ASKED,
+                "cost_by_currency": [{"currency": "USD", "total_cost": -0.62, "categories": []}],
+            }
+        ]
+    },
+}
+
+
+@pytest.mark.parametrize("answer", WRONG_COSTS.values(), ids=WRONG_COSTS)
+async def test_an_answer_about_the_cost_that_does_not_give_this_one_task_is_refused(
+    platform: Platform, sdk: DualeAISDK, answer: dict[str, object]
+) -> None:
+    platform.on("analytics", "POST", LLM_COSTS, lambda _: Reply(200, answer))
+    assert "cannot read: the answer to llm_cost()" in refused(await settled(sdk.open_task(TASK).llm_cost()))
 
 
 async def test_a_wrong_event_is_refused(platform: Platform, sdk: DualeAISDK) -> None:

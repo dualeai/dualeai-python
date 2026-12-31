@@ -25,7 +25,8 @@ class Timing:
     attempts: int
     """Tries of one call, and connections in a row that bring nothing, before an error."""
     call: timedelta
-    """For each try of a call that is not a stream."""
+    """For each try of a call that is not a stream. Longer than the time after which Duale AI gives up a read: its
+    answer then says so, and the read is not sent again."""
     silence: timedelta
     """Without a sign of life, a stream is opened again. The same for a file that the storage does not take."""
     first_wait: timedelta
@@ -51,7 +52,7 @@ class Timing:
 
 TIMING: Final = Timing(
     attempts=5,
-    call=timedelta(seconds=60),
+    call=timedelta(seconds=75),
     silence=timedelta(seconds=60),
     first_wait=timedelta(seconds=1),
     last_wait=timedelta(seconds=10),

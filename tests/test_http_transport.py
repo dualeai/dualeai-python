@@ -140,7 +140,7 @@ async def test_on_the_way_a_request_shows_nothing_of_its_content(platform: Platf
     for one in platform.outer:
         expected = f"Bearer {platform.token}" if one.path == EXCHANGE else None
         assert one.headers.get("Authorization") == expected
-        assert not re.search(rb"a secret plan|/tasks|dualeai_", one.body)
+        assert not re.search(rb"a secret plan|/tasks|dualeai_", one.path.encode() + one.body)
 
 
 async def test_the_first_call_asks_for_the_credential_and_the_key_at_the_same_time(

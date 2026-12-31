@@ -23,7 +23,7 @@ from dualeai import (
 )
 from dualeai.sdk import connected_sdk
 from tests.support.libraries import Libraries
-from tests.support.live_task import TASKS, LiveTask
+from tests.support.live_task import TASKS, LiveTask, status_path
 from tests.support.platform import CUT, EXCHANGE, Platform, Received, Reply, Service, problem, refused
 from tests.support.shared import OPENING, QUICK, completed, event, sdk_on
 
@@ -318,9 +318,10 @@ FORBIDDEN = Reply(403, problem(403, "AUTHORIZATION_FAILED", "The caller lacks pe
         ("http-bridge", "POST", REGISTRATION, ask_with_a_function),
         ("http-bridge", "POST", TASKS, lambda sdk: sdk.ask("Read it.", task_id="order-1042")),
         ("http-bridge", "GET", f"{TASKS}/order-1042", lambda sdk: sdk.open_task("order-1042").result()),
+        ("analytics", "GET", status_path("order-1042"), lambda sdk: sdk.open_task("order-1042").status()),
         ("http-bridge", "POST", f"{TASKS}/order-1042/stop", lambda sdk: sdk.open_task("order-1042").stop("Wrong list")),
     ],
-    ids=["the folder of its files", "its functions", "the Task", "its events", "its stop"],
+    ids=["the folder of its files", "its functions", "the Task", "its events", "its status", "its stop"],
 )
 async def test_when_the_agent_is_refused_the_error_names_the_setting(
     platform: Platform,
