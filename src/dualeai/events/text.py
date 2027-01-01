@@ -7,7 +7,7 @@ from datetime import timedelta
 
 from dualeai.context import Context
 from dualeai.events.client import TaskEnd, TaskStep, follow_task
-from dualeai.models.bridge import BridgeContentDeltaResponse, BridgeToolUseResponse
+from dualeai.models.bridge import BridgeContentDeltaResponse
 
 
 async def text_steps(
@@ -26,7 +26,7 @@ async def text_steps(
 
     def on_step(step: TaskStep) -> None:
         nonlocal generation, pieces, last, text
-        if isinstance(step, BridgeToolUseResponse) or step.generation < generation:
+        if step.generation < generation:
             return
         if step.generation > generation:
             # A new attempt replaces the text of the one before.
@@ -40,7 +40,7 @@ async def text_steps(
         changed.set()
 
     ending = context.start(
-        follow_task(context, task_id, on_step, patient=False),
+        follow_task(context, task_id, on_step),
         name=f"reading Task {task_id}",
         variables=contextvars.Context(),
     )

@@ -3,23 +3,60 @@
 import json
 from dataclasses import replace
 from datetime import timedelta
+from pathlib import Path
+from types import EllipsisType
 
 from dualeai.context import TIMING, Timing
 from dualeai.sdk import DualeAISDK, connected_sdk
 from tests.support.platform import Platform
 
 _SOON = timedelta(milliseconds=1)
-QUICK = replace(TIMING, first_wait=_SOON, last_wait=10 * _SOON, crowded_wait=_SOON)
-"""The real waits, except the one before a new try."""
+_NEVER = timedelta(seconds=20)
+QUICK_HOST = replace(
+    TIMING.host,
+    busy=50 * _SOON,
+    idle=100 * _SOON,
+    dead=_NEVER,
+    dead_large=_NEVER,
+    mute=_NEVER,
+    open=_NEVER,
+    open_late=_NEVER,
+    accept=_NEVER,
+    tries=tuple(wait * _SOON for wait in (1, 1, 2, 4, 7)),
+    spread=_SOON,
+    back_busy=(timedelta(0), _SOON),
+    back_idle=(_SOON, 2 * _SOON),
+    stop=_NEVER,
+    linger=timedelta(0),
+    receipts=_NEVER,
+)
+"""The waits of a host, without the seconds that spare a network."""
+QUICK = replace(TIMING, first_wait=_SOON, last_wait=10 * _SOON, crowded_wait=_SOON, held=_NEVER, host=QUICK_HOST)
+"""The real waits, except the ones before a new try, and those of a host."""
 
 
-def sdk_on(platform: Platform, timing: Timing = QUICK) -> DualeAISDK:
-    """A client of the Agent `stock-desk`, on the platform of the test.
+def sdk_on(
+    platform: Platform,
+    timing: Timing = QUICK,
+    *,
+    token: str | None = None,
+    agent_id: str | EllipsisType = ...,
+    trusted_roots_file: Path | EllipsisType = ...,
+    max_concurrent_tools: int = 100,
+) -> DualeAISDK:
+    """A client with a token of the service account supplied with the Agent `stock-desk`.
 
     Only a limit that the test expects to reach is short. One that it must not reach leaves room for a slow computer: no
     test here checks a speed.
     """
-    return connected_sdk(token=platform.token, endpoint=platform.endpoint, timing=timing)
+    return connected_sdk(
+        token=token or platform.token,
+        agent_id=agent_id,
+        endpoint=platform.endpoint,
+        trusted_roots_file=trusted_roots_file,
+        max_concurrent_tools=max_concurrent_tools,
+        timing=timing,
+    )
 
 
 def event(number: int, data: dict[str, object]) -> str:

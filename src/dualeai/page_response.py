@@ -1,7 +1,6 @@
 """A Task for a web page, which reads it with `EventSource`."""
 
 import json
-import logging
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass
@@ -9,13 +8,12 @@ from datetime import timedelta
 from types import MappingProxyType
 from typing import Final
 
+from dualeai._log import log
 from dualeai.context import Contexts
 from dualeai.events.client import TaskEnd
 from dualeai.events.text import text_steps
 from dualeai.exceptions import DualeAIError, ResultValidationError, TaskFailedError, TaskStoppedError
 from dualeai.result_schema import ResultReader
-
-log = logging.getLogger("dualeai")
 
 _RETURN: Final = timedelta(seconds=3)
 """When the answer ends without `done`, the browser asks again after this wait."""

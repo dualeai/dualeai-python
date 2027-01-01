@@ -1,10 +1,10 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["dualeai~=0.5.0", "pydantic~=2.12"]
+# dependencies = ["dualeai~=0.6.0", "pydantic~=2.12"]
 # ///
 """The Tools of a shop: one reads the stock, one reserves units once, one hides a secret from the model.
 
-Needs DUALEAI_TOKEN.
+Needs DUALEAI_TOKEN and DUALEAI_AGENT_ID.
 """
 
 import asyncio
@@ -31,7 +31,7 @@ reservations: dict[tuple[str, str], Reservation] = {}
 sdk = create_sdk()
 
 
-@sdk.tool(description="Return the units in stock for one product.", timeout=timedelta(seconds=5))
+@sdk.tool(description="Return the units in stock for one product.", timeout=timedelta(seconds=30))
 def lookup_stock(sku: Sku) -> dict[str, str | int]:
     return {"sku": sku, "available": stock.get(sku, 0)}
 
@@ -39,24 +39,24 @@ def lookup_stock(sku: Sku) -> dict[str, str | int]:
 # This `async def` waits for nothing, so no other call runs between its check and its change. In production, one
 # transaction of your database writes the key and the new stock.
 @sdk.tool(
-    description="Reserve units of one product for an order. Takes them out of the stock.", timeout=timedelta(seconds=15)
+    description="Reserve units of one product for an order. Takes them out of the stock.", timeout=timedelta(seconds=30)
 )
 async def reserve_units(
     order_id: Annotated[str, Field(min_length=1)], sku: Sku, units: Annotated[int, Field(ge=1, le=1_000)]
 ) -> Reservation | str:
-    # The same call can come twice, so the key names the reservation: one for each product of an order.
+    # A call can run twice, so the key names the reservation: one for each product of an order.
     key = (order_id, sku)
     if key not in reservations:
         available = stock.get(sku, 0)
         if units > available:
-            # The model reads this answer, so it says what is possible.
-            return f"Not reserved: only {available} units of {sku} are left."
+            # A refusal is an answer: return it. An error would show a failure in your log.
+            return f"Refused: only {available} units of {sku} are left."
         stock[sku] = available - units
         reservations[key] = Reservation(reserved=units, left=stock[sku])
     return reservations[key]
 
 
-@sdk.tool(description="Change the list price of one product, in cents.", timeout=timedelta(seconds=8))
+@sdk.tool(description="Change the list price of one product, in cents.", timeout=timedelta(seconds=30))
 def adjust_price(sku: Sku, price_cents: Annotated[int, Field(ge=1)]) -> str:
     try:
         write_price(price_cents)

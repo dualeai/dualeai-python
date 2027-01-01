@@ -1,4 +1,4 @@
-"""CodSpeed benchmarks of the work that a program pays for each request, each event of a Task and each call of a Tool.
+"""CodSpeed benchmarks of what the SDK costs for each request, each event of a Task and each call of a Tool.
 
 Run them with `make test-bench`. CodSpeed keeps the CPU and memory signals: this file sets no threshold. Each benchmark
 checks what its fixed input gives, outside of what is measured.
@@ -6,7 +6,9 @@ checks what its fixed input gives, outside of what is measured.
 
 import json
 from datetime import timedelta
+from pathlib import Path
 
+import pytest
 from pydantic import BaseModel
 from pytest_codspeed import BenchmarkFixture
 
@@ -14,9 +16,10 @@ from dualeai._wire import read_wire_model
 from dualeai.config import Settings
 from dualeai.models.bridge import BridgeContentDeltaResponse, BridgeTaskCompletedResponse, BridgeTaskResult
 from dualeai.result_schema import result_reader
-from dualeai.tool_context import ToolContext
+from dualeai.tool_context import TaskParticipant, ToolContext
 from dualeai.tools._contract import HostedTool, compile_tool
 from dualeai.tools.serialization import tool_success_output
+from tests.support.roots import ROOT
 
 TOKEN = "dualeai_test_token"
 CONTENT_DELTA = json.dumps({"type": "content.delta", "delta": "Hello, world!", "generation": 1, "sequence": 0})
@@ -53,13 +56,27 @@ def declared() -> HostedTool:
 class TestConfigValidation:
     """The options of a client."""
 
-    def test_config_create_minimal(self, benchmark: BenchmarkFixture) -> None:
-        settings = benchmark(lambda: Settings(token=TOKEN, endpoint=...))
-        assert settings.read().token.get_secret_value() == TOKEN
+    def test_config_create_minimal(self, benchmark: BenchmarkFixture, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The roots of Duale AI, which come with the SDK, in place of those of the platform of the tests.
+        monkeypatch.delenv("DUALEAI_TRUSTED_ROOTS_FILE")
+        settings = benchmark(lambda: Settings(token=TOKEN, agent_id=..., endpoint=..., trusted_roots_file=...))
+        config = settings.read()
+        assert (config.token.get_secret_value(), config.roots.file) == (TOKEN, None)
 
-    def test_config_create_full(self, benchmark: BenchmarkFixture) -> None:
-        settings = benchmark(lambda: Settings(token=TOKEN, endpoint="https://api.example.com"))
-        assert settings.read().endpoint == "https://api.example.com"
+    def test_config_create_full(self, benchmark: BenchmarkFixture, tmp_path: Path) -> None:
+        roots = tmp_path / "roots.public.pem"
+        roots.write_text(ROOT.public_key)
+        settings = benchmark(
+            lambda: Settings(
+                token=TOKEN, agent_id="invoice-review", endpoint="https://api.example.com", trusted_roots_file=roots
+            )
+        )
+        config = settings.read()
+        assert (config.agent_id, config.endpoint, config.roots.file) == (
+            "invoice-review",
+            "https://api.example.com",
+            roots,
+        )
 
 
 class TestModelValidation:
@@ -95,7 +112,8 @@ class TestTool:
 
     def test_inputs(self, benchmark: BenchmarkFixture) -> None:
         tool = declared()
-        context = ToolContext(task_id="order-1042", tool_call_id="call-1", timeout=tool.timeout)
+        ann = TaskParticipant(id="user:ann")
+        context = ToolContext(task_id="order-1042", tool_call_id="call-1", timeout=tool.timeout, started_by=ann)
         inputs = benchmark(lambda: tool.arguments({"product": "bolt", "quantity": 3}, context))
         assert inputs == {"product": "bolt", "quantity": 3, "ctx": context}
 

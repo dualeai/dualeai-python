@@ -1,8 +1,11 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["dualeai~=0.5.0"]
+# dependencies = ["dualeai~=0.6.0"]
 # ///
-"""Sends a file with a Task: uv run examples/document_upload.py path/to/file.pdf. Needs DUALEAI_TOKEN."""
+"""Sends a file with a Task: uv run examples/document_upload.py path/to/file.pdf.
+
+Needs DUALEAI_TOKEN and DUALEAI_AGENT_ID.
+"""
 
 import argparse
 import asyncio

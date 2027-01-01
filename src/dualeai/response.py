@@ -1,11 +1,11 @@
 """One Task: it is handed over, read, continued and stopped."""
 
 import asyncio
-import logging
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from functools import cache
 from typing import Final, Generic, Literal, TypeAlias, overload
 from uuid import uuid4
@@ -13,14 +13,15 @@ from uuid import uuid4
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import TypeForm, TypeVar
 
-from dualeai._failures import can_be_running, task_failure, task_stop
-from dualeai._wire import checked_request, read_wire_model
+from dualeai._failures import CHECK_THE_AGENT, REFUSED, can_be_running, task_failure, task_stop
+from dualeai._log import log
+from dualeai._wire import checked_request, read_wire_model, unreadable
 from dualeai.attachments import attach_files
 from dualeai.context import Contexts
 from dualeai.events.client import TaskEnd, TaskStep, call, follow_task, log_end, nothing
 from dualeai.events.text import text_steps
-from dualeai.events.transport import TASKS, OutgoingRequest
-from dualeai.exceptions import DualeAIConnectionError
+from dualeai.events.transport import OutgoingRequest, Target
+from dualeai.exceptions import BusinessError, DualeAIAuthError, DualeAIConnectionError
 from dualeai.models.bridge import (
     BridgeTaskCompletedResponse,
     BridgeTaskContinueRequest,
@@ -28,14 +29,30 @@ from dualeai.models.bridge import (
     BridgeTaskErrorResponse,
 )
 from dualeai.models.task_id import TaskId
+from dualeai.models.task_llm_cost import (
+    TaskListLLMCostQueryRequest,
+    TaskListLLMCostResponse,
+    TaskLLMCostForbidden,
+    TaskLLMCostNotFound,
+    TaskRef,
+)
+from dualeai.models.task_outcome import TaskOutcome as WireOutcome
 from dualeai.models.task_stop import TaskStopAccepted as WireStopAccepted
 from dualeai.models.task_stop import TaskStopRequest
 from dualeai.page_response import TaskPage, task_page
 from dualeai.result_schema import ResultReader, result_reader
 from dualeai.tools.host import ToolHost
-from dualeai.types import ErrorCode, FileInput, PriorityClass, ResultWord, RoutingPolicy, TaskStopAccepted
+from dualeai.types import (
+    ErrorCode,
+    FileInput,
+    PriorityClass,
+    ResultWord,
+    RoutingPolicy,
+    TaskLLMCost,
+    TaskOutcome,
+    TaskStopAccepted,
+)
 
-log = logging.getLogger("dualeai")
 T = TypeVar("T")
 T_co = TypeVar("T_co", covariant=True, default=str)
 
@@ -92,19 +109,20 @@ async def hand_over(
     context = await shared.contexts.current(task_id=task_id)
     if files is not None:
         fields["attachments"] = await attach_files(context, task_id, files)
-    await shared.tools.offer(context, task_id)
+    offered = await shared.tools.join(context, task_id)
     # Written again, since the default deadline is counted from here: sending the files can take minutes.
     body = _written(fields)
+    is_accepted = False
     try:
         # The Task ID makes two sendings one Task.
         await call(
             context,
             "http-bridge",
-            lambda _: OutgoingRequest("POST", TASKS, body, None),
+            lambda target: OutgoingRequest("POST", target.tasks_path, body, None),
             read=nothing,
             task_id=task_id,
-            patient=False,
         )
+        is_accepted = True
     except asyncio.CancelledError as gone:
         gone.add_note(can_be_running(task_id))
         raise
@@ -113,10 +131,12 @@ async def hand_over(
         if error.retryable and error.code != ErrorCode.rate_limit_exceeded:
             error.args = (f"{error} {can_be_running(task_id)}",)
         raise
+    finally:
+        if offered is not None and not is_accepted:
+            offered.leave()
     log.info("Task %s was accepted.", task_id, extra={"task_id": task_id})
-    # This call can end while the program closes: a function that starts then would be cut in the middle.
-    if not shared.contexts.refused:
-        shared.tools.serve(context, task_id)
+    if offered is not None:
+        offered.keep()
     return AgentResponse(shared, task_id, reader)
 
 
@@ -173,7 +193,10 @@ def checked_task_id(name: str, task_id: object) -> str:
 
 
 class AgentResponse(Generic[T_co]):
-    """One Task. It holds an ID, not a connection. Read it as many times as you want, for 30 days."""
+    """One Task. It holds an ID, not a connection.
+
+    Read it as many times as you want: its result for 30 days, its status and its cost for a year.
+    """
 
     def __init__(self, shared: Shared, task_id: str, reader: ResultReader[T_co]) -> None:
         self.task_id = task_id
@@ -187,17 +210,100 @@ class AgentResponse(Generic[T_co]):
     async def result(self) -> T_co:
         """Wait for the end of the Task and give its result.
 
-        With a wrong ID, or after 30 days, it waits without an error: `asyncio.timeout()` around it ends the wait, never
-        the Task. Raises a `TaskFailedError`, a `TaskStoppedError`, or a `ResultValidationError` when the result does
-        not have the type that was asked for. A `DualeAIConnectionError` says nothing of the Task: call it again.
+        With a wrong ID, such as the ID of another Agent's Task, or after 30 days, it waits without an error:
+        `asyncio.timeout()` around it ends the wait, never the Task. Raises a `TaskFailedError`, a `TaskStoppedError`,
+        or a `ResultValidationError` when the result does not have the type that was asked for. A
+        `DualeAIConnectionError` says nothing of the Task: call it again.
         """
         context = await self._shared.contexts.current(task_id=self.task_id)
         try:
-            end = await follow_task(context, self.task_id, _skip, patient=False)
+            end = await follow_task(context, self.task_id, _skip)
         except asyncio.CancelledError as gone:
             gone.add_note(f"The Task goes on: {self!r} reads it or stops it.")
             raise
         return self._read(end)
+
+    async def status(self) -> TaskOutcome | None:
+        """Give the status of the Task, without waiting for its end.
+
+        `None` when nothing is recorded: the Task was just sent, it waits to start, its ID is wrong, or it is more than
+        a year old. After `result()` returned, this can still give `None` or say `"running"` for some seconds. To wait
+        for the end, call `result()`.
+
+        A Task that failed or stopped raises nothing here. Without the permission to read it, this raises a
+        `DualeAIAuthError`. When Duale AI does not answer, it raises a `DualeAIConnectionError` after several tries,
+        which can take minutes: `asyncio.timeout()` around the call limits them. With a limit of some seconds, that is a
+        `TimeoutError` instead.
+
+        A Task ID used again after 30 days gives the earlier Task until the new one is recorded: `started_at` tells them
+        apart.
+        """
+        try:
+            outcome = await call(
+                await self._shared.contexts.current(task_id=self.task_id),
+                "analytics",
+                lambda target: OutgoingRequest(
+                    "GET",
+                    f"/v1/hpke/agents/{target.agent_id}/tasks/{self.task_id}/status?tenant_id={target.tenant_id}",
+                    None,
+                    None,
+                ),
+                read=lambda data: read_wire_model(WireOutcome, data, "the answer to status()"),
+                task_id=self.task_id,
+            )
+        except BusinessError as error:
+            if error.code == ErrorCode.not_found:
+                return None
+            raise
+        # The words are given as `str`: a printed enum would name a class that is not public.
+        return TaskOutcome(
+            status=str(outcome.status),
+            error_code=None if outcome.public_error_code is None else str(outcome.public_error_code),
+            started_at=outcome.started_at,
+            ended_at=outcome.ended_at,
+        )
+
+    async def llm_cost(self) -> TaskLLMCost | None:
+        """Estimate what your model providers charge for the Task, at the prices of your Model Routes.
+
+        It covers the Task's work, its safety checks, and what the Agent's memory brings into the Task and learns from
+        it. It is not what Duale AI charges.
+
+        The amount can still grow after the Task ends, while the memory learns from it: read it again later, before you
+        store or invoice it. A `next()` is a Task of its own, with its own cost.
+
+        `None` when `status()` gives it, which can last some seconds after `result()` returned, and for a Task refused
+        before it started. A Task ID used again after 30 days gives the earlier Task's cost until the start of the new
+        one is recorded.
+
+        Raises as `status()` does, and `asyncio.timeout()` limits it too.
+        """
+        what = "the answer to llm_cost()"
+
+        def request(target: Target) -> OutgoingRequest:
+            asked = TaskRef(agent_id=target.agent_id, task_id=self.task_id)
+            body = TaskListLLMCostQueryRequest(tasks=[asked]).model_dump_json().encode()
+            return OutgoingRequest("POST", f"/v1/hpke/metrics/tenant/{target.tenant_id}/task-llm-costs", body, None)
+
+        def read(data: bytes) -> TaskLLMCost | None:
+            entries = read_wire_model(TaskListLLMCostResponse, data, what).tasks
+            if [entry.task.task_id for entry in entries] != [self.task_id]:
+                raise unreadable(f"{what} is not about this one Task")
+            [entry] = entries
+            if isinstance(entry, TaskLLMCostNotFound):
+                return None
+            if isinstance(entry, TaskLLMCostForbidden):
+                raise DualeAIAuthError(
+                    f"{REFUSED} {CHECK_THE_AGENT}",
+                    code=ErrorCode.authorization_failed,
+                )
+            # `str` gives back the amount that Duale AI wrote: the number holds only the nearest binary fraction.
+            return TaskLLMCost(
+                by_currency={one.currency: Decimal(str(one.total_cost)) for one in entry.cost_by_currency}
+            )
+
+        context = await self._shared.contexts.current(task_id=self.task_id)
+        return await call(context, "analytics", request, read=read, task_id=self.task_id)
 
     def stream_text(self) -> AsyncGenerator[str, None]:
         """Give the whole text so far, each time it changes: show it in place of the one before.
@@ -241,10 +347,9 @@ class AgentResponse(Generic[T_co]):
         accepted = await call(
             await self._shared.contexts.current(task_id=self.task_id),
             "http-bridge",
-            lambda _: OutgoingRequest("POST", f"{TASKS}/{self.task_id}/stop", body, None),
+            lambda target: OutgoingRequest("POST", f"{target.tasks_path}/{self.task_id}/stop", body, None),
             read=lambda data: read_wire_model(WireStopAccepted, data, "the answer to stop()"),
             task_id=self.task_id,
-            patient=False,
         )
         return TaskStopAccepted(task_id=self.task_id, accepted_at=accepted.accepted_at)
 

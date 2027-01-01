@@ -61,7 +61,7 @@ def problems_of(caplog: pytest.LogCaptureFixture) -> list[int]:
 
 
 def facts_of(caplog: pytest.LogCaptureFixture) -> list[tuple[str, str | None]]:
-    """The Task and the trace that a program finds beside each problem."""
+    """The Task and the trace beside each problem in the log."""
     records = [vars(record) for record in caplog.records if record.levelno > logging.INFO]
     return [(record["task_id"], record["trace_id"]) for record in records]
 
@@ -206,7 +206,7 @@ async def test_answers_200_when_duale_ai_cannot_be_reached_since_a_browser_never
     assert len(await blocks_of(page)) == 1
 
 
-async def test_ends_without_done_when_the_program_closes(
+async def test_ends_without_done_when_the_sdk_closes(
     sdk: DualeAISDK, live: LiveTask, caplog: pytest.LogCaptureFixture
 ) -> None:
     body = sdk.open_task(TASK).to_sse().body

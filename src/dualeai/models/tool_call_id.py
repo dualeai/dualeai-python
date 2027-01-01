@@ -14,7 +14,7 @@ ToolCallId = TypeAliasType(
         Annotated[StrictStr, Field(min_length=1, max_length=64, pattern="^[a-zA-Z0-9_-]+$")],
         Field(
             title="ToolCallId",
-            description="Identifier that pairs a Tool Call with its Tool Result. It has 1 to 64 ASCII letters, digits, underscores, or hyphens. The identifier can repeat, so read it together with its Task.",
+            description="Identifier of a Tool Call, which its Tool Result carries too. It has 1 to 64 ASCII letters, digits, underscores, or hyphens. It is not guaranteed unique, unless the field that holds it says so.",
             examples=["call-0001", "call-0002"],
         ),
     ],

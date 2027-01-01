@@ -43,7 +43,7 @@ class DualeAIError(Exception):
 
 
 class DualeAIAuthError(DualeAIError):
-    """The token or a permission is refused."""
+    """The token or a permission is refused. A wrong `agent_id` shows as a missing permission."""
 
 
 class BusinessError(DualeAIError):
@@ -53,14 +53,18 @@ class BusinessError(DualeAIError):
 class DualeAIConnectionError(DualeAIError):
     """No usable answer came, and the Task can still be running.
 
-    When `retryable`, wait, then send the same request again, with the `task_id` of this error:
+    When `retryable`, wait, then make the same call again, with the `task_id` of this error for `ask()` and `next()`:
     `problem_details.retry_after_seconds` says how long when Duale AI asks for a wait. Otherwise, correct what the text
     names, such as the clock of the machine.
     """
 
 
 class ConfigurationError(DualeAIError):
-    """A setting is missing or refused."""
+    """A setting is missing or refused, such as the token, or the SDK cannot trust or read the key of the endpoint.
+
+    Functions that cannot be served raise it too: `serve_tools()` finds none or runs already, or they are too large
+    together.
+    """
 
 
 class TaskFailedError(DualeAIError):

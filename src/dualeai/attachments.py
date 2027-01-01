@@ -27,7 +27,7 @@ from dualeai._failures import answer_error, problem_of
 from dualeai._wire import checked_request, read_wire_model
 from dualeai.context import Context, Limit
 from dualeai.events.client import Progress, attempt, call
-from dualeai.events.transport import Caller, Method, OutgoingRequest
+from dualeai.events.transport import Method, OutgoingRequest, Target
 from dualeai.exceptions import BusinessError, DualeAIAuthError, DualeAIError, LibraryUploadError
 from dualeai.models.attachment import Attachment
 from dualeai.models.library import (
@@ -135,9 +135,9 @@ async def attach_files(context: Context, task_id: str, files: Sequence[FileInput
     if not opened:
         return []
 
-    def request(caller: Caller) -> OutgoingRequest:
-        body = LibraryCreateRequest(path=f"agent/{caller.agent_id}/task/{task_id}")
-        return OutgoingRequest("POST", _path_of(caller, []), body.model_dump_json().encode(), None)
+    def request(target: Target) -> OutgoingRequest:
+        body = LibraryCreateRequest(path=f"agent/{target.agent_id}/task/{task_id}")
+        return OutgoingRequest("POST", _path_of(target, []), body.model_dump_json().encode(), None)
 
     library = await call(
         context,
@@ -145,7 +145,6 @@ async def attach_files(context: Context, task_id: str, files: Sequence[FileInput
         request,
         read=lambda data: read_wire_model(LibraryWithRevision, data, "a Library"),
         task_id=task_id,
-        patient=False,
     )
     to = _Destination(context, str(library.id), task_id)
     receipts = await _send_each(opened, await _documents_of(to), to)
@@ -188,15 +187,14 @@ async def library_call(
     return await call(
         context,
         "libraries",
-        lambda caller: OutgoingRequest(method, _path_of(caller, path), written, None),
+        lambda target: OutgoingRequest(method, _path_of(target, path), written, None),
         read=read,
         task_id=task_id,
-        patient=False,
     )
 
 
-def _path_of(caller: Caller, path: Sequence[str]) -> str:
-    return "/".join(["/v1/hpke/tenants", caller.tenant_id, *path])
+def _path_of(target: Target, path: Sequence[str]) -> str:
+    return "/".join(["/v1/hpke/tenants", target.tenant_id, *path])
 
 
 async def poll(context: Context, read: Callable[[], Awaitable[T | None]]) -> T:
@@ -252,7 +250,7 @@ _Source: TypeAlias = PathLike[str] | IO[bytes]
 
 
 def _opened(source: _Source) -> AbstractContextManager[IO[bytes]]:
-    # A path is opened again for each piece: many files can wait for their turn, and the system lets a program open few.
+    # A path is opened again for each piece: many files can wait for their turn, and the system lets a process open few.
     return open(source, "rb") if isinstance(source, PathLike) else nullcontext(source)
 
 
@@ -320,7 +318,7 @@ async def _hash_of(data: _Data) -> str:
         sha256.update(data.read(offset, min(_HASHED_AT_ONCE, data.size - offset)))
 
     for offset in range(0, data.size, _HASHED_AT_ONCE):
-        # A thread for each piece: nothing cancels a thread, and the program would wait for the end of a large file.
+        # A thread for each piece: nothing cancels a thread, and the process would wait for the end of a large file.
         await _from_disk(partial(add, offset))
     return sha256.hexdigest()
 
@@ -343,7 +341,7 @@ def _named(given: object, where: str) -> tuple[str, str | None, _Source]:
             'FileData(data=…, filename="…"). A text is not a path here: a name that a visitor typed must not read your '
             "disk."
         )
-    # Its last part, whichever computer wrote it: a folder never leaves the program.
+    # Its last part, whichever computer wrote it: a folder is never sent.
     parts = [part for part in re.split(r"[\\/]", filename) if part] if isinstance(filename, str) else []
     if not parts:
         raise TypeError(f"{where} has no filename.")
@@ -501,7 +499,7 @@ async def _send_part(part: _Part, data: _Data, to: _Destination) -> LibraryDocum
         raise failure
 
     async with context.part_turns:
-        etag = await attempt(context, once, task_id=to.task_id, patient=False)
+        etag = await attempt(context, once, task_id=to.task_id)
     return LibraryDocumentCreatePartRef(part_number=part.number, etag=etag)
 
 

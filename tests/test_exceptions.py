@@ -1,4 +1,4 @@
-"""The errors: what they say, what they hold, and which of them a program can try again."""
+"""The errors: what they say, what they hold, and which of them can be tried again."""
 
 import copy
 import pickle
@@ -63,7 +63,7 @@ FACTS: ErrorFacts = {"code": "NEW", "retryable": True, "task_id": "t", "trace_id
     ids=lambda error: type(error).__name__,
 )
 def test_an_error_crosses_a_process_whole(error: DualeAIError) -> None:
-    error.add_note("said by the program")
+    error.add_note("a note of the caller")
     for other in (pickle.loads(pickle.dumps(error)), copy.copy(error), copy.deepcopy(error)):
         assert type(other) is type(error)
         assert (str(other), vars(other)) == (str(error), vars(error))
@@ -75,7 +75,7 @@ def problem(**more: object) -> dict[str, object]:
 
 @pytest.fixture
 async def sdk(platform: Platform) -> AsyncIterator[DualeAISDK]:
-    """A client that tries once: its first failure is the one that the program gets."""
+    """A client that tries once: its first failure is the one that the caller gets."""
     async with sdk_on(platform, replace(QUICK, attempts=1)) as one:
         yield one
 

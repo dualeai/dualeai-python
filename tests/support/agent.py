@@ -1,4 +1,4 @@
-"""An Agent on the platform of a test: it does its work once for each Task that the program delegates."""
+"""An Agent on the platform of a test: it does its work once for each Task that the SDK delegates."""
 
 import asyncio
 import re
@@ -6,7 +6,7 @@ from collections.abc import Mapping
 
 from pydantic import JsonValue
 
-from tests.support.live_task import TASKS, LiveTask
+from tests.support.live_task import TASKS, LiveTask, until
 from tests.support.platform import Platform, Received, Reply, problem
 
 
@@ -14,28 +14,24 @@ class PlayedAgent:
     """Plays every Task as `play` says."""
 
     def __init__(self, platform: Platform) -> None:
-        self.asked: dict[str, dict[str, JsonValue]] = {}
-        """The request of each Task, by its ID."""
-        self.tasks: dict[str, LiveTask] = {}
         self.stopped: list[str] = []
         self._platform = platform
-        self._answers: dict[str, asyncio.Future[JsonValue]] = {}
+        self._taken: set[str] = set()
+        """The IDs of its Tasks."""
         self._plays: list[asyncio.Task[None]] = []
         platform.on("http-bridge", "POST", TASKS, self._take)
-        platform.on("http-bridge", "POST", "/v1/hpke/agent/registration", lambda _: Reply(202))
         platform.on("http-bridge", "POST", re.compile(r"/stop$"), self._stop)
 
     async def play(self, task: LiveTask, body: Mapping[str, JsonValue]) -> None:
         """Do one Task, from its request to its end."""
         raise NotImplementedError
 
-    async def call(self, task: LiveTask, name: str, inputs: Mapping[str, object]) -> JsonValue:
-        """Call a function of the program, and give what the model reads."""
-        call_id = f"call-{len(self._answers)}"
-        answer = self._answers[call_id] = asyncio.get_running_loop().create_future()
-        # The time limit of the declaration ends the function first, however busy this computer is.
-        task.call(name, inputs, call_id=call_id)
-        return await answer
+    async def call(self, task: LiveTask, name: str, inputs: Mapping[str, JsonValue]) -> JsonValue:
+        """Call a declared function, and give what the model reads."""
+        run = await self._platform.tool_calls.offer(name, inputs, task_id=task.id)
+        await until(lambda: run.results)
+        [result] = run.results
+        return result["output" if result["type"] == "success" else "message"]
 
     def end(self) -> None:
         """Raise what `play` raised."""
@@ -46,12 +42,9 @@ class PlayedAgent:
     def _take(self, request: Received) -> Reply:
         body = request.body
         assert isinstance(body, dict)
-        if body["type"] == "tool_results":
-            for one in body["tool_results"]:
-                self._answers[one["tool_call_id"]].set_result(one["output" if one["type"] == "success" else "message"])
-        elif body["task_id"] not in self.asked:
-            self.asked[body["task_id"]] = body
-            task = self.tasks[body["task_id"]] = LiveTask(self._platform, body["task_id"])
+        if body["task_id"] not in self._taken:
+            self._taken.add(body["task_id"])
+            task = LiveTask(self._platform, body["task_id"])
             self._plays.append(asyncio.create_task(self._play(task, body)))
         return Reply(202)
 
@@ -59,7 +52,7 @@ class PlayedAgent:
         try:
             await self.play(task, body)
         except BaseException:
-            # The program must not wait for an Agent that is wrong.
+            # Nobody must wait for an Agent that is wrong.
             task.send({"type": "task.error", "data": problem(500, "INTERNAL_ERROR", "This Task failed.")})
             raise
 

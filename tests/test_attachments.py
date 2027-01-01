@@ -30,7 +30,7 @@ from dualeai import (
     ProblemDetails,
 )
 from tests.support.libraries import DOCUMENTS, LIBRARY, ROOT, SIGNATURE, UPLOADS, Document, Libraries
-from tests.support.live_task import settled
+from tests.support.live_task import TASKS, settled
 from tests.support.platform import (
     CUT,
     Answer,
@@ -45,7 +45,6 @@ from tests.support.platform import (
 )
 from tests.support.shared import QUICK, sdk_on
 
-TASKS = "/v1/hpke/tasks"
 TASK = "contract-review-1"
 MEBIBYTE = 1024 * 1024
 WAITS = replace(QUICK, attempts=3, document_poll=timedelta(milliseconds=8))
@@ -191,7 +190,7 @@ async def test_a_call_that_is_given_up_reads_no_more_of_a_large_file(libraries: 
     sending.cancel()
     assert isinstance(await settled(sending), asyncio.CancelledError)
     given_up.set()
-    # Waits for the threads, as the end of the program does.
+    # Waits for the threads, as the end of the process does.
     await asyncio.get_running_loop().shutdown_default_executor()
     assert pieces == 1
     assert not libraries.documents
@@ -913,7 +912,7 @@ async def test_a_refused_permission_stays_an_error_of_access(
 
 
 @pytest.mark.parametrize("moment", ["travels", "is read"])
-async def test_the_program_or_the_end_of_the_sdk_stops_a_file(
+async def test_a_cancelled_call_or_the_end_of_the_sdk_stops_a_file(
     platform: Platform, libraries: Libraries, moment: str
 ) -> None:
     reached = asyncio.Event()

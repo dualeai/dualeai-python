@@ -1,30 +1,29 @@
 # Duale AI Python SDK
 
-[Duale AI](https://duale.ai) lets companies delegate work to AI. With `dualeai`, your Python program delegates a Task in one call, and gets back a result that is checked against the type you asked for.
+[Duale AI](https://duale.ai) lets companies delegate work to AI. With `dualeai`, you delegate a Task from Python in one call, and get back a result that is checked against the type you asked for.
 
-A Task is one request, with its own ID, instructions, deadline, and result. An Agent of Duale AI does the work:
+A Task is one request, with its own ID, objective, deadline, and result. An Agent of Duale AI does the work:
 
 - **The Agent comes ready to work.** Every Task can search the web, run code, read your documents, split its work, and use what earlier Tasks taught the Agent. A safety check reads each action before it runs, and its result before the Agent does.
-- **You name no model.** Say how much accuracy, speed, and cost matter. Duale AI chooses among the models that your administrator enabled, from any maker, and tries another one when a model fails.
-- **The work outlives your program.** After a restart, the Task ID is enough to read, stop, or continue the Task. For 30 days, a retry with the same ID never starts it twice.
-- **Your functions stay where they are.** A Task calls them inside your program, which keeps its keys and needs no public address.
-- **Your data is protected with nothing to set.** Requests and results are [encrypted end to end](https://duale.ai/en/docs/security/end-to-end-encryption) between your program and Duale AI, on top of HTTPS. What Duale AI stores stays [encrypted in the European Union, or on your servers](https://duale.ai/en/product/security), and trains no model.
+- **You name no model.** Say how much accuracy, speed, and cost matter. Duale AI chooses among the models that your administrator enabled, from any maker, and tries another one when a model fails. For each Task, `llm_cost()` estimates what your model providers charge.
+- **The work outlives your process.** After a restart, the Task ID is enough to check, read, stop, or continue the Task. For 30 days, a retry with the same ID never starts it twice.
+- **Your functions stay where they are.** A Task calls them in your own processes, which keep their keys and need no public address. Each call says who started the Task.
+- **Your data is protected with nothing to set.** Requests and results are [encrypted end to end](https://duale.ai/en/docs/security/end-to-end-encryption) between the SDK and Duale AI, on top of HTTPS. What Duale AI stores stays [encrypted in the European Union, or on your servers](https://duale.ai/en/product/security), and trains no model.
 
-**Start:** [Before you begin](#before-you-begin) · [Install](#install) · [Run a first Task](#run-a-first-task)
-
-**Build:** [Result](#choose-the-form-of-the-result) · [Deadline, priority, and routing](#say-what-matters-for-a-task) · [Live text](#show-the-text-while-it-is-written) · [Web page](#show-a-task-in-a-web-page) · [Files](#send-files) · [Open, continue, or stop a Task](#open-a-task-again) · [Safe retry](#retry-without-a-second-task) · [Your functions](#let-a-task-call-your-functions) · [Libraries](#keep-documents-in-a-library) · [Tests](#test-without-a-network)
+**Build:** [Result](#choose-the-form-of-the-result) · [Deadline, priority, and routing](#say-what-matters-for-a-task) · [Live text](#show-the-text-while-it-is-written) · [Web page](#show-a-task-in-a-web-page) · [Files](#send-files) · [Open, continue, or stop a Task](#open-a-task-again) · [Status and LLM cost](#see-the-status-and-the-llm-cost-of-a-task) · [Safe retry](#retry-without-a-second-task) · [Your functions](#let-a-task-call-your-functions) · [Libraries](#keep-documents-in-a-library) · [Tests](#test-without-a-network)
 
 **Operate:** [Errors](#handle-a-failure) · [Configuration](#configure-the-sdk) · [Where it runs](#where-it-runs) · [Versions](#versions) · [Project links](#project-links)
 
 ## Before you begin
 
-You need Python 3.11 to 3.15, on Linux or macOS. The [first program](#run-a-first-task) needs no account and no token.
+You need Python 3.11 to 3.15, on Linux or macOS. The [first example](#run-a-first-task) needs no account and no token.
 
-If your company is new to Duale AI, start at [duale.ai](https://duale.ai). Then ask your administrator for these before your first live Task:
+For a live Task, ask your administrator for these. If your company is new to Duale AI, start at [duale.ai](https://duale.ai).
 
-- **An Agent, with its ID and an API token.** The Agent holds the permissions, the Tools, and the memory. It has no prompt: each request holds the instructions. The documentation calls it an Agent Identity, and shows how to [create one with its token](https://duale.ai/en/docs/identity/credentials-and-lifecycle#create-an-agent-identity-without-changing-its-identifier-later).
+- **An Agent, with its ID.** The Agent holds the permissions of its Tasks, the Tools, and the memory. It has no prompt: each request holds the whole objective. The documentation calls it an Agent Identity, and shows how to [create one](https://duale.ai/en/docs/identity/credentials-and-lifecycle#create-an-agent-identity-without-changing-its-identifier-later).
+- **A service token, which signs the SDK in.** Ask for a token of the service account supplied with your Agent: it works with this Agent alone.
 - **At least one enabled model**, in your organization's [model pool](https://duale.ai/en/docs/model-routing/plan-deployment). Its provider bills the model calls to your organization's own account.
-- **Money in your organization's prepaid wallet** at Duale AI, which pays for the time of each Task.
+- **Money in your organization's prepaid wallet**, after the [free minutes of each month](https://duale.ai/en/product/pricing), which count at standard speed. The wallet pays for the time of your Tasks, and for the files that you store above the free amount.
 
 ## Install
 
@@ -38,7 +37,7 @@ With uv, `uv add dualeai` does the same.
 
 ## Run a first Task
 
-This program needs no token: `create_mock_sdk()` plays the Agent, and gives the answer that you write in it. Save it as `quickstart.py`:
+Without a token, `create_mock_sdk()` plays the Agent, and gives the answer that you write in it. Save this as `quickstart.py`:
 
 ```python
 import asyncio
@@ -79,10 +78,10 @@ Run it with `python quickstart.py`. It prints the Task ID, then the decision:
 Supplier B: It delivers within 4 weeks.
 ```
 
-- `ask()` returns when Duale AI has accepted the Task. From then on, your program can end without losing it.
+- `ask()` returns when Duale AI has accepted the Task. From then on, your process can end without losing it.
 - `result()` waits for the end of the Task, then gives the result, checked against `Decision` and with its type.
 
-Now let your Agent answer. In the program, these two lines replace the import of `create_mock_sdk` and the line that begins with `sdk =`:
+Now let your Agent answer. In `quickstart.py`, these two lines replace the import of `create_mock_sdk` and the line that begins with `sdk =`:
 
 ```python
 from dualeai import create_sdk
@@ -94,12 +93,13 @@ The Task is now live, and costs its time and its model calls:
 
 ```bash
 export DUALEAI_TOKEN=dualeai_your_token_here
+export DUALEAI_AGENT_ID=your-agent-id
 python quickstart.py
 ```
 
 The SDK reads no `.env` file. With uv, `uv run --env-file .env quickstart.py` does.
 
-The other examples use the imports, the `Decision`, and the `sdk` of this program. Their lines go inside `main()`. A notebook runs them as they are, and takes `await main()` in place of `asyncio.run(main())`.
+The other examples use this `sdk`, with the imports and the `Decision` of `quickstart.py`. Put their lines inside `main()`. A notebook runs them as they are, and takes `await main()` in place of `asyncio.run(main())`.
 
 ## Choose the form of the result
 
@@ -140,7 +140,7 @@ INV-8: 90 euros on 22 January
 | `"markdown"`, `"html"`, `"csv"`, `"json"`, `"xml"`, or `"yaml"`                     | Text in that form                                                                                                                             |
 | Nothing, or `"text"`                                                                | Plain text, with hidden characters that [mark it as written by software](https://duale.ai/en/docs/content-marking). The other forms have none |
 
-A type that JSON Schema cannot describe is refused before anything is sent. On Python 3.11, take `TypedDict` from `typing_extensions`. ty, pyright, and mypy 1.19 or later give each result its exact type.
+A type that JSON Schema cannot describe is refused before anything is sent. On Python 3.11, take `TypedDict` from `typing_extensions`. ty, pyright, and mypy 2.2 or later give each result its exact type.
 
 ## Say what matters for a Task
 
@@ -159,9 +159,9 @@ task = await sdk.ask(
 
 - **`deadline`** says when the Task must end, as a date with its time zone. The default is 30 minutes, and the time spent waiting to start counts. A time closer than 3 minutes, or later than 30 days, becomes that limit without an error. Near the deadline, the Agent answers from the work done so far, or the Task fails.
 - **`priority`** takes `"fast"`, which waits less, at the fast price. The default is `"standard"`.
-- **`routing`** says what weighs more in the choice of a model, from 0 to 1. The numbers are [preferences, not percentages](https://duale.ai/en/docs/model-routing/contract-and-limits#set-preferences-inside-the-pool), and each one that you leave out has a default. To name the kind of work, such as `required_capabilities=["legal"]`, see [task capabilities](https://duale.ai/en/docs/model-routing/task-capabilities).
+- **`routing`** says what weighs more in the choice of a model, from 0 to 1. The numbers are [preferences, not percentages](https://duale.ai/en/docs/model-routing/contract-and-limits#set-preferences-inside-the-pool), and each has a default. To name the kind of work, such as `required_capabilities=["legal"]`, see [task capabilities](https://duale.ai/en/docs/model-routing/task-capabilities).
 
-The instructions hold 100,000 characters at most. Longer material goes in [`files`](#send-files).
+The objective holds 100,000 characters at most. Longer material goes in [`files`](#send-files).
 
 ## Show the text while it is written
 
@@ -217,15 +217,9 @@ events.onerror = () => {
 };
 ```
 
-`done` comes last. It carries only the status: `completed`, `stopped`, or `failed`. To send a checked result to the page, open the Task with its type: `sdk.open_task(task_id, result=Decision)`. The page then gets no text: one message carries the whole result as JSON, before `done`.
+`done` comes last, with only the status: `completed`, `stopped`, or `failed`. To send a checked result, open the Task with its type: `sdk.open_task(task_id, result=Decision)`. The page then gets one message, the whole result as JSON, before `done`.
 
-**Behind your page, a visitor can reach all that the Agent can read**, its earlier Tasks and files included. So your server:
-
-- uses one Agent, with `create_sdk(token=…)`, for each group of people who can share their work;
-- builds the Task ID itself;
-- checks who owns a Task before it opens it.
-
-The example [`follow_task.py`](https://github.com/dualeai/dualeai-python/blob/main/examples/follow_task.py) is a whole site that does this.
+**Behind your page, a visitor can reach all that the Agent can read**, its earlier Tasks and files included. So use one Agent, with `create_sdk(token=…, agent_id=…)`, [for each end customer](https://duale.ai/en/docs/libraries/design#serve-several-end-customers-from-one-tenant) whose conversations and files must stay apart, or one for all visitors when they tell it nothing private. Build each Task ID on your server, and check who owns a Task before you open it, as the whole site in [`follow_task.py`](https://github.com/dualeai/dualeai-python/blob/main/examples/follow_task.py) does.
 
 ## Send files
 
@@ -239,19 +233,19 @@ task = await sdk.ask(
 print(await task.result())
 ```
 
-`ask()` sends the files, waits until Duale AI can read them, then starts the Task. This can take minutes. The Agent reads the name and the description of each file, which hold 500 characters at most.
+`ask()` sends the files, waits until Duale AI can read them, then starts the Task. This can take minutes. The Agent reads the name and the description of each file, of 500 characters at most each.
 
 - A `Path` alone works too. For data in memory or an open file, give `FileData(data=…, filename="2026.pdf", description="Proposed contract")`, where `data` is `bytes`, or a file opened with `"rb"`, such as `upload.file` of a FastAPI form.
 - Only a `Path` reads the disk, and a `str` is refused. So never make a `Path` from a name that a visitor chose.
 - Files travel over HTTPS, and Duale AI stores them encrypted.
 - They stay in a [Library](#keep-documents-in-a-library) that later Tasks of the same Agent can read, until someone deletes them.
-- When you send the same request again, with the same Task ID, a file that arrived is not sent twice. The SDK recognizes it by the tag `sha256`, which you see on each document of the Task.
+- When you retry with the same Task ID, a file that arrived is not sent twice: the SDK knows it by the tag `sha256` of its document.
 
 See the [size limit and the kinds of files](https://duale.ai/en/docs/libraries/limits#what-one-file-can-be) that Duale AI reads.
 
 ## Open a Task again
 
-The Task ID is enough, in any program of the same Agent:
+The Task ID is enough, in any process that uses the same Agent. Here, an earlier `ask()` had this `task_id`:
 
 ```python
 task = sdk.open_task("order-1042-supplier", result=Decision)
@@ -259,13 +253,47 @@ async with asyncio.timeout(60):
     print(await task.result())
 ```
 
-| Call                                     | What it does                                                                                                                                                                                                                                                                                             |
-| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `await task.result()`                    | Waits for the end of the Task and gives its result. `asyncio.timeout()` ends the wait, never the Task                                                                                                                                                                                                    |
-| `await task.next("And for 50 chairs?")`  | Starts a new Task that continues this one from the work done so far, even after a failure, unless the Task was refused before it started. It takes the options of `ask()`. Unless you give others, it keeps the `result`, `streaming`, and `routing` of this one, but never its `deadline` or `priority` |
-| `await task.stop("Wrong supplier list")` | Asks Duale AI to end the Task, for a reason of 500 characters at most. `result()` raises `TaskStoppedError` when it stopped                                                                                                                                                                              |
+| Call                                     | What it does                                                                                                                                                                                                                                                   |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `await task.result()`                    | Waits for the end of the Task and gives its result. `asyncio.timeout()` ends the wait, never the Task                                                                                                                                                          |
+| `await task.status()`                    | Gives the status of the Task now, such as `running`. `None` when nothing is recorded                                                                                                                                                                           |
+| `await task.llm_cost()`                  | Estimates what your model providers charge for the Task. `None` when nothing is recorded, or when the Task was refused                                                                                                                                         |
+| `await task.next("And for 50 chairs?")`  | Starts a new Task that continues this one, even after a failure, unless this one was refused before it started. It takes the options of `ask()`, and by default keeps the `result`, `streaming`, and `routing` of this one, never its `deadline` or `priority` |
+| `await task.stop("Wrong supplier list")` | Asks Duale AI to end the Task, for a reason of 500 characters at most. `result()` raises `TaskStoppedError` when it stopped                                                                                                                                    |
 
 Save each result that you need for longer than 30 days. After that, or with a wrong ID, `result()` waits without an error, until `asyncio.timeout()` ends the wait.
+
+## See the status and the LLM cost of a Task
+
+To see the status of a Task without waiting for its end, for example on a page of your own, call `status()`:
+
+```python
+async with asyncio.timeout(5):
+    outcome = await sdk.open_task("order-1042-supplier").status()
+if outcome is None:
+    print("Nothing is recorded")  # Just sent, waiting to start, a wrong ID, or more than a year old
+elif outcome.status == "failed":
+    print(f"Failed: {outcome.error_code}")
+else:
+    print(outcome.status)  # Such as "running" or "completed"
+```
+
+When Duale AI does not answer in time, this raises a `TimeoutError`: make the call again.
+
+The Task is over when its status is `completed`, `failed`, `stopped`, or `outcome_not_recorded`.
+
+`llm_cost()` estimates what your model providers charge for a Task:
+
+```python
+async with asyncio.timeout(5):
+    cost = await sdk.open_task("order-1042-supplier").llm_cost()
+if cost is not None:
+    print(cost.by_currency)  # Such as {'USD': Decimal('0.624213')}
+```
+
+The amount follows the [prices that your administrator set](https://duale.ai/en/docs/model-routing/plan-deployment#create-a-disabled-evaluation-route) for each model, and is not what Duale AI charges. A model call made before the model has its prices adds nothing. So an empty `by_currency` means that the cost is unknown, not zero.
+
+To act as soon as a Task ends, wait for `result()`: for some seconds after it returned, both calls can still give `None`, and `status()` can say `running`. The amount can then grow while the Agent's memory learns from the Task, usually within minutes. So read it again before you store or invoice it. The reference explains [each status](https://duale.ai/en/docs/sdk/reference#status) and [what the cost covers](https://duale.ai/en/docs/sdk/reference#llm-cost).
 
 ## Retry without a second Task
 
@@ -275,7 +303,7 @@ Choose the Task ID yourself, from what the Task is for:
 task = await sdk.ask("Draft a reply to the late delivery of order 1042.", task_id="order-1042-late-reply")
 ```
 
-For 30 days, the same Task ID gives back the first Task and never starts a second one, even when the request has changed. So a new question takes a new ID, and after a crash or a lost connection, send the same request again. While you still write the instructions, leave `task_id` out, or yesterday's answer comes back.
+For 30 days, the same Task ID gives back the first Task and never starts a second one, even when the request has changed. So a new question takes a new ID, and after a crash or a lost connection, send the same request again. While you still write the objective, leave `task_id` out, or yesterday's answer comes back.
 
 A Task ID has 10 to 128 letters, digits, `_`, or `-`. To make one from any other key, take `hashlib.sha256(key.encode()).hexdigest()`.
 
@@ -303,8 +331,6 @@ async def draft_reply(order: str) -> str:
             await asyncio.sleep(30)  # The Task can be running: the same ID finds it
 ```
 
-After a crash, this loop finds its earlier tries again, and starts none of them twice.
-
 For many Tasks at once, wait for them together. With `return_exceptions=True`, one failure loses no other result. A `TaskGroup` would end every other wait:
 
 ```python
@@ -314,13 +340,11 @@ for order, reply in zip(orders, replies, strict=True):
     print(f"{order}: {reply}")  # A reply, or the error of this order
 ```
 
-When this program stops in the middle, run it again: it finds the Tasks that it started, and pays for none of them twice.
+If this code stops in the middle, run it again: it finds the Tasks that it started, and pays for none of them twice.
 
 ## Let a Task call your functions
 
-Declare a function as a Tool before you call `ask()`, and the Tasks that this program delegates can call it.
-
-**Use one Agent for each program with Tools, in each environment.** Every Task of an Agent sees all its Tools, and the last program to offer some replaces those of the others. So your laptop could replace the Tools of production. For the same reason, work that must only read needs an Agent whose Tools change nothing.
+Save your functions as `tools.py`. Each one becomes a Tool, which a Task can call:
 
 ```python
 from datetime import timedelta
@@ -328,58 +352,102 @@ from typing import Annotated
 
 from pydantic import Field
 
-stock = {"chair-01": 8}
+from dualeai import DualeAISDK
+
+STOCK = {"chair-01": 8}
 
 
-@sdk.tool(description="Return the units available for one product.", timeout=timedelta(seconds=5))
-def lookup_stock(sku: Annotated[str, Field(description="Product code, such as chair-01")]) -> dict[str, str | int]:
-    return {"sku": sku, "available": stock.get(sku, 0)}
+def declare_tools(sdk: DualeAISDK) -> None:
+    @sdk.tool(description="Return the units available for one product.", timeout=timedelta(seconds=30))
+    def lookup_stock(sku: Annotated[str, Field(description="Product code, such as chair-01")]) -> dict[str, str | int]:
+        return {"sku": sku, "available": STOCK.get(sku, 0)}
+```
 
+Declare them before you call `ask()`:
 
+```python
+from tools import declare_tools
+
+declare_tools(sdk)
 task = await sdk.ask("Can we ship 12 units of chair-01 today?")
 print(await task.result())
 ```
 
+The answer says that only 8 units are left.
+
+Your process is now an [SDK Tool Host](https://duale.ai/en/docs/sdk/tools), or host: a running process that provides SDK Tools. With `ask()` alone, it answers only the Tasks that it started, so keep it running until they end. If it stops, start it again, and retry with the same Task ID: the calls wait for about 4 minutes at most.
+
+**Use an Agent that only your tests use.** Every Task of an Agent sees the Tools of all its hosts, so a laptop beside your production would mix test data with real calls.
+
 The SDK checks what the model sends against the types of the parameters before it calls your function.
 
-| Option        | What it takes                                                                                                                                                                                                       |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `description` | What the function does and when to call it, in 1,024 characters at most. The model reads it, and never reads the docstring                                                                                          |
-| `timeout`     | How long the Task waits for the function, one hour at most, and never past the deadline of the Task. After it, or when the Task ends first, an `async def` is cancelled, and a plain `def` goes on without the Task |
-| `name`        | The name that the model reads, of 64 letters, digits, `_`, or `-` at most. The default is the name of the function                                                                                                  |
+- **`name`** replaces the name of the function. The model reads another one, made from yours. An objective can still say "Use `lookup_stock`".
+- **`description`** says what the function does and when to call it. The model reads it, never the docstring.
+- **`timeout`** says how long the Task waits for the answer, the wait for a host included: one hour at most. After it, an `async def` is cancelled. A plain `def` goes on, and still counts among the calls that run at once.
 
-A plain `def` runs in a thread of its own, so it can wait. An `async def` runs with the rest of your program, so it must never block it. Both see each `ContextVar` that was set before `ask()`. To declare the method of an object, write `sdk.tool(description=…, timeout=…)(shop.count)`.
+A plain `def` runs in a thread of its own, so it can wait. An `async def` runs in your event loop, so it must never block it. To declare the method of an object, write `sdk.tool(description=…, timeout=…)(shop.count)`.
 
-Add a parameter `ctx: ToolContext` when the function acts for a person, or changes something. The model does not see it:
+### Know who asks
+
+Add a parameter `ctx: ToolContext` when the function acts for a person, or changes something. The model neither sees it nor chooses what it holds. Here, `customer_of`, `has_ordered`, and `pay_once` are your own functions, and [Check who asks](https://duale.ai/en/docs/sdk/serve-tools#check-who-asks) shows the first:
 
 ```python
+from datetime import timedelta
+
 from dualeai import ToolContext
 
 
-@sdk.tool(description="Refund one order of the person who asks.", timeout=timedelta(seconds=15))
-async def refund_order(order: str, ctx: ToolContext) -> str:
-    person_id = await owner_of(ctx.task_id)
-    if not await has_ordered(person_id, order):
+@sdk.tool(description="Refund one order of the person who asks.", timeout=timedelta(seconds=30))
+async def refund_order(order_id: str, ctx: ToolContext) -> str:
+    customer = await customer_of(ctx)
+    if customer is None or not await has_ordered(customer, order_id):
         return "Refused: this person did not place this order."
-    await pay_once(f"refund-{order}", order)
-    return f"Order {order} is refunded."
+    await pay_once(f"refund-{order_id}", order_id)
+    return f"Order {order_id} is refunded."
 ```
 
-- **`ctx.task_id`** says whose request the call serves. Use it to find the person, never an ID that the model sends. Here, `owner_of` and the other two functions are yours.
-- **`ctx.tool_call_id`** names the call. A call can come twice, and the model can ask again under a new `tool_call_id`. So when a function changes something, give the change its own key, such as `refund-1042`, and make it only once.
-- **`ctx.remaining_seconds()`** says how long somebody still waits for the answer, for example to limit a query to your database.
+- **`ctx.started_by.id`** says who started the Task. When your code calls `ask()`, it is the account of your token, `service_account:…`, never the visitor of your website. For a person signed in to Duale AI, it is `user:…`. Your function decides what each may read or change.
+- **`ctx.task_id`** names the Task, and leads to the visitor: choose the Task ID, save the visitor under it before you call `ask()` or `next()`, and look it up in the function. This protects your records, not [what the Agent learned](#show-a-task-in-a-web-page) in another visitor's Task.
+- **`ctx.remaining_seconds()`** says how long somebody still waits for the answer, to limit a query to your database.
+
+**[Make each change once](https://duale.ai/en/docs/sdk/serve-tools#make-each-change-once).** A call can run twice, such as when its first host crashes, and the model can ask again under another `ctx.tool_call_id`. So the key of a change is its name in your own records, such as `refund-1042`, never this ID alone. For a thing without a name, build the key from the Task ID and what is ordered: another Task then orders again.
+
+### Return a refusal, raise a fault
 
 The function returns text, a value that JSON can hold, a pydantic model, a dataclass, or nothing. For bytes, such as an image, the model reads an error. A result has a [size limit](https://duale.ai/en/docs/tools/limits#return-sdk-tool-results).
 
-When the answer is no, return a sentence that says so. When something broke, raise: the model reads the name and the message of the error, so keep secrets out of both. `raise … from error` keeps the real cause for the [log](#configure-the-sdk) alone, which gets the whole error.
+- **A refusal is an answer: return it,** such as `"Only 4 units are left."` The model reads it, and your log shows no failure.
+- **A fault is an error: raise it.** The model reads the name and the message of the error, so keep secrets out of both. `raise … from error` keeps the real cause for the [log](#configure-the-sdk) alone.
+- **For a fault of this host alone,** such as a lost connection to your database, `raise TryAnotherHost("No database")`, imported from `dualeai`, only before the function changes anything. The model reads nothing, and the call goes to another host, or comes back to this one after 5 seconds.
 
-Only the copy of your program that delegated a Task answers its calls, so keep it running until the Task ends. If it stops, any copy with the same functions can send the same request, with the same Task ID, and then answers the calls that are still within their time limit. A Task that you open with `open_task()` calls no function.
+### Serve every Task
 
-On a host that lives for one request, such as AWS Lambda, put your functions in an [MCP server](https://duale.ai/en/docs/tools/mcp-connections) instead. It is not told who asks, so let it give only what every user may read.
+`serve_tools()` opens your functions to every Task of the Agent, whoever started it. Several hosts share the calls, and when one stops, another takes its calls. Save this host as `host.py`, beside `tools.py`:
+
+```python
+import asyncio
+
+from dualeai import create_sdk
+from tools import declare_tools
+
+sdk = create_sdk(max_concurrent_tools=10)
+declare_tools(sdk)
+asyncio.run(sdk.serve_tools())  # Until SIGTERM or Ctrl+C
+```
+
+Run it with `python host.py`. It logs a line with `Serving`, then a line for each call.
+
+- **When it stops,** the host takes no new call, and the functions that run have 8 seconds to finish. So allow at least 15 seconds between the signal and the end of the process: Docker gives 10 by default.
+- **When it loses the connection,** it connects again by itself, however long the outage lasts.
+- **When `serve_tools()` raises,** let your platform start the process again. A refused token, or a [key of your endpoint](#configure-the-sdk) that the SDK cannot use, makes it raise at each start: set an alert on this error.
+
+[Serve Tools to every Task](https://duale.ai/en/docs/sdk/serve-tools) goes on to production: an account that can only host, your platform, and what to watch.
+
+When your process ends after each request, as on AWS Lambda, put your functions in an [MCP server](https://duale.ai/en/docs/tools/mcp-connections) instead. It is not told who asks, so let it give only what every user may read.
 
 ### Hand work over from another agent
 
-An agent that you built with another framework can delegate long work to Duale AI. Give it this function as one of its own tools:
+An agent that you built with another framework can delegate long work: give it this function as one of its tools. When the person leaves, your framework cancels the function, and the Task stops with it:
 
 ```python
 async def research(request: str) -> str:
@@ -392,11 +460,9 @@ async def research(request: str) -> str:
         raise
 ```
 
-When the person leaves, your framework cancels the function, and the Task stops with it.
-
 ## Keep documents in a Library
 
-A Library is a collection of documents that the Tasks of your Agent can search. By default, an Agent creates Libraries under `agent/<its ID>/`. Here, the ID of the Agent is `purchasing`:
+A Library is a collection of documents that the Tasks of your Agent can search. The service account supplied with an Agent uses the Libraries under `agent/<ID of the Agent>/`, and no other. Here, the ID of the Agent is `purchasing`:
 
 ```python
 from pathlib import Path
@@ -410,18 +476,13 @@ for receipt in receipts:
 
 `create()` gives back the Library that has this path when there is one. But a file sent again with `upload()` becomes a second document, so after a `LibraryUploadError`, send only those that are not in its `completed_receipts`.
 
-| Call of `sdk.libraries`                 | What it does                                                                                                                                                                                |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `list()`, `get(id)`                     | Gives every Library that the Agent can reach, or one                                                                                                                                        |
-| `update(id, path=…, tags=…)`            | Changes a Library. `tags` replaces all the tags, and a new `path` changes who can reach the Library                                                                                         |
-| `list_documents(id, limit=…, cursor=…)` | Gives one page of documents: 100, or up to 500 with `limit`. To get the next page, give its `next_cursor` as `cursor`. On the last page, it is `None`                                       |
-| `get_document(id, document_id)`         | Gives one document as it is now. `wait_for_document()` waits until its `status` is `"ready"` or `"failed"`, and `asyncio.timeout()` limits that wait                                        |
-| `delete_document(id, document_id)`      | Deletes one document. Your Agent needs a permission that the [default policy](https://duale.ai/en/docs/identity/default-policies#library-operations-in-the-supplied-policies) does not give |
-| `delete(id)`                            | Deletes a whole Library. Only a person can: an API token is refused                                                                                                                         |
+For another path, or to delete documents, which takes the [permission](https://duale.ai/en/docs/sdk/reference#library-actions) `library:delete`, make a second SDK with the token of [another service account](https://duale.ai/en/docs/identity/service-accounts#create-a-service-account).
+
+`sdk.libraries` also has `list()`, `get()`, `update()`, `list_documents()`, `get_document()`, and `delete_document()`. In `update()`, `tags` replaces all the tags, and a new `path` changes who can access the Library. Only a person can delete a whole Library.
 
 ## Test without a network
 
-`create_mock_sdk()` needs no token. Your function plays the Agent: it returns what the Agent writes, before your type reads it.
+With `create_mock_sdk()`, your function plays the Agent: it returns what the Agent writes, before your type reads it. Save this as `test_supplier.py`, and run `pytest`:
 
 ```python
 import asyncio
@@ -454,47 +515,50 @@ def test_fails_when_the_wallet_is_empty() -> None:
         asyncio.run(choose_supplier(sdk, "A: 6 weeks"))
 ```
 
-The function can also write live text with `task.write()`, and call your Tools with `task.call_tool()`. For that, declare them in one function that receives the client, and call it in your program and in your test:
+To test one Tool, call it without an Agent. This test goes beside your [`tools.py`](#let-a-task-call-your-functions):
 
 ```python
-from datetime import timedelta
+import asyncio
 
-from dualeai.testing import MockTask
-
-
-def declare_tools(sdk: DualeAISDK) -> None:
-    @sdk.tool(description="Say if a product is in stock.", timeout=timedelta(seconds=5))
-    def is_in_stock(sku: str) -> str:
-        return "yes" if sku == "chair-01" else "no"
+from dualeai.testing import create_mock_sdk
+from tools import declare_tools
 
 
-def test_reads_the_stock() -> None:
-    async def agent(task: MockTask) -> str:
-        return f"In stock: {await task.call_tool('is_in_stock', {'sku': 'chair-01'})}"
-
-    async def answer() -> str:
-        return await (await sdk.ask("Do we have chair-01?")).result()
-
-    sdk = create_mock_sdk(agent)
+def test_gives_the_units_of_a_product() -> None:
+    sdk = create_mock_sdk()
     declare_tools(sdk)
-    assert asyncio.run(answer()) == "In stock: yes"
+    stock = asyncio.run(sdk.call_tool("lookup_stock", {"sku": "chair-01"}))
+    assert stock == {"sku": "chair-01", "available": 8}
 ```
 
-Your Tools and the check of the type really run. When your function returns a wrong type or field, `result()` raises a `ResultValidationError`, as it does for an Agent. A plain JSON Schema is checked by Duale AI alone, so not here.
+`call_tool()` gives what the model reads: text, an object, or `{"result": …}` around another value, such as a list. When your function fails, it raises a `RuntimeError` with the text that the model reads.
 
-An error of your own that the function raises, such as the one of an `assert`, comes out of `result()` as it is. For a failure of Duale AI, use `task.fail()`, `task.stop()`, or `task.disconnect()`. The mock keeps Libraries and files in memory, and their documents are ready at once.
-
-So that no test starts a live Task, take the token away in `conftest.py`:
+To test [who asks](#know-who-asks), save a visitor as your website does. This test goes in the same file, with `refund_order` in `declare_tools()` too:
 
 ```python
-import os
+from dualeai import TaskParticipant
 
-os.environ.pop("DUALEAI_TOKEN", None)
+
+def test_refunds_the_order_of_the_visitor() -> None:
+    sdk = create_mock_sdk()
+    declare_tools(sdk)
+    asyncio.run(save_owner("visit-1042", "ana"))
+    website = TaskParticipant(id="service_account:web-shop")
+    call = sdk.call_tool("refund_order", {"order_id": "1042"}, task_id="visit-1042", started_by=website)
+    assert asyncio.run(call) == "Order 1042 is refunded."
 ```
+
+Without these options, the Task has a new ID, and `service_account:mock-account` started it.
+
+Your Tools and your type's check really run. The function that plays the Agent can [call your Tools, write live text, or lose the connection](https://duale.ai/en/docs/sdk/reference#test-without-a-network).
+
+In the mock, `status()` and `llm_cost()` change at once. Test the other answers too: `None`, with an ID that no request used, and `running`, read before your function returns. To give a Task a cost, the function calls `task.add_llm_cost("USD", Decimal("0.42"))`.
+
+So that no test starts a live Task, write `os.environ.pop("DUALEAI_TOKEN", None)` in `conftest.py`.
 
 ## Handle a failure
 
-When the connection drops, or too many requests leave at once, the SDK waits and tries again, within these [limits](https://duale.ai/en/docs/sdk/limits#watch-a-task-and-recover-from-failures). A failed Task raises only in `result()` and `stream_text()`, so a program that never reads it keeps running.
+When the connection drops, or too many requests leave at once, the SDK waits and tries again, within these [limits](https://duale.ai/en/docs/sdk/limits#watch-a-task-and-recover-from-failures). A failed Task raises only in `result()` and `stream_text()`.
 
 Each error of Duale AI is a `DualeAIError`, with these fields:
 
@@ -504,38 +568,43 @@ Each error of Duale AI is a `DualeAIError`, with these fields:
 - `trace_id`: what our [support](https://duale.ai/en/legal/contact#contacts) needs to find the failure
 - `problem_details`: the answer of Duale AI behind the error, when there is one
 
-| Error                    | What happened                                                                                                         | What to do                                                                                                                                                          |
-| ------------------------ | --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `TaskFailedError`        | The Task failed, and `code` says why, such as `BILLING_LIMIT_EXCEEDED` when the wallet was empty before the start     | A failed Task never runs again. Use a new Task ID, or continue it with `next()` unless it was refused before it started. Reload an empty wallet first               |
-| `TaskStoppedError`       | Someone stopped the Task: `cause` is `stop_request`. Or the wallet ran out during the work: `cause` is `wallet_empty` | Continue the work with `next()`. After `wallet_empty`, reload the wallet first                                                                                      |
-| `ResultValidationError`  | The result does not match your type                                                                                   | Read where in `issues`, and the result itself in `result`                                                                                                           |
-| `LibraryUploadError`     | A file could not be opened, sent, or read. No Task started                                                            | When `retryable`, send the same `ask()` again, with `error.task_id`, or upload the files that `completed_receipts` lacks. Otherwise, correct what the message names |
-| `BusinessError`          | Duale AI refused the request                                                                                          | Correct the fields that `problem_details.errors` names. For `NOT_FOUND`, check the ID                                                                               |
-| `DualeAIAuthError`       | The token or a permission is refused                                                                                  | Ask your administrator for a new token or for the [permission](https://duale.ai/en/docs/sdk/reference#task-actions)                                                 |
-| `DualeAIConnectionError` | No usable answer came. The Task can still be running                                                                  | When `retryable`, send the same request again, with `error.task_id`. Otherwise, correct what the message names, such as the clock of the machine                    |
-| `ConfigurationError`     | A setting is missing or refused, such as the token                                                                    | Correct the setting that the message names                                                                                                                          |
+| Error                    | What happened                                                                                                                                  | What to do                                                                                                                                                                                       |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `TaskFailedError`        | The Task failed, and `code` says why, such as `BILLING_LIMIT_EXCEEDED` when the wallet was empty before the start                              | Use a new Task ID, or `next()` if it had started. Reload an empty wallet first                                                                                                                   |
+| `TaskStoppedError`       | Someone stopped the Task: `cause` is `stop_request`. Or the wallet ran out during the work: `cause` is `wallet_empty`                          | Continue the work with `next()`. After `wallet_empty`, reload the wallet first                                                                                                                   |
+| `ResultValidationError`  | The result does not match your type                                                                                                            | Read where in `issues`, and the result itself in `result`                                                                                                                                        |
+| `LibraryUploadError`     | A file could not be opened, sent, or read. No Task started                                                                                     | When `retryable`, send the same `ask()` again, with `error.task_id`. Otherwise, correct what the message names                                                                                   |
+| `BusinessError`          | Duale AI refused the request                                                                                                                   | Correct the fields that `problem_details.errors` names. For `NOT_FOUND`, check the ID                                                                                                            |
+| `DualeAIAuthError`       | The token or a permission is refused                                                                                                           | Check that `DUALEAI_AGENT_ID` names your Agent. Then ask your administrator for a new token, or for a service account with the [permission](https://duale.ai/en/docs/sdk/reference#task-actions) |
+| `DualeAIConnectionError` | No usable answer came. The Task can still be running                                                                                           | Make the same call again, with `error.task_id` for `ask()` and `next()`. When not `retryable`, first correct what the message names, such as the clock of the machine                            |
+| `ConfigurationError`     | A setting is missing or refused, such as the token. Or the SDK cannot use the key of your endpoint. Or your process cannot serve its functions | Do what the message names: correct a setting, install another version, or replace the token. The SDK never retries this error                                                                    |
 
-A misspelled option, or a value that the SDK can check, raises a `TypeError` or a `ValueError` that says what to correct, before anything is sent. Duale AI checks the rest and refuses it with a `BusinessError`. The [error reference](https://duale.ai/en/docs/sdk/errors#task-outcomes) explains each code.
+A wrong option or value that the SDK can check raises a `TypeError` or a `ValueError` before anything is sent. Duale AI checks the rest, and refuses it with a `BusinessError`. The [error reference](https://duale.ai/en/docs/sdk/errors#task-outcomes) explains each code.
 
 ## Configure the SDK
 
-| Option of `create_sdk()` | Environment variable | Default                                                                      |
-| ------------------------ | -------------------- | ---------------------------------------------------------------------------- |
-| `token`                  | `DUALEAI_TOKEN`      | None: the SDK needs one                                                      |
-| `endpoint`               | `DUALEAI_ENDPOINT`   | Duale AI's own address. Set it when your administrator gives you another one |
+| Option of `create_sdk()` | Environment variable         | Default                                                                                                                                               |
+| ------------------------ | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `token`                  | `DUALEAI_TOKEN`              | None: the SDK needs one                                                                                                                               |
+| `agent_id`               | `DUALEAI_AGENT_ID`           | The ID of the token's service account, right only for the one supplied with an Agent                                                                  |
+| `endpoint`               | `DUALEAI_ENDPOINT`           | Duale AI's own address. Set it when your administrator gives you another one                                                                          |
+| `trusted_roots_file`     | `DUALEAI_TRUSTED_ROOTS_FILE` | Duale AI's own roots. When Duale AI runs in your own infrastructure, set it to the path of the root public key file that your administrator gives you |
+| `max_concurrent_tools`   |                              | 100 calls of your functions at once. Lower it to what your database can take                                                                          |
 
-- `create_sdk()` opens no connection. The first call reads the environment and connects, so your program also starts and imports without the token.
-- `create_sdk(token=None)` is refused at the first call, even when `DUALEAI_TOKEN` is set. So when each of your customers has a token, a missing one never falls back to yours.
-- To replace a token without an interruption, [issue the new one before you revoke the old one](https://duale.ai/en/docs/identity/credentials-and-lifecycle#rotate-an-api-token-before-you-revoke-it).
-- Your program opens every connection. Allow HTTPS to the endpoint and, when you send files, to Duale AI's file storage. Behind a company proxy, the SDK follows `HTTPS_PROXY` and `NO_PROXY`.
-- The SDK writes to the logger `dualeai` of Python's own `logging`. Warnings and errors show with nothing to set. The level `INFO` adds the start and the end of each Task, and each answer of your functions. Each line about a Task has its ID in the field `task_id`. To print it, give your format a value for the lines of other packages, which lack the field: `logging.Formatter("%(message)s [%(task_id)s]", defaults={"task_id": "-"})`.
-- `await sdk.close()`, or the end of `async with sdk:`, gives the functions that still run 20 seconds to finish. It stops no Task. Only a program with Tools needs it, before it stops.
+- The first call, not `create_sdk()`, reads the environment and connects, so an import needs no token.
+- An explicit `token=None` or `agent_id=None` is refused at the first call. So when each of your customers has a token, a missing one never falls back to yours.
+- `trusted_roots_file` replaces Duale AI's own roots, so the SDK then works only with the deployment in your own infrastructure that the file comes from. Set `endpoint` to its address too: otherwise the first call is refused, so that your token never goes to Duale AI's own address. `create_sdk()` reads the file at once, and `DUALEAI_TRUSTED_ROOTS_FILE` at the first call.
+- When none of the roots that the SDK trusts signed the key that your endpoint gives, the call raises a `ConfigurationError` before your request leaves, and the SDK never retries it. Its message lists the fingerprints (`sha256:…`) of these roots: compare them with those that the administrator of the deployment gives you with the file. If something on the way, such as a proxy, replaced the key, it might have seen your service token: [replace the token](https://duale.ai/en/docs/identity/service-accounts#revoke-a-token-or-contain-a-leak). [Connect to Duale AI in your own infrastructure](https://duale.ai/en/docs/sdk/configuration#connect-to-duale-ai-in-your-own-infrastructure) says what the file holds.
+- One SDK works for one Agent, in your whole process: make it at the top of a module. For several, make an SDK for each. They can share a token whose service account has the permissions on all of them.
+- To replace a token without an interruption, [issue the new one before you revoke the old one](https://duale.ai/en/docs/identity/service-accounts#rotate-a-token-without-an-interruption).
+- Your process opens every connection, to these [destinations](https://duale.ai/en/docs/sdk/configuration#allow-outbound-destinations).
+- Behind a company proxy, the SDK follows `HTTPS_PROXY` and `NO_PROXY`. When the proxy inspects TLS, [trust its certificate with `SSL_CERT_FILE`, and let the WebSocket connection pass](https://duale.ai/en/docs/sdk/configuration#allow-outbound-destinations).
+- The SDK writes to the logger `dualeai` of Python's own `logging`. Warnings and errors show with nothing to set, and so does `INFO` while `serve_tools()` runs. `INFO` adds the start and the end of each Task, and each answer of your functions. [Logging](https://duale.ai/en/docs/sdk/configuration#logging) shows how to print the Task ID of each line.
+- Without `serve_tools()`, close the SDK before a process with functions stops, with `await sdk.close()` or the end of `async with sdk:`. Functions that still run get 20 seconds to finish, so allow at least 25, more than Docker's default.
 
 ## Where it runs
 
-One client serves your whole program, so make it at the top of a module. It opens its own connections in each event loop and each process.
-
-**In a web server,** close the client when the server stops. With FastAPI:
+**In a web server,** close the SDK when the server stops. With FastAPI:
 
 ```python
 from collections.abc import AsyncGenerator
@@ -553,9 +622,9 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
 app = FastAPI(lifespan=lifespan)
 ```
 
-Closing takes up to 20 seconds when a function still runs, so give the server more than that to stop: Docker gives 10 by default. An open page holds Uvicorn until its Task ends, so also give Uvicorn a limit, such as `--timeout-graceful-shutdown 5`.
+An open page holds Uvicorn until its Task ends, so give Uvicorn a limit, such as `--timeout-graceful-shutdown 5`.
 
-**In a program without `async`,** such as a script, Flask, or Celery, give one `asyncio.run()` a whole piece of work:
+**Without `async`,** such as in a script, Flask, or Celery, give one `asyncio.run()` a whole piece of work:
 
 ```python
 async def decide(offers: str) -> Decision:
@@ -568,15 +637,15 @@ decision = asyncio.run(decide("A: 6 weeks\nB: 2 weeks"))
 
 Never give one to `ask()` and another one to `result()`: when the first ends, nothing answers the calls of your functions any more.
 
-**On a host that lives for one request,** such as AWS Lambda, wait for `ask()` before you answer. With files, `ask()` can take minutes: call it in a background job, such as a queue. Your functions go in an [MCP server](#let-a-task-call-your-functions).
+**When your process ends after each request,** as on AWS Lambda, wait for `ask()` before you answer. With files, call it in a background job, such as a queue. To get the result later, call `status()` from a scheduled job, then `result()` after the Task is over. Your functions go in an [MCP server](#serve-every-task).
 
 ## Versions
 
-Pin the version that you test with, such as `dualeai==0.5.0`. While the major version is 0, a minor version can change the words of the SDK, and the [release notes](https://github.com/dualeai/dualeai-python/releases) say which. Only the latest version gets security fixes.
+Pin the version that you test with. Before 1.0, a minor version can break your code, and the [release notes](https://github.com/dualeai/dualeai-python/releases) say what to change. Only the latest version gets security fixes.
 
 The public part is what `dualeai` and `dualeai.testing` export and this page shows. The rest can change at any time.
 
-A coding assistant can read this page for the version that you installed. Add a line to your `AGENTS.md`:
+To give a coding assistant this page, for your version, add a line to your `AGENTS.md`:
 
 ```markdown
 Before you write code with `dualeai`, read what this prints:
@@ -585,12 +654,12 @@ Before you write code with `dualeai`, read what this prints:
 
 ## Project links
 
-- [Examples](https://github.com/dualeai/dualeai-python/tree/main/examples): complete programs for each part of the SDK
-- [Documentation](https://duale.ai/en/docs/sdk): concepts, limits, and permissions
+- [Examples](https://github.com/dualeai/dualeai-python/tree/main/examples): the main uses of the SDK, ready to run
+- [Documentation](https://duale.ai/en/docs/sdk)
 - [Data protection](https://duale.ai/en/docs/security/data-protection): where your data goes, and what is kept
 - [JavaScript and TypeScript SDK](https://github.com/dualeai/dualeai-javascript)
 - [Issues](https://github.com/dualeai/dualeai-python/issues)
-- [Support](https://duale.ai/en/legal/contact#contacts): help with your account and Duale AI
+- [Support](https://duale.ai/en/legal/contact#contacts)
 - [Contributing](https://github.com/dualeai/dualeai-python/blob/main/CONTRIBUTING.md)
-- [Security policy](https://github.com/dualeai/dualeai-python/security/policy): report a suspected vulnerability privately
+- [Security policy](https://github.com/dualeai/dualeai-python/security/policy): report a vulnerability privately
 - [Apache-2.0 license](https://github.com/dualeai/dualeai-python/blob/main/LICENSE)

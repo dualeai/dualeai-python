@@ -1,8 +1,8 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["dualeai~=0.5.0", "pydantic~=2.12"]
+# dependencies = ["dualeai~=0.6.0", "pydantic~=2.12"]
 # ///
-"""Continues a Task, and asks the second one for a typed result. Needs DUALEAI_TOKEN."""
+"""Continues a Task, and asks the second one for a typed result. Needs DUALEAI_TOKEN and DUALEAI_AGENT_ID."""
 
 import asyncio
 

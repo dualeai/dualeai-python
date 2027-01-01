@@ -81,7 +81,7 @@ class Libraries:
 
     @property
     def parts(self) -> int:
-        """How many parts left the program."""
+        """How many parts were sent."""
         return sum(one.method == "PUT" for one in self._platform.outer)
 
     def content_of(self, document_id: str) -> bytes:
@@ -93,7 +93,9 @@ class Libraries:
         path = LibraryCreateRequest.model_validate(request.body).path
         self.paths.append(path)
         times = {"updated_at": AT, "created_at": AT, "deleted_at": None}
-        return Reply(201, {"id": LIBRARY, "path": path, "tags": {}, "updated_by": "agent:stock-desk", **times})
+        return Reply(
+            201, {"id": LIBRARY, "path": path, "tags": {}, "updated_by": "service_account:stock-desk", **times}
+        )
 
     def open_upload(self, request: Received) -> Reply:
         """Say where each part of a file goes."""

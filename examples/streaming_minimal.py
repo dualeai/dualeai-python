@@ -1,8 +1,8 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["dualeai~=0.5.0"]
+# dependencies = ["dualeai~=0.6.0"]
 # ///
-"""Prints an answer while it is written. Needs DUALEAI_TOKEN."""
+"""Prints an answer while it is written. Needs DUALEAI_TOKEN and DUALEAI_AGENT_ID."""
 
 import asyncio
 

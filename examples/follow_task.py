@@ -1,10 +1,10 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["dualeai~=0.5.0", "fastapi~=0.115", "pydantic~=2.12", "uvicorn~=0.34"]
+# dependencies = ["dualeai~=0.6.0", "fastapi~=0.115", "pydantic~=2.12", "uvicorn~=0.34"]
 # ///
 """A page that delegates a Task and follows it: uv run examples/follow_task.py, then http://localhost:8000.
 
-Needs DUALEAI_TOKEN. Before you put it online, put your own sign-in in `signed_in_person()`.
+Needs DUALEAI_TOKEN and DUALEAI_AGENT_ID. Before you put it online, put your own sign-in in `signed_in_person()`.
 """
 
 import json

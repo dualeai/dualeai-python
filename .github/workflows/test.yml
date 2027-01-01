@@ -12,6 +12,9 @@ on:
 # on Trivy was used to dump Runner.Worker memory and pivot to PyPI.
 permissions: {}
 
+env:
+  CACHE_SCOPE: ${{ github.ref == 'refs/heads/main' && 'main' || 'develop' }}
+
 concurrency:
   group: test-${{ github.ref }}
   cancel-in-progress: true
@@ -26,8 +29,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm, macos-15, macos-26]
-        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-26]
+        # A "t" is the free-threaded build. There, uv compiles hpke-http with the Rust of the runner: its wheels are
+        # for the other build. No 3.13t: CFFI, which cryptography needs, refuses that build.
+        # TODO: add 3.15t once the dependencies of hpke-http are ready for it.
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.14t", "3.15"]
 
     env:
       JUNIT_XML: junit-${{ matrix.os }}-py${{ matrix.python-version }}.xml
@@ -39,16 +45,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+      - uses: ./.github/actions/setup-python
         with:
-          enable-cache: true
-          cache-dependency-glob: "uv.lock"
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: ${{ matrix.python-version }}
+          version: ${{ matrix.python-version }}
+          cache-scope: ${{ env.CACHE_SCOPE }}
 
       - name: Install dependencies
         run: make install-deps

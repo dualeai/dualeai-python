@@ -1,4 +1,4 @@
-"""What a program prints, logs or sends to a crash reporter never holds a secret, nor the words of its Tasks.
+"""What is printed, logged or sent to a crash reporter never holds a secret, nor the words of a Task.
 
 Each run goes through a proxy with a password, at the level DEBUG, and ends in another way.
 """
@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 
 from dualeai import DualeAIError, DualeAISDK, FileData, ResultValidationError, ToolContext
 from tests.support.libraries import SIGNATURE, Libraries
@@ -24,7 +24,7 @@ from tests.support.shared import QUICK, sdk_on
 TASK = "order-1042"
 PASSWORD = "pass-1137"
 
-# The words of the program and of its Task
+# The words of the Task and of its function
 OBJECTIVE = "objective-2248"
 INPUT = "input-3359"
 RETURNED = "returned-4461"
@@ -36,12 +36,17 @@ WORDS = (OBJECTIVE, INPUT, RETURNED, ANSWER, CONTENT, DESCRIPTION)
 
 @dataclass
 class World:
-    """One program and what surrounds it."""
+    """One client and what surrounds it."""
 
     sdk: DualeAISDK
     platform: Platform
     task: LiveTask
     log: pytest.LogCaptureFixture
+
+    async def call(self, inputs: dict[str, JsonValue]) -> None:
+        """Have the model call the declared function, once Duale AI has the Task."""
+        await until(lambda: self.platform.bodies(TASKS))
+        await self.platform.tool_calls.offer("lookup", inputs, task_id=TASK)
 
     async def ask(self, **options: object) -> object:
         """Delegate the Task and wait for its result."""
@@ -53,7 +58,7 @@ class World:
 
 
 class StockError(Exception):
-    """An error of the program itself."""
+    """An error of the declared function."""
 
 
 class Order(BaseModel):
@@ -67,7 +72,6 @@ async def world(
     caplog.set_level(logging.DEBUG)
     Libraries(platform)
     platform.on("http-bridge", "POST", TASKS, lambda _: Reply(202))
-    platform.on("http-bridge", "POST", "/v1/hpke/agent/registration", lambda _: Reply(202))
     timing = replace(QUICK, attempts=2, document_poll=timedelta(milliseconds=5), close=timedelta(milliseconds=50))
     async with running_proxy() as proxy:
         monkeypatch.setenv("HTTPS_PROXY", f"http://user:{PASSWORD}@{proxy.address}")
@@ -94,9 +98,10 @@ async def well(world: World) -> object:
         assert sku == INPUT
         return RETURNED
 
-    world.task.write(ANSWER).call("lookup", {"sku": INPUT})
+    world.task.write(ANSWER)
     waiting = asyncio.create_task(world.ask_with_a_file())
-    await until(lambda: "answered" in world.log.text)
+    await world.call({"sku": INPUT})
+    await until(lambda: '"lookup" answered in ' in world.log.text)
     world.task.complete(ANSWER)
     return await waiting
 
@@ -158,8 +163,8 @@ async def function_that_raises(world: World) -> object:
     async def lookup(sku: str, ctx: ToolContext) -> str:
         raise StockError(f"{sku} is not in stock")
 
-    world.task.call("lookup", {"sku": INPUT})
     waiting = asyncio.create_task(world.ask())
+    await world.call({"sku": INPUT})
     await until(lambda: "StockError" in world.log.text)
     world.task.complete(ANSWER)
     return await waiting
@@ -170,8 +175,8 @@ async def function_whose_result_cannot_be_sent(world: World) -> object:
     async def lookup(sku: str) -> dict[str, bytes]:
         return {"photo": RETURNED.encode() + b"\xff"}
 
-    world.task.call("lookup", {"sku": INPUT})
     waiting = asyncio.create_task(world.ask())
+    await world.call({"sku": INPUT})
     await until(lambda: "binary data" in world.log.text)
     world.task.complete(ANSWER)
     return await waiting
@@ -181,22 +186,27 @@ async def input_that_is_refused(world: World) -> object:
     @world.sdk.tool(description="Look.", timeout=timedelta(seconds=5))
     async def lookup(units: int) -> None: ...
 
-    world.task.call("lookup", {"units": INPUT})
     waiting = asyncio.create_task(world.ask())
-    await until(lambda: "Refused input" in world.log.text)
+    await world.call({"units": INPUT})
+    await until(lambda: "wrong input" in world.log.text)
     world.task.complete(ANSWER)
     return await waiting
 
 
 async def close_in_the_middle(world: World) -> object:
+    runs = asyncio.Event()
+
     @world.sdk.tool(description="Look.", timeout=timedelta(seconds=5))
     async def lookup(sku: str) -> str:
+        runs.set()
         await asyncio.Event().wait()
         return RETURNED
 
-    world.task.write(ANSWER).call("lookup", {"sku": INPUT})
+    world.task.write(ANSWER)
     waiting = asyncio.create_task(world.ask())
-    await until(lambda: world.task.readers == 2)
+    await world.call({"sku": INPUT})
+    await runs.wait()
+    await until(lambda: world.task.readers == 1)
     await world.sdk.close()
     return await waiting
 
@@ -260,7 +270,7 @@ async def test_whatever_happens_no_secret_and_no_word_of_the_task_is_shown(
     for secret in (*world.platform.every_secret, PASSWORD, "X-Amz-Signature"):
         assert secret not in everywhere
 
-    # Two places alone hold these words. The error of the program's own function stands whole in the program's log.
+    # Two places alone hold these words. The error of the declared function stands whole in the log.
     allowed = {INPUT} if way is function_that_raises else set()
     shown = f"{log}\n{printed(error)}"
     assert {word for word in WORDS if word in shown} == allowed

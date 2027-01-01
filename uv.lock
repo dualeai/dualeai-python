@@ -771,6 +771,7 @@ dependencies = [
 [package.optional-dependencies]
 dev = [
     { name = "fastapi" },
+    { name = "hpke-http", extra = ["fastapi"] },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-codspeed" },
@@ -792,7 +793,8 @@ requires-dist = [
     { name = "cryptography", specifier = ">=48.0.1" },
     { name = "cryptography", marker = "platform_machine == 'x86_64' and sys_platform == 'darwin'", specifier = "<49" },
     { name = "fastapi", marker = "extra == 'dev'", specifier = "~=0.115" },
-    { name = "hpke-http", extras = ["aiohttp"], specifier = "~=4.0" },
+    { name = "hpke-http", extras = ["aiohttp"], specifier = "~=6.0" },
+    { name = "hpke-http", extras = ["fastapi"], marker = "extra == 'dev'", specifier = "~=6.0" },
     { name = "pydantic", specifier = "~=2.12" },
     { name = "pytest", marker = "extra == 'dev'", specifier = "~=9.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = "~=1.3" },
@@ -954,22 +956,25 @@ wheels = [
 
 [[package]]
 name = "hpke-http"
-version = "4.0.1"
+version = "6.0.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "idna" },
-    { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/3a/20/3c5a229f93a38f08592194ce7032f528a13db673fc7452cbf0f24065a280/hpke_http-4.0.1.tar.gz", hash = "sha256:4d71fd0b36ffb24f8ce7a4f9b1b862de912d3a80206d5e81576228221e9bade6", size = 112862, upload-time = "2026-09-25T12:16:39.676Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/89/95/b39d0d96cdb16aa57dded832fd571843011fa9aa062a1a5ddaa8255ab334/hpke_http-6.0.4.tar.gz", hash = "sha256:f16dcd92163e20a28a7059935135d407e64c8b0c46d1a65ae8e8ba7a30b62558", size = 229737, upload-time = "2026-12-31T22:55:37.286Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c1/9b/c345d5447fd210d5c220589972b47010608721d67a184df63cb032856ceb/hpke_http-4.0.1-cp310-abi3-macosx_10_12_x86_64.macosx_11_0_arm64.macosx_10_12_universal2.whl", hash = "sha256:fb8f749b049750423dc29fbe6767653fc108bade237945cbc13627ecffee43fa", size = 983095, upload-time = "2026-09-25T12:16:35.536Z" },
-    { url = "https://files.pythonhosted.org/packages/f3/3b/62acc7d7511eef4666234ba0b1b41af1a71fbcdb362cf29d43f1803ba44e/hpke_http-4.0.1-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:fd21781e5a7b61293620f9ec36bceca75f340fcb9f46ac3a3d08ace7c42610f9", size = 568345, upload-time = "2026-09-25T12:16:37.018Z" },
-    { url = "https://files.pythonhosted.org/packages/fa/58/bd3e9a3a8aeeaf67730a0262142be32d3b848ec500865027440997242cbd/hpke_http-4.0.1-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:5ac2f25c954ffd3fcae40989c2d9077f4df3e40ca9c61e4c2a3ea59f935c02d3", size = 589681, upload-time = "2026-09-25T12:16:38.301Z" },
+    { url = "https://files.pythonhosted.org/packages/4e/1b/22f6760ef6a3e56e7249879effe287b79846b1bf0f583cd97957e37a6420/hpke_http-6.0.4-cp311-abi3-macosx_10_12_universal2.macosx_10_12_x86_64.macosx_11_0_arm64.whl", hash = "sha256:c8dac6e6bb124c5d09a8606ab0904d88385009570890a64e28a9ed5d44842437", size = 3502405, upload-time = "2026-12-31T22:55:33.134Z" },
+    { url = "https://files.pythonhosted.org/packages/6e/0e/a5cdb1732ee54a6318ce6e650af637c6febed86968e2040055144f0266e8/hpke_http-6.0.4-cp311-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:f4d87e189f5df91915eb8f9167a542c2084fdfa30a3d8e6ae9c889f10d751fca", size = 1853063, upload-time = "2026-12-31T22:55:34.642Z" },
+    { url = "https://files.pythonhosted.org/packages/67/49/57c755101f999a31a84fdd74563b29c75547605199ffe4d7bba5a65485f5/hpke_http-6.0.4-cp311-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:c1a379723486fd38643c9efff6e866b1bb2e1630da33c6b7b83a04e131f3351b", size = 1960989, upload-time = "2026-12-31T22:55:35.967Z" },
 ]
 
 [package.optional-dependencies]
 aiohttp = [
     { name = "aiohttp" },
+]
+fastapi = [
+    { name = "python-multipart" },
+    { name = "starlette" },
 ]
 
 [[package]]
@@ -1802,6 +1807,15 @@ wheels = [
 [package.optional-dependencies]
 psutil = [
     { name = "psutil" },
+]
+
+[[package]]
+name = "python-multipart"
+version = "0.0.37"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/fa/17/7e96d50b03f937bdd5702269da3c680d4fcd483f29d7caa6a38696332743/python_multipart-0.0.37.tar.gz", hash = "sha256:fb853e2f2e160cd6139a296c638bb656ab78c5fd37ae07b73e50801b7d936808", size = 57044, upload-time = "2026-12-18T14:58:26.201Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ba/0c/7cac656d268ae5b1c7626759d5481e1235656c6dfd21db32d0c8cdd9f066/python_multipart-0.0.37-py3-none-any.whl", hash = "sha256:d5b93904aa435d764f9fe8136daf870671aeaba51655be8c1112131bfe8369cd", size = 33830, upload-time = "2026-12-18T14:58:25Z" },
 ]
 
 [[package]]

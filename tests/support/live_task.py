@@ -2,27 +2,34 @@
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Self
 
-from tests.support.platform import CUT, Answer, Cut, Platform, Received
+from tests.support.platform import CUT, TENANT, Answer, Cut, Platform, Received
 from tests.support.shared import OPENING, event
 
-TASKS = "/v1/hpke/tasks"
+TASKS = f"/v1/hpke/tenants/{TENANT}/agents/stock-desk/tasks"
+"""Those of the Agent `stock-desk`."""
+LLM_COSTS = f"/v1/hpke/metrics/tenant/{TENANT}/task-llm-costs"
+"""The LLM costs of the Tasks that the request names."""
 _ENDS = ("task.completed", "task.error", "task.stopped")
+
+
+def status_path(task_id: str) -> str:
+    """The path of the status of a Task of this Agent."""
+    return f"/v1/hpke/agents/stock-desk/tasks/{task_id}/status"
 
 
 class LiveTask:
     """What the Agent does, as a test writes it."""
 
     def __init__(self, platform: Platform, task_id: str = "order-1042") -> None:
+        self.id = task_id
         self.readers = 0
         """How many connections read it now."""
-        self.calls: set[str] = set()
-        """The identifier of each call that the model made."""
         self.instead: list[Answer] = []
         """The next readings get these answers, once each, in place of the events."""
-        self.clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+        self._hosts = platform.tool_calls
         self._blocks: list[tuple[str, str]] = []
         self._sequence = 0
         self._losses = 0
@@ -31,26 +38,19 @@ class LiveTask:
 
     def send(self, data: dict[str, object]) -> Self:
         """Add an event."""
-        whole: dict[str, object] = {"timestamp": self.clock().isoformat(), **data}
+        whole: dict[str, object] = {"timestamp": datetime.now(UTC).isoformat(), **data}
         if str(data["type"]).startswith("content."):
             del whole["timestamp"]
         self._blocks.append((str(data["type"]), event(len(self._blocks) + 1, whole)))
         self._wake()
+        if data["type"] in _ENDS:
+            self._hosts.end_task(self.id)
         return self
 
     def write(self, text: str) -> Self:
         """Add a piece of the text."""
         self._sequence += 1
         return self.send({"type": "content.delta", "delta": text, "generation": 1, "sequence": self._sequence})
-
-    def call(
-        self, name: str, arguments: object, *, call_id: str = "call-1", within: timedelta | None = timedelta(minutes=1)
-    ) -> Self:
-        """The model calls a function. `within` goes from now to its time limit: `None` for a Tool of Duale AI."""
-        self.calls.add(call_id)
-        deadline_at = None if within is None else (self.clock() + within).isoformat()
-        use = {"type": "tool.use", "tool_call_id": call_id, "name": name, "input": arguments}
-        return self.send({**use, "deadline_at": deadline_at})
 
     def complete(self, completion: str | None = "done", validated_data: object = None) -> Self:
         """End the Task well."""

@@ -36,7 +36,7 @@ Write the failing test first, reproduce the defect, and then fix it.
 real encryption over the loopback. They must not require a Duale AI account, live
 credentials, or external network access: `pytest-socket` enforces it.
 
-**Use synthetic data.** Never put a real API token, Tenant or Agent identifier,
+**Use synthetic data.** Never put a real service token, Tenant or Agent identifier,
 customer record, Task objective, Tool argument, signed upload URL, or captured response
 in a test, issue, log, or fixture.
 

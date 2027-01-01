@@ -12,6 +12,6 @@ ToolName = TypeAliasType(
     "ToolName",
     Annotated[
         Annotated[StrictStr, Field(min_length=1, max_length=64, pattern="^[a-zA-Z0-9_-]+$")],
-        Field(title="ToolName", description="Short model-facing Tool name controlled by Duale AI."),
+        Field(title="ToolName", description="Name of a Tool."),
     ],
 )

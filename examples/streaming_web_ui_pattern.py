@@ -1,8 +1,11 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["dualeai~=0.5.0"]
+# dependencies = ["dualeai~=0.6.0"]
 # ///
-"""Keeps the text and the status of an answer apart, as a screen shows them. Needs DUALEAI_TOKEN."""
+"""Keeps the text and the status of an answer apart, as a screen shows them.
+
+Needs DUALEAI_TOKEN and DUALEAI_AGENT_ID.
+"""
 
 import asyncio
 from dataclasses import dataclass

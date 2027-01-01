@@ -16,21 +16,20 @@ import pytest
 from pydantic import BaseModel, Field
 
 from dualeai import DualeAISDK, ToolContext
-from dualeai.models.bridge import AgentRegistrationMessage, RegisteredTool
-from tests.support.live_task import TASKS
+from dualeai.models.bridge import RegisteredTool, ToolHostHello, ToolHostRegister
+from tests.support.desk import answered
+from tests.support.live_task import TASKS, LiveTask
 from tests.support.platform import Platform, Reply
 from tests.support.shared import sdk_on
 
 if TYPE_CHECKING:
     from decimal import Decimal as Price
 
-REGISTRATION = "/v1/hpke/agent/registration"
 SOON = timedelta(seconds=5)
 
 
 @pytest.fixture
 def sdk(platform: Platform) -> DualeAISDK:
-    platform.on("http-bridge", "POST", REGISTRATION, lambda _: Reply(202))
     platform.on("http-bridge", "POST", TASKS, lambda _: Reply(202))
     return sdk_on(platform)
 
@@ -39,8 +38,14 @@ async def published(platform: Platform, sdk: DualeAISDK) -> list[RegisteredTool]
     """What Duale AI receives of the declared functions, read by its own rules."""
     async with sdk:
         await sdk.ask("Work.")
-    [offer] = platform.bodies(REGISTRATION)
-    return AgentRegistrationMessage.model_validate(offer).tools
+    [offer] = offers(platform)
+    return offer
+
+
+def offers(platform: Platform) -> list[list[RegisteredTool]]:
+    """Each set of functions that Duale AI received."""
+    messages = [*platform.tool_calls.said(ToolHostHello), *platform.tool_calls.said(ToolHostRegister)]
+    return [one.tools for message in messages for one in message.registrations if one.tools is not None]
 
 
 def untitled(schema: object) -> object:
@@ -134,6 +139,20 @@ async def test_the_model_reads_every_input_with_its_type_its_rules_and_its_defau
             "timeout_seconds": 1.5,
         }
     )
+
+
+async def test_a_plain_text_beside_the_type_of_an_input_describes_it(platform: Platform, sdk: DualeAISDK) -> None:
+    @sdk.tool(description="Look at an order.", timeout=SOON)
+    def look(
+        order: Annotated[str, "The ID of the order."], units: Annotated[int, "By the piece.", Field(ge=1)] = 1
+    ) -> None: ...
+
+    [one] = await published(platform, sdk)
+    parameters = one.tool.parameters.model_dump(mode="json", by_alias=True, exclude_unset=True)
+    assert untitled(parameters["properties"]) == {
+        "order": {"type": "string", "description": "The ID of the order."},
+        "units": {"type": "integer", "description": "By the piece.", "minimum": 1, "default": 1},
+    }
 
 
 async def test_a_dataclass_is_an_input_whose_fields_the_model_writes(platform: Platform, sdk: DualeAISDK) -> None:
@@ -245,7 +264,7 @@ def test_a_function_that_the_model_could_not_call_is_refused_with_what_to_write(
 @pytest.mark.parametrize(
     ("options", "told"),
     [
-        ({"timeout": 5}, '"timeout" takes a duration, such as timedelta(seconds=5).'),
+        ({"timeout": 5}, '"timeout" takes a duration, such as timedelta(seconds=30).'),
         ({"timeout": timedelta(0)}, '"timeout" goes from above 0 to 3600 seconds.'),
         ({"timeout": timedelta(hours=1, microseconds=1)}, '"timeout" goes from above 0 to 3600 seconds.'),
         ({"timeout": timedelta(hours=1)}, None),
@@ -269,7 +288,7 @@ def test_all_the_faults_of_a_declaration_are_told_at_once(sdk: DualeAISDK) -> No
         sdk.tool(description="Look.", timeout=5)(lookup)  # ty: ignore[invalid-argument-type] -- the refusal is what is tested
     assert str(refused.value).split("\n- ") == [
         "lookup() cannot be offered:",
-        '"timeout" takes a duration, such as timedelta(seconds=5).',
+        '"timeout" takes a duration, such as timedelta(seconds=30).',
         '"sku" needs a type.',
         '"stock" is a collections.abc.Iterator[str], which the model cannot write. Take a text, a number, a list, a '
         "dataclass or a model of pydantic, or read it outside of the parameters.",
@@ -281,7 +300,7 @@ def test_a_function_in_the_place_of_the_options_is_refused_with_how_to_write_it(
     # `@sdk.tool` alone. These are the words of Python, which name the two options.
     with pytest.raises(TypeError, match="missing 2 required keyword-only arguments: 'description' and 'timeout'"):
         sdk.tool(_units)  # ty: ignore[missing-argument, invalid-argument-type] -- the refusal is what is tested
-    with pytest.raises(TypeError, match=re.escape('@sdk.tool(description="…", timeout=timedelta(seconds=5))')):
+    with pytest.raises(TypeError, match=re.escape('@sdk.tool(description="…", timeout=timedelta(seconds=30))')):
         sdk.tool(_units, description="Look.", timeout=SOON)  # ty: ignore[invalid-argument-type] -- the same
 
 
@@ -321,7 +340,7 @@ def test_two_objects_or_two_functions_made_by_another_never_replace_each_other(s
 
 
 @pytest.mark.parametrize(
-    "program",
+    "script",
     [
         """
 for shop in ("Paris", "Lyon"):
@@ -338,30 +357,33 @@ def stock_of_lyon() -> str: ...
 """,
     ],
 )
-def test_a_file_that_gives_one_name_to_two_functions_is_refused(sdk: DualeAISDK, program: str) -> None:
+def test_a_file_that_gives_one_name_to_two_functions_is_refused(sdk: DualeAISDK, script: str) -> None:
     with pytest.raises(TypeError, match='"stock" is declared twice'):
-        exec(program, {"__name__": "__main__", "sdk": sdk, "timedelta": timedelta})
+        exec(script, {"__name__": "__main__", "sdk": sdk, "timedelta": timedelta})
 
 
-async def test_a_function_written_again_in_a_notebook_replaces_the_one_before(
+async def test_a_function_written_again_in_a_notebook_replaces_the_one_before_for_the_next_tasks_alone(
     platform: Platform, sdk: DualeAISDK, caplog: pytest.LogCaptureFixture
 ) -> None:
     cell = """
 from datetime import timedelta
 
 @sdk.tool(description="{description}", timeout=timedelta(seconds=5))
-def lookup(sku: str) -> str:
-    return sku
+def lookup() -> str:
+    return "{description}"
 """
     notebook = {"__name__": "__main__", "sdk": sdk}
+    versions, tasks = ["Look.", "Look in the store."], ["order-1040", "order-1041"]
     async with sdk:
-        for description in ("Look.", "Look in the store."):
+        for description, task_id in zip(versions, tasks, strict=True):
             exec(cell.format(description=description), notebook)
-            await sdk.ask("Work.")
-        await sdk.ask("Work.")
-    offers = [AgentRegistrationMessage.model_validate(one).tools for one in platform.bodies(REGISTRATION)]
-    assert [[one.tool.description for one in offer] for offer in offers] == [["Look."], ["Look in the store."]]
-    told = ("dualeai", logging.WARNING, '"lookup" is declared again: the next calls run its new version.')
+            LiveTask(platform, task_id)
+            await sdk.ask("Work.", task_id=task_id)
+        # The first Task still runs. Its model knows the first version alone.
+        runs = [await platform.tool_calls.offer("lookup", {}, task_id=task_id) for task_id in tasks]
+        assert [(await answered(run))["output"] for run in runs] == versions
+    assert [[one.tool.description for one in offer] for offer in offers(platform)] == [[one] for one in versions]
+    told = ("dualeai", logging.WARNING, '"lookup" is declared again: the next Tasks call its new version.')
     assert caplog.record_tuples.count(told) == 1
 
 

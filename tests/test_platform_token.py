@@ -1,4 +1,4 @@
-"""The credential: one exchange for a program, renewed in time, and never shown."""
+"""The credential: one exchange for a process, renewed in time, and never shown."""
 
 import asyncio
 import gc
@@ -8,6 +8,7 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, tzinfo
+from importlib.metadata import version
 from types import SimpleNamespace
 from typing import Self
 
@@ -17,12 +18,11 @@ from pydantic import SecretStr
 
 from dualeai import _platform_token
 from dualeai._platform_token import CREDENTIAL_TIMING, Credentials, derive_psk
-from dualeai.events.transport import Caller
 from dualeai.exceptions import DualeAIConnectionError
 from tests.support.platform import EXCHANGE, OuterRequest, Platform, refused
 
 
-def agent(platform: Platform) -> Credentials:
+def stock_desk(platform: Platform) -> Credentials:
     return Credentials(platform.endpoint, SecretStr(platform.token), CREDENTIAL_TIMING)
 
 
@@ -57,17 +57,18 @@ def test_the_secret_is_the_one_of_the_other_implementation() -> None:
     assert secret == b"dualeai_6022dc966a28a0bcb0989f498d97424aa6fba22d096906b5aa50cc5a77fea81d"
 
 
-async def test_an_api_token_says_alone_whom_it_acts_for(platform: Platform) -> None:
-    token = await agent(platform).get()
-    assert token.caller == Caller(tenant_id="acme-tenant", agent_id="stock-desk")
+async def test_a_service_token_says_alone_whom_it_acts_for(platform: Platform) -> None:
+    token = await stock_desk(platform).get()
+    assert (token.tenant_id, token.service_account_id) == ("acme-tenant", "stock-desk")
     [request] = platform.outer
     assert request.headers["Authorization"] == f"Bearer {platform.token}"
     assert request.headers["Content-Type"] == "application/json"
+    assert request.headers["User-Agent"] == f"dualeai-python/{version('dualeai')}"
     assert list(json.loads(request.body)) == ["client_public_key"]
 
 
 async def test_every_client_of_one_token_shares_one_exchange(platform: Platform) -> None:
-    clients = [agent(platform) for _ in range(4)]
+    clients = [stock_desk(platform) for _ in range(4)]
     tokens = await asyncio.gather(*(client.get() for client in clients for _ in range(25)))
     assert len({token.psk_id for token in tokens}) == 1
     assert platform.outer_count("POST", EXCHANGE) == 1
@@ -75,7 +76,7 @@ async def test_every_client_of_one_token_shares_one_exchange(platform: Platform)
 
 async def test_threads_with_a_loop_each_get_a_credential_that_works_and_share_the_next_one(platform: Platform) -> None:
     def in_a_loop_of_its_own() -> bytes:
-        return asyncio.run(agent(platform).get()).psk_id
+        return asyncio.run(stock_desk(platform).get()).psk_id
 
     with ThreadPoolExecutor(4) as pool:
         loop = asyncio.get_running_loop()
@@ -92,7 +93,7 @@ async def test_threads_with_a_loop_each_get_a_credential_that_works_and_share_th
 async def test_a_credential_near_its_end_is_renewed_by_one_call_while_the_others_use_it(
     platform: Platform, clock: Clock
 ) -> None:
-    credentials = agent(platform)
+    credentials = stock_desk(platform)
     first = await credentials.get()
     clock.ahead = timedelta(minutes=1)
     assert await credentials.get() == first
@@ -107,7 +108,7 @@ async def test_a_credential_near_its_end_is_renewed_by_one_call_while_the_others
 async def test_while_a_renewal_fails_the_credential_is_used_to_its_end_with_one_warning_for_each_pause(
     platform: Platform, clock: Clock, caplog: pytest.LogCaptureFixture
 ) -> None:
-    credentials = agent(platform)
+    credentials = stock_desk(platform)
     first = await credentials.get()
     trace = "0af7651916cd43dd8448eb211c80319c"
     platform.intercept(lambda _: refused(503, "SERVICE_UNAVAILABLE", "Try again", trace_id=trace))
@@ -144,20 +145,20 @@ async def test_an_exchange_that_gets_no_answer_ends_in_an_error_and_the_next_cal
             await credentials.get()
     platform.intercept(lambda _: None)
     # The same credential, with the usual limit: this one can be too short for a busy computer.
-    assert await agent(platform).get()
+    assert await stock_desk(platform).get()
 
 
 async def test_a_server_with_many_tokens_forgets_those_that_ended_and_no_other(platform: Platform) -> None:
     def desk(name: str) -> Credentials:
         return Credentials(platform.endpoint, SecretStr(platform.token_of(name)), CREDENTIAL_TIMING)
 
-    kept = await agent(platform).get()
+    kept = await stock_desk(platform).get()
     platform.lifetime = timedelta(0)
     ended = weakref.ref(await desk("night-desk").get())
     await desk("another-desk").get()
     gc.collect()
     assert ended() is None
-    assert await agent(platform).get() == kept
+    assert await stock_desk(platform).get() == kept
 
 
 async def test_a_renewal_that_gets_no_answer_never_holds_the_calls_and_still_serves_the_next_ones(
@@ -190,7 +191,7 @@ async def test_an_exchange_goes_on_when_a_call_that_waits_for_it_is_given_up(pla
         await answer.wait()
 
     platform.intercept(late)
-    credentials = agent(platform)
+    credentials = stock_desk(platform)
     given_up = asyncio.create_task(credentials.get())
     patient = asyncio.create_task(credentials.get())
     await arrived.wait()
@@ -198,14 +199,14 @@ async def test_an_exchange_goes_on_when_a_call_that_waits_for_it_is_given_up(pla
     with pytest.raises(asyncio.CancelledError):
         await given_up
     answer.set()
-    assert (await patient).caller.agent_id == "stock-desk"
+    assert (await patient).service_account_id == "stock-desk"
     assert platform.outer_count("POST", EXCHANGE) == 1
 
 
 async def test_each_refused_credential_is_replaced_once_even_when_one_of_them_is_refused_late(
     platform: Platform, clock: Clock
 ) -> None:
-    credentials = agent(platform)
+    credentials = stock_desk(platform)
     first = await credentials.get()
     assert credentials.refused(first.psk_id)
     second = await credentials.get()
@@ -219,7 +220,7 @@ async def test_each_refused_credential_is_replaced_once_even_when_one_of_them_is
 
 
 async def test_nothing_that_is_printed_shows_the_token_or_the_secret(platform: Platform) -> None:
-    credentials = agent(platform)
+    credentials = stock_desk(platform)
     token = await credentials.get()
     printed = f"{token!r} {credentials!r} {vars(credentials)!r} {vars(_platform_token)!r}"
     assert platform.token not in printed

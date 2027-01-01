@@ -13,6 +13,8 @@ from textwrap import dedent
 import pytest
 
 from dualeai import DualeAIConnectionError
+from dualeai.models.bridge import ToolHostUnregister
+from tests.support.desk import UNITS
 from tests.support.live_task import TASKS, LiveTask, settled, until
 from tests.support.platform import Platform, Received, Reply
 from tests.support.shared import sdk_on
@@ -38,13 +40,12 @@ async def test_one_client_works_in_one_event_loop_after_the_other_and_leaves_no_
     assert [loop() for loop in loops] == [None] * 3
 
 
-async def test_a_function_that_still_runs_ends_with_an_event_loop_that_the_program_ends_by_hand(
+async def test_a_function_that_still_runs_ends_with_an_event_loop_that_is_ended_by_hand(
     platform: Platform,
 ) -> None:
-    LiveTask(platform, TASK).call("lookup", {})
+    LiveTask(platform, TASK)
     platform.on("http-bridge", "POST", TASKS, lambda _: Reply(202))
-    platform.on("http-bridge", "POST", "/v1/hpke/agent/registration", lambda _: Reply(202))
-    sdk = sdk_on(platform)
+    sdk, here = sdk_on(platform), asyncio.get_running_loop()
     said: list[str] = []
 
     @sdk.tool(description="Look.", timeout=timedelta(minutes=1))
@@ -57,9 +58,11 @@ async def test_a_function_that_still_runs_ends_with_an_event_loop_that_the_progr
 
     async def serve() -> None:
         await sdk.ask("Work.", task_id=TASK)
+        # The platform lives in the event loop of the test.
+        asyncio.run_coroutine_threadsafe(platform.tool_calls.offer("lookup", {}, task_id=TASK), here)
         await until(lambda: said)
 
-    def program() -> list[str]:
+    def end_by_hand() -> list[str]:
         # The steps of `asyncio.run()`, but for the one that cancels every task.
         loop = asyncio.new_event_loop()
         loop.run_until_complete(serve())
@@ -67,22 +70,22 @@ async def test_a_function_that_still_runs_ends_with_an_event_loop_that_the_progr
         loop.close()
         return list(said)
 
-    assert await asyncio.to_thread(program) == ["started", "ended"]
-    # Python names the tasks that this program left: here, and not in the log of a later test.
+    assert await asyncio.to_thread(end_by_hand) == ["started", "ended"]
+    # Python names the tasks that stayed in that loop: here, and not in the log of a later test.
     gc.collect()
 
 
 def in_a_loop_closed_by_hand(work: Coroutine[object, object, str]) -> str:
-    """What an old program does: `asyncio.run()` would call `shutdown_asyncgens()`."""
+    """What old code does: `asyncio.run()` would call `shutdown_asyncgens()`."""
     loop = asyncio.new_event_loop()
     text = loop.run_until_complete(work)
     loop.close()
     return text
 
 
-# What the program left behind in that loop.
+# What stayed in that loop.
 @pytest.mark.filterwarnings("ignore:coroutine method 'aclose' of .* was never awaited:RuntimeWarning")
-async def test_a_client_closes_although_a_program_closed_an_event_loop_by_hand(platform: Platform) -> None:
+async def test_a_client_closes_although_an_event_loop_was_closed_by_hand(platform: Platform) -> None:
     LiveTask(platform, TASK).complete("Hello.")
     sdk = sdk_on(platform)
     assert await asyncio.to_thread(in_a_loop_closed_by_hand, sdk.open_task(TASK).result()) == "Hello."
@@ -124,7 +127,6 @@ async def test_close_ends_the_work_for_the_functions_in_the_other_event_loops_to
 ) -> None:
     live = LiveTask(platform, TASK)
     platform.on("http-bridge", "POST", TASKS, lambda _: Reply(202))
-    platform.on("http-bridge", "POST", "/v1/hpke/agent/registration", lambda _: Reply(202))
     sdk = sdk_on(platform)
     sdk.tool(name="lookup", description="Look.", timeout=timedelta(seconds=5))(lambda: 3)
 
@@ -134,15 +136,49 @@ async def test_close_ends_the_work_for_the_functions_in_the_other_event_loops_to
     # One that never ends must not hold the end of the tests.
     elsewhere = threading.Thread(target=lambda: asyncio.run(work()), daemon=True)
     elsewhere.start()
-    await until(lambda: live.readers == 2)
+    await until(lambda: live.readers == 1)
     await sdk.close()
     await until(lambda: not elsewhere.is_alive())
     assert not caplog.records
 
 
+async def test_close_lets_a_function_answer_although_another_event_loop_asked_for_the_same_task(
+    platform: Platform,
+) -> None:
+    live = LiveTask(platform, TASK)
+    platform.on("http-bridge", "POST", TASKS, lambda _: Reply(202))
+    sdk = sdk_on(platform)
+    runs, release = threading.Event(), threading.Event()
+
+    @sdk.tool(description="Look.", timeout=timedelta(minutes=1))
+    async def lookup() -> str:
+        runs.set()
+        await until(release.is_set)
+        return "3 units"
+
+    async def work() -> None:
+        await settled((await sdk.ask("Work.", task_id=TASK)).result())
+
+    def ask_elsewhere() -> None:
+        threading.Thread(target=lambda: asyncio.run(work()), daemon=True).start()
+
+    ask_elsewhere()
+    await until(lambda: live.readers == 1)
+    run = await platform.tool_calls.offer("lookup", {}, task_id=TASK)
+    await until(runs.is_set)
+    ask_elsewhere()
+    await until(lambda: live.readers == 2)
+    closing = asyncio.create_task(sdk.close())
+    await until(lambda: platform.tool_calls.said(ToolHostUnregister))
+    release.set()
+    await closing
+    assert run.results == [UNITS]
+    await until(lambda: platform.connections() == 0)
+
+
 async def test_a_client_made_at_the_top_of_a_file_works_after_a_fork(platform: Platform) -> None:
     LiveTask(platform, TASK).complete("Hello.")
-    program = dedent(
+    script = dedent(
         """
         import asyncio, os, sys
         from dualeai import create_sdk
@@ -159,15 +195,15 @@ async def test_a_client_made_at_the_top_of_a_file_works_after_a_fork(platform: P
             sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
         """
     )
-    command = [sys.executable, "-W", "error", "-c", program, platform.endpoint, platform.token]
+    command = [sys.executable, "-W", "error", "-c", script, platform.endpoint, platform.token]
     ended = await asyncio.to_thread(subprocess.run, command, capture_output=True, text=True, timeout=20, check=False)
     assert (ended.stdout, ended.stderr, ended.returncode) == ("Hello.\n" * 3, "", 0)
 
 
-async def test_a_task_that_is_accepted_while_the_client_closes_starts_no_function(platform: Platform) -> None:
-    first, second = LiveTask(platform, TASK), LiveTask(platform, "order-1043")
-    accepts, release = asyncio.Event(), asyncio.Event()
-    ran: list[str] = []
+async def test_a_task_that_is_accepted_while_the_client_closes_is_neither_served_nor_read(platform: Platform) -> None:
+    for task_id in (TASK, "order-1043"):
+        LiveTask(platform, task_id)
+    accepts, runs, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def take(request: Received) -> Reply:
         if isinstance(request.body, dict) and request.body["task_id"] == "order-1043":
@@ -175,42 +211,33 @@ async def test_a_task_that_is_accepted_while_the_client_closes_starts_no_functio
         return Reply(202)
 
     platform.on("http-bridge", "POST", TASKS, take)
-    platform.on("http-bridge", "POST", "/v1/hpke/agent/registration", lambda _: Reply(202))
     sdk = sdk_on(platform)
 
     @sdk.tool(description="Look.", timeout=timedelta(minutes=1))
-    async def lookup(sku: str) -> None:
-        ran.append(sku)
+    async def lookup() -> None:
+        runs.set()
         await release.wait()
 
     await sdk.ask("Work.", task_id=TASK)
-    first.call("lookup", {"sku": "a"})
-    await until(lambda: ran)
+    await platform.tool_calls.offer("lookup", {}, task_id=TASK)
+    await runs.wait()
     asking = asyncio.create_task(sdk.ask("Work.", task_id="order-1043"))
     await until(lambda: len(platform.bodies(TASKS)) == 2)
     closing = asyncio.create_task(sdk.close())
-    await until(lambda: first.readers == 0)
-    second.call("lookup", {"sku": "b"})
+    await until(lambda: platform.tool_calls.said(ToolHostUnregister))
     accepts.set()
     await asking
     release.set()
     await closing
-    assert ran == ["a"]
+    # The second one leaves at once, and does not come back. The first one leaves after its call.
+    assert [one.registration for one in platform.tool_calls.said(ToolHostUnregister)] == [2, 1]
+    assert platform.tool_calls.kinds.count("register") == 1
     assert not [one for one in platform.received if one.method == "GET" and one.path.endswith("order-1043")]
 
 
 async def test_close_first_lets_the_functions_answer_then_ends_the_readings(platform: Platform) -> None:
-    received: list[str] = []
     live = LiveTask(platform, TASK)
-
-    def take(request: object) -> Reply:
-        body = platform.received[-1].body
-        assert isinstance(body, dict)
-        received.append(str(body["type"]))
-        return Reply(202)
-
-    platform.on("http-bridge", "POST", TASKS, take)
-    platform.on("http-bridge", "POST", "/v1/hpke/agent/registration", lambda _: Reply(202))
+    platform.on("http-bridge", "POST", TASKS, lambda _: Reply(202))
     sdk = sdk_on(platform)
     release, runs = asyncio.Event(), asyncio.Event()
 
@@ -222,18 +249,17 @@ async def test_close_first_lets_the_functions_answer_then_ends_the_readings(plat
 
     task = await sdk.ask("Work.", task_id=TASK)
     reading = asyncio.create_task(settled(task.result()))
-    await until(lambda: live.readers == 2)
-    live.call("lookup", {})
+    await until(lambda: live.readers == 1)
+    run = await platform.tool_calls.offer("lookup", {}, task_id=TASK)
     await runs.wait()
     closing = asyncio.create_task(sdk.close())
-    # The reading of the functions ends first, and the one of the program goes on while a function runs.
-    await until(lambda: live.readers == 1)
+    await asyncio.sleep(0)
     with pytest.raises(DualeAIConnectionError, match="closed"):
         await sdk.ask("More.")
     assert not reading.done()
     release.set()
     await closing
-    assert received == ["create", "tool_results"]
+    assert run.results == [UNITS]
     assert isinstance(await reading, DualeAIConnectionError)
     await until(lambda: platform.connections() == 0)
 
