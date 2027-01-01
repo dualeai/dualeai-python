@@ -49,11 +49,14 @@ def waits(arrived: Sequence[float]) -> list[timedelta]:
 
 def test_the_limits_are_those_that_the_documentation_gives() -> None:
     # https://duale.ai/en/docs/sdk/limits: "5 failures in a row, 1 to 10 seconds apart", "10 seconds when it says
-    # nothing", and 20 seconds to close. Outside, each of them takes that long to see.
+    # nothing", 30 seconds to start serving, 20 seconds to close, then 3 at most. Outside, each of them takes that long
+    # to see.
     assert TIMING.attempts == 5
     assert (TIMING.first_wait, TIMING.last_wait) == (timedelta(seconds=1), timedelta(seconds=10))
     assert TIMING.crowded_wait == timedelta(seconds=10)
+    assert TIMING.host.accept == timedelta(seconds=30)
     assert TIMING.close == timedelta(seconds=20)
+    assert TIMING.host.receipts <= timedelta(seconds=3)
 
 
 async def test_a_call_gives_up_after_its_last_try(platform: Platform) -> None:
@@ -186,6 +189,15 @@ async def test_the_reading_ends_with_the_task_even_when_the_stream_stays_open(
     readings(platform, open_after(OPENING, SIGN_OF_LIFE, completed(9)))
     assert await sdk.open_task(TASK).result() == "done"
     await until(lambda: platform.open_streams == 0)
+
+
+async def test_a_result_that_came_is_not_lost_when_the_sdk_closes(platform: Platform) -> None:
+    readings(platform, open_after(OPENING + delta(7, sequence=0) + completed(9)))
+    async with sdk_on(platform) as sdk:
+        texts = sdk.open_task(TASK).stream_text()
+        # The result comes with this piece, and the end of its stream never does.
+        assert await anext(texts) == "a"
+    assert [text async for text in texts] == ["done"]
 
 
 async def test_the_events_go_on_after_the_last_one_that_came_however_the_connection_is_lost(

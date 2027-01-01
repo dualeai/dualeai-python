@@ -4,7 +4,7 @@ import asyncio
 import contextvars
 from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Final
 
@@ -12,10 +12,52 @@ from typing_extensions import TypeVar
 
 from dualeai._failures import closed_error, silent
 from dualeai.events.transport import Transport
-from dualeai.exceptions import DualeAIError
-from dualeai.tool_context import ToolContext
 
 T = TypeVar("T")
+
+
+@dataclass(frozen=True, kw_only=True)
+class HostTiming:
+    """The waits of an SDK Tool Host. After 10 seconds without a sign of life, Duale AI gives its calls to another."""
+
+    busy: timedelta
+    """Between two heartbeats of a host with a call, which it has from its confirmation to its receipt, or with a
+    registration that Duale AI has not accepted yet."""
+    idle: timedelta
+    """The same, for any other host."""
+    dead: timedelta
+    """When nothing comes from Duale AI for this long after a heartbeat, another connection takes the place of this
+    one."""
+    dead_large: timedelta
+    """The same, while long messages leave or have no answer yet: on a slow line, they hold the heartbeat back."""
+    mute: timedelta
+    """When the event loop of a `serve_tools()` does not answer for this long, its host is offered no new call, except
+    those of an `ask()`. A function that ends this soon after its time limit was cancelled in time."""
+    open: timedelta
+    """For each step that opens a connection."""
+    open_late: timedelta
+    """For the WebSocket, from the third try on."""
+    tries: tuple[timedelta, ...]
+    """From the start of a try that failed, or from the end of a connection that Duale AI closed with a problem or that
+    was cut before any answer, to the next one: by the number of failures in a row, the last for all that follow."""
+    spread: timedelta
+    """The random part of this wait, from the third failure on. It spreads the hosts that failed together."""
+    accept: timedelta
+    """For Duale AI to accept a registration. Otherwise, `ask()` or `serve_tools()` raises: a wrong release then fails
+    at its start, and the hosts that work stay."""
+    back_busy: tuple[timedelta, timedelta]
+    """Before a new connection in place of one that was cut, at random between the two, which spreads the hosts. For one
+    with a call, or with a registration that Duale AI has not accepted yet."""
+    back_idle: tuple[timedelta, timedelta]
+    """The same, for any other host."""
+    stop: timedelta
+    """For the functions that still run after a signal, or once Duale AI refuses their host. Docker ends a process 10
+    seconds after its signal."""
+    linger: timedelta
+    """How long the connection stays once no function is offered any more: the next `ask()` does not wait for another
+    one. Its heartbeats keep it in use for the network, and find a dead one."""
+    receipts: timedelta
+    """For the receipts of the last results."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -38,16 +80,11 @@ class Timing:
     """The longest wait between two reads of a document that is not ready. The first waits are shorter."""
     step: timedelta
     """Between two messages to a page. Each holds the whole text: one for each piece of it would weigh far more."""
-    offer: timedelta
-    """Duale AI forgets the Tools 240 seconds after the last offer. They are offered again once this has passed, which
-    leaves time for another try."""
     close: timedelta
     """For the functions that still run when `close()` is called. Kubernetes ends a process after 30 seconds."""
-    last_answer: timedelta
-    """For an answer that starts to travel at the time limit, and for those that `close()` gives in place of a
-    function."""
     held: timedelta
     """An `async def` function that runs this long without an `await` holds the whole event loop: a warning names it."""
+    host: HostTiming
 
 
 TIMING: Final = Timing(
@@ -59,10 +96,25 @@ TIMING: Final = Timing(
     crowded_wait=timedelta(seconds=10),
     document_poll=timedelta(seconds=5),
     step=timedelta(milliseconds=100),
-    offer=timedelta(seconds=100),
     close=timedelta(seconds=20),
-    last_answer=timedelta(seconds=5),
     held=timedelta(seconds=1),
+    host=HostTiming(
+        busy=timedelta(seconds=3),
+        idle=timedelta(seconds=20),
+        dead=timedelta(seconds=2),
+        dead_large=timedelta(seconds=5),
+        mute=timedelta(seconds=1),
+        open=timedelta(seconds=3),
+        open_late=timedelta(seconds=5),
+        tries=tuple(timedelta(seconds=wait) for wait in (1, 1, 2, 4, 7)),
+        spread=timedelta(seconds=1),
+        accept=timedelta(seconds=30),
+        back_busy=(timedelta(0), timedelta(seconds=2)),
+        back_idle=(timedelta(seconds=5), timedelta(seconds=15)),
+        stop=timedelta(seconds=8),
+        linger=timedelta(minutes=2),
+        receipts=timedelta(seconds=3),
+    ),
 )
 
 
@@ -76,48 +128,42 @@ of one call."""
 
 
 class Limit:
-    """The end of one wait. `close()` brings it forward."""
+    """The end of one wait. `close()` or a signal brings it forward."""
 
-    def __init__(self, context: "Context", timeout: asyncio.Timeout) -> None:
+    def __init__(self, timeout: asyncio.Timeout) -> None:
         self.delay = timedelta(0)
-        self._context = context
+        self.is_given_up = False
+        """The client ends it, and not the time."""
         self._timeout = timeout
 
     def within(self, delay: timedelta) -> None:
         """End the wait when this is not called again within `delay`."""
-        # After `close()`, the end is already set to now.
-        if not self._context.closed:
+        # Its end is otherwise set to now already.
+        if not self.is_given_up:
             self.delay = delay
             self._timeout.reschedule(asyncio.get_running_loop().time() + delay.total_seconds())
 
-
-@dataclass
-class Serving:
-    """The declared functions, as they serve Tasks in one event loop."""
-
-    stopped: asyncio.Future[None]
-    """Done when the SDK closes and the functions had their time."""
-    readers: set[asyncio.Task[None]] = field(default_factory=set)
-    """One for each Task."""
-    calls: dict[asyncio.Task[None], ToolContext] = field(default_factory=dict)
-    """Each runs a function, then sends its answer."""
-    offering: asyncio.Task[DualeAIError | None] | None = None
-    repeating: asyncio.Task[None] | None = None
-    """One for all the Tasks: it repeats the offer while one of them runs."""
+    def give_up(self) -> None:
+        """End the wait now."""
+        self.is_given_up = True
+        if not self._timeout.expired():
+            self._timeout.reschedule(asyncio.get_running_loop().time())
 
 
 class Context:
     """What every part of one SDK shares in one event loop: its connections, its background work and its waits."""
 
-    def __init__(self, transport: Transport, timing: Timing) -> None:
+    def __init__(self, client: "Contexts", transport: Transport, timing: Timing) -> None:
+        self.client = client
+        """Tells whether the client is closed. Also held for this: Python ends the work of a client that nobody holds,
+        and Duale AI can still call the functions that it offered to a Task."""
         self.transport = transport
         self.timing = timing
         self.closed = False
         self.loop = asyncio.get_running_loop()
         self.part_turns = asyncio.Semaphore(_PARTS_AT_ONCE)
         """For the parts of files, whichever call they belong to."""
-        self.serving = Serving(self.loop.create_future())
-        self._waits: dict[asyncio.Timeout, asyncio.Future[None]] = {}
+        self._waits: dict[Limit, asyncio.Future[None]] = {}
         """Each wait, with what is done once its call has left it."""
         self._tasks: set[asyncio.Task[object]] = set()
 
@@ -137,24 +183,24 @@ class Context:
 
     @asynccontextmanager
     async def wait(self) -> AsyncGenerator[Limit, None]:
-        """End what waits inside when `close()` is called, or as its `Limit` says, with an error of the SDK."""
+        """End what waits inside at `close()` or a signal, or as its `Limit` says, with an error of the SDK."""
         if self.closed:
             raise closed_error(None)
         timeout = asyncio.timeout(None)
-        limit = Limit(self, timeout)
+        limit = Limit(timeout)
         try:
             async with timeout:
-                self._waits[timeout] = self.loop.create_future()
+                self._waits[limit] = self.loop.create_future()
                 try:
                     yield limit
                 finally:
-                    self._waits.pop(timeout).set_result(None)
+                    self._waits.pop(limit).set_result(None)
         except TimeoutError:
             if not timeout.expired():
                 raise
         else:
             return
-        raise closed_error(None) if self.closed else silent(limit.delay)
+        raise closed_error(None) if limit.is_given_up else silent(limit.delay)
 
     async def pause(self, delay: timedelta) -> None:
         """Wait between two requests."""
@@ -169,12 +215,15 @@ class Context:
             raise closed_error(task_id)
         return work.result()
 
+    def interrupt(self) -> None:
+        """End every call that waits now, as `close()` does. The next ones work."""
+        for limit in self._waits:
+            limit.give_up()
+
     def end_waits(self) -> None:
         """End every call that still waits, and refuse the next ones."""
         self.closed = True
-        for timeout in self._waits:
-            if not timeout.expired():
-                timeout.reschedule(self.loop.time())
+        self.interrupt()
 
     async def close(self) -> None:
         """End the waits, then the background work, then the connections."""
@@ -211,16 +260,11 @@ class Contexts:
             raise closed_error(task_id)
         loop = asyncio.get_running_loop()
         if loop not in self._open:
-            context = Context(self._connect(), self.timing)
+            context = Context(self, self._connect(), self.timing)
             end = self._until_loop_ends(loop, context)
             self._open[loop] = (context, end)
             await anext(end)
         return self._open[loop][0]
-
-    def here(self) -> Context | None:
-        """Give the context of the running loop, if a call made one."""
-        context, _ = self._open.get(asyncio.get_running_loop(), (None, None))
-        return context
 
     async def _until_loop_ends(self, loop: asyncio.AbstractEventLoop, context: Context) -> AsyncGenerator[None, None]:
         """Close a context that nobody closed: `asyncio.run()` ends every open generator before its loop."""

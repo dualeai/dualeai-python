@@ -21,13 +21,12 @@ from dualeai import (
     FileData,
     RoutingPolicy,
 )
-from dualeai.sdk import connected_sdk
+from dualeai.models.bridge import ToolHostHello, ToolHostRegister
 from tests.support.libraries import Libraries
-from tests.support.live_task import TASKS, LiveTask, status_path
+from tests.support.live_task import TASKS, LiveTask, status_path, until
 from tests.support.platform import CUT, EXCHANGE, Platform, Received, Reply, Service, problem, refused
-from tests.support.shared import OPENING, QUICK, completed, event, sdk_on
+from tests.support.shared import OPENING, QUICK, completed, sdk_on
 
-REGISTRATION = "/v1/hpke/agent/registration"
 TENANT = "/v1/hpke/tenants/acme-tenant"
 
 
@@ -105,17 +104,14 @@ async def test_a_request_without_options_leaves_every_choice_to_duale_ai(platfor
 async def test_without_a_deadline_a_task_has_30_minutes_from_when_it_leaves(
     platform: Platform, sdk: DualeAISDK
 ) -> None:
-    offered = datetime.max.replace(tzinfo=UTC)
-
-    async def slow_offer(_: Received) -> Reply:
-        nonlocal offered
-        await asyncio.sleep(0.1)
-        offered = datetime.now(UTC)
-        return Reply(202)
-
-    platform.on("http-bridge", "POST", REGISTRATION, slow_offer)
+    platform.tool_calls.lost["registered"] = 1
     declare(sdk)
-    await sdk.ask("How many units?")
+    asked = asyncio.create_task(sdk.ask("How many units?"))
+    await until(lambda: platform.tool_calls.registered)
+    # It waits for the answer about its functions.
+    offered = datetime.now(UTC)
+    platform.tool_calls.cut()
+    await asked
     deadline = datetime.fromisoformat(str(handed_over(platform)[0]["deadline"]))
     assert offered + timedelta(minutes=30) <= deadline <= datetime.now(UTC) + timedelta(minutes=30)
 
@@ -154,14 +150,17 @@ async def test_the_files_come_first_then_the_functions_then_the_task_which_names
 
     platform.on("libraries", "POST", TENANT, library)
     platform.on("libraries", "GET", f"{TENANT}/{library_id}/documents", documents)
-    platform.on("http-bridge", "POST", REGISTRATION, lambda _: Reply(202))
+    platform.tool_calls.lost["registered"] = 1
     declare(sdk)
 
     file = FileData(data=data, filename="stock.txt", description="Counted today")
-    await sdk.ask("How many units?", files=[file], task_id="order-1042")
-    paths = [one.path for one in platform.received]
-    files = [index for index, one in enumerate(platform.received) if one.service == "libraries"]
-    assert max(files) < paths.index(REGISTRATION) < paths.index(TASKS)
+    asked = asyncio.create_task(sdk.ask("How many units?", files=[file], task_id="order-1042"))
+    await until(lambda: platform.tool_calls.registered)
+    # Every reading of the document came before its functions, and the Task waits for them.
+    assert next(states, None) is None
+    assert {one.service for one in platform.received} == {"libraries"}
+    platform.tool_calls.cut()
+    await asked
     assert platform.bodies(TENANT) == [{"path": "agent/stock-desk/task/order-1042"}]
     assert handed_over(platform)[0]["attachments"] == [
         {"key": document_id, "filename": "stock.txt", "description": "Counted today"}
@@ -269,13 +268,10 @@ async def test_a_refusal_says_why_and_for_which_task_and_is_not_tried_again(
 
 async def test_two_clients_with_one_token_each_work_for_their_own_agent(platform: Platform) -> None:
     libraries = Libraries(platform)
-    platform.on("http-bridge", "POST", REGISTRATION, lambda _: Reply(202))
     platform.on("http-bridge", "POST", re.compile("/tasks$"), lambda _: Reply(202))
 
     async def work(agent_id: str) -> None:
-        async with connected_sdk(
-            token=platform.token, agent_id=agent_id, endpoint=platform.endpoint, trusted_roots_file=..., timing=QUICK
-        ) as sdk:
+        async with sdk_on(platform, agent_id=agent_id) as sdk:
             declare(sdk)
             await sdk.ask("Read it.", task_id=f"task-of-{agent_id}", files=[FileData(agent_id.encode(), "order.txt")])
 
@@ -289,7 +285,8 @@ async def test_two_clients_with_one_token_each_work_for_their_own_agent(platform
         ("/v1/hpke/tenants/acme-tenant/agents/contract-review/tasks", "task-of-contract-review"),
         ("/v1/hpke/tenants/acme-tenant/agents/invoice-review/tasks", "task-of-invoice-review"),
     ]
-    offers = [one["agent_id"] for one in platform.bodies(REGISTRATION) if isinstance(one, dict)]
+    messages = [*platform.tool_calls.said(ToolHostHello), *platform.tool_calls.said(ToolHostRegister)]
+    offers = [str(one.agent_id) for message in messages for one in message.registrations if one.tools]
     assert sorted(offers) == ["contract-review", "invoice-review"]
     assert sorted(libraries.paths) == [
         "agent/contract-review/task/task-of-contract-review",
@@ -303,11 +300,6 @@ async def ask_with_a_file(sdk: DualeAISDK) -> object:
     return await sdk.ask("Read it.", task_id="order-1042", files=[FileData(b"Four desks.", "order.txt")])
 
 
-async def ask_with_a_function(sdk: DualeAISDK) -> object:
-    declare(sdk)
-    return await sdk.ask("Read it.", task_id="order-1042")
-
-
 FORBIDDEN = Reply(403, problem(403, "AUTHORIZATION_FAILED", "The caller lacks permission for this request."))
 
 
@@ -315,13 +307,12 @@ FORBIDDEN = Reply(403, problem(403, "AUTHORIZATION_FAILED", "The caller lacks pe
     ("service", "method", "path", "work"),
     [
         ("libraries", "POST", TENANT, ask_with_a_file),
-        ("http-bridge", "POST", REGISTRATION, ask_with_a_function),
         ("http-bridge", "POST", TASKS, lambda sdk: sdk.ask("Read it.", task_id="order-1042")),
         ("http-bridge", "GET", f"{TASKS}/order-1042", lambda sdk: sdk.open_task("order-1042").result()),
         ("analytics", "GET", status_path("order-1042"), lambda sdk: sdk.open_task("order-1042").status()),
         ("http-bridge", "POST", f"{TASKS}/order-1042/stop", lambda sdk: sdk.open_task("order-1042").stop("Wrong list")),
     ],
-    ids=["the folder of its files", "its functions", "the Task", "its events", "its status", "its stop"],
+    ids=["the folder of its files", "the Task", "its events", "its status", "its stop"],
 )
 async def test_when_the_agent_is_refused_the_error_names_the_setting(
     platform: Platform,
@@ -367,10 +358,7 @@ async def test_when_the_functions_cannot_be_offered_each_call_raises_for_its_own
         assert wrong.value.task_id == "order-1042"
         platform.intercept(lambda _: None)
 
-        platform.on(
-            "http-bridge", "POST", REGISTRATION, lambda _: Reply(503, problem(503, "SERVICE_UNAVAILABLE", "Try again."))
-        )
-        # Both wait for the same offer.
+        platform.tool_calls.refusals["stock-desk"] = problem(503, "SERVICE_UNAVAILABLE", "Try again.")
         first, second = await asyncio.gather(
             sdk.ask("One.", task_id="order-1042"), sdk.ask("Two."), return_exceptions=True
         )
@@ -378,9 +366,8 @@ async def test_when_the_functions_cannot_be_offered_each_call_raises_for_its_own
         assert isinstance(second, DualeAIConnectionError)
         assert first.task_id == "order-1042"
         assert second.task_id not in (None, first.task_id)
-        assert len(platform.bodies(REGISTRATION)) == 1
 
-        platform.on("http-bridge", "POST", REGISTRATION, lambda _: Reply(202))
+        platform.tool_calls.refusals.clear()
         await sdk.ask("Two.", task_id=second.task_id)
         assert [one["task_id"] for one in handed_over(platform)] == [second.task_id]
 
@@ -509,27 +496,11 @@ async def test_next_continues_the_task_with_the_same_form_of_result_unless_it_gi
     assert await second.result() == Decision(supplier="Acme", day=date(2026, 12, 28))
 
 
-async def test_a_task_that_open_task_opens_calls_no_function(platform: Platform, sdk: DualeAISDK) -> None:
-    calls = 0
-
-    @sdk.tool(description="Units in stock.", timeout=timedelta(seconds=1))
-    async def read_stock(sku: str) -> int:
-        nonlocal calls
-        calls += 1
-        return calls
-
-    use: dict[str, object] = {
-        "type": "tool.use",
-        "timestamp": "2026-12-28T00:00:00Z",
-        "tool_call_id": "call-a",
-        "name": "read_stock",
-        "input": {"sku": "sku-1"},
-        "deadline_at": (datetime.now(UTC) + timedelta(minutes=1)).isoformat(),
-    }
-    platform.on("http-bridge", "GET", f"{TASKS}/order-1042", lambda _: [OPENING, event(1, use), completed(2, "ok")])
+async def test_a_task_that_open_task_opens_is_offered_no_function(platform: Platform, sdk: DualeAISDK) -> None:
+    declare(sdk)
+    platform.on("http-bridge", "GET", f"{TASKS}/order-1042", lambda _: [OPENING, completed(1, "ok")])
     assert await sdk.open_task("order-1042").result() == "ok"
-    await sdk.close()  # It waits for the calls that run.
-    assert calls == 0
+    assert platform.tool_calls.opened == 0
     assert [(one.method, one.path) for one in platform.received] == [("GET", f"{TASKS}/order-1042")]
 
 

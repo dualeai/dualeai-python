@@ -1,14 +1,16 @@
 """A client whose Agent is a function of your test.
 
-Only the network is replaced: the options, your functions and their checks, the live text, the check of the result and
-the errors are the real ones.
+Only the network and the host of the functions are replaced: the options, your functions and their checks, the live
+text, the check of the result and the errors are the real ones.
 """
 
 import asyncio
+import contextvars
 import errno
 import inspect
 import json
 import os
+import secrets
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from concurrent.futures import Future
 from contextlib import aclosing, asynccontextmanager
@@ -24,13 +26,12 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter
 from pydantic_core import from_json, to_jsonable_python
 
-from dualeai._failures import connection_lost, known_code, unreachable
+from dualeai._failures import closed_error, connection_lost, known_code, unreachable
 from dualeai._wire import checked_request
-from dualeai.context import TIMING, Contexts
+from dualeai.context import TIMING, Context, Contexts
 from dualeai.events.client import TaskEnd, TaskStep
 from dualeai.events.transport import Method, OutgoingRequest, Service, StorageAnswer, Target
 from dualeai.models.bridge import (
-    AgentRegistrationMessage,
     BridgeContentDeltaResponse,
     BridgeTaskCompletedResponse,
     BridgeTaskContinueRequest,
@@ -38,9 +39,8 @@ from dualeai.models.bridge import (
     BridgeTaskErrorResponse,
     BridgeTaskResult,
     BridgeTaskStoppedResponse,
-    BridgeToolResultsRequest,
-    BridgeToolResultSuccess,
-    BridgeToolUseResponse,
+    ToolRunError,
+    ToolRunSuccess,
 )
 from dualeai.models.library import (
     LibraryCreateRequest,
@@ -69,12 +69,22 @@ from dualeai.models.task_llm_cost import (
 )
 from dualeai.models.task_outcome import TaskOutcome, TaskStatus
 from dualeai.models.task_stop import TaskStopAccepted, TaskStopRequest
+from dualeai.response import checked_task_id
 from dualeai.sdk import DualeAISDK
+from dualeai.tool_context import TaskParticipant, ToolContext
+from dualeai.tools.calls import end_of
+from dualeai.tools.errors import another_host_asked
+from dualeai.tools.host import DeclaredTools
+from dualeai.tools.lines import CallLines
+from dualeai.tools.run import Outcome, Running
 from dualeai.types import ErrorCode
 
-__all__ = ["MockFile", "MockTask", "create_mock_sdk"]
+__all__ = ["MockFile", "MockSDK", "MockTask", "create_mock_sdk"]
 
+_ENDPOINT: Final = "https://mock.invalid"
 _TARGET: Final = Target(tenant_id="mock-tenant", agent_id="mock-agent")
+_STARTED_BY: Final = TaskParticipant(id="service_account:mock-account")
+"""Who starts the Tasks of a mock, unless the test says who."""
 _SHORT: Final = replace(
     TIMING,
     # The mock sends no sign of life: a silent Task stays silent.
@@ -100,9 +110,7 @@ _STATUSES: Final = {
 """The status of a Task after each event that ends it."""
 
 _NewTask: TypeAlias = BridgeTaskCreateRequest | BridgeTaskContinueRequest
-_REQUEST: Final = TypeAdapter[_NewTask | BridgeToolResultsRequest](
-    Annotated[_NewTask | BridgeToolResultsRequest, Field(discriminator="type")]
-)
+_REQUEST: Final = TypeAdapter[_NewTask](Annotated[_NewTask, Field(discriminator="type")])
 _ToolOutput: TypeAlias = str | dict[str, JsonValue]
 
 
@@ -131,12 +139,8 @@ class MockTask:
     _tasks: "_Tasks" = field(repr=False, compare=False)
 
     async def call_tool(self, name: str, inputs: Mapping[str, object]) -> str | dict[str, JsonValue]:
-        """Call a function that is declared on this client, as the model does, and give what the model would read.
-
-        A value that is not text or an object comes as `{"result": …}`. The inputs are checked first. When the function
-        fails, this raises a `RuntimeError` whose text is what the model would read: the log has the whole error.
-        """
-        return await self._tasks.call(self._held, name, inputs)
+        """Call a function that is declared on this client, as `call_tool()` of the client does."""
+        return await self._tasks.call(self._held, self.task_id, name, inputs)
 
     def write(self, text: str) -> None:
         """Add live text, for `stream_text()`. Does nothing unless the request says `streaming=True`."""
@@ -172,11 +176,55 @@ class MockTask:
         self._tasks.disconnect()
 
 
-def create_mock_sdk(agent: Callable[[MockTask], object]) -> DualeAISDK:
+class MockSDK(DualeAISDK):
+    """What `create_mock_sdk()` gives."""
+
+    def __init__(self, contexts: Contexts, host: "_MockHost") -> None:
+        super().__init__(contexts, host)
+        self._host = host
+
+    @property
+    def tools(self) -> tuple[dict[str, JsonValue], ...]:
+        """What Duale AI gets of each declared function: `name`, `description` and `parameters`.
+
+        A test that compares it shows each change of what the model reads. Only the name differs there: Duale AI makes
+        another one from it.
+        """
+        return tuple(
+            tool.published.tool.model_dump(mode="json", by_alias=True) for tool in self._host.declared.all.values()
+        )
+
+    async def call_tool(
+        self,
+        name: str,
+        inputs: Mapping[str, object],
+        *,
+        task_id: str | None = None,
+        started_by: TaskParticipant = _STARTED_BY,
+    ) -> str | dict[str, JsonValue]:
+        """Run a declared function with its checks and its time limit, as for an Agent. Give what the model would read.
+
+        A value that is not text or an object comes as `{"result": …}`. When the function fails, this raises a
+        `RuntimeError` whose text is what the model would read, from the error of the function. After the time limit,
+        its text begins with `TimeoutError`, and Duale AI has its own words for the model. A `TryAnotherHost` comes out
+        as it is. A name that is not declared raises a `ValueError`.
+
+        Args:
+            name: The declared name.
+            inputs: What the model sends.
+            task_id: The ID of the Task, of 10 to 128 letters, digits, "_" or "-". Default: a random one.
+            started_by: Who started the Task. Default: a service account.
+        """
+        task_id = f"mock-task-{uuid4()}" if task_id is None else checked_task_id("call_tool()", task_id)
+        return await self._host.call(name, inputs, task_id=task_id, started_by=started_by)
+
+
+def create_mock_sdk(agent: Callable[[MockTask], object] | None = None) -> MockSDK:
     """Make a client whose Agent is your function. It needs no token and no network, and reads no setting.
 
     Your functions and the check of the result really run. Not checked here, because Duale AI does it: a plain JSON
-    Schema, and permissions, such as the one on the path of a Library.
+    Schema, and permissions, such as the one on the path of a Library. `serve_tools()` gets no call here: it waits for
+    `close()`.
 
     `status()` and `llm_cost()` change at once. Test the other answers too: `None`, with an ID that no request used, and
     `"running"`, read before your function returns.
@@ -185,10 +233,13 @@ def create_mock_sdk(agent: Callable[[MockTask], object]) -> DualeAISDK:
         agent: Called once for each Task. It can be a `def` or an `async def`, and returns what the Agent answers: text,
             or a value of the type that the request gives as `result`. An error that it raises, such as the one of an
             `assert`, comes out of `result()` as it is. For a failure of Duale AI, it calls `task.fail()`, `task.stop()`
-            or `task.disconnect()`.
+            or `task.disconnect()`. Leave it out to test your functions alone, with `call_tool()`.
     """
-    tasks, libraries = _Tasks(agent), _Libraries()
-    return DualeAISDK(Contexts(lambda: _MemoryTransport(tasks, libraries), _SHORT))
+    # Each event loop gets its own at its first call, so later than this.
+    contexts = Contexts(lambda: _MemoryTransport(tasks, libraries), _SHORT)
+    host = _MockHost(contexts)
+    tasks, libraries = _Tasks(agent, host), _Libraries()
+    return MockSDK(contexts, host)
 
 
 # What Duale AI says
@@ -296,6 +347,74 @@ def _inner_schema(schema: Mapping[str, JsonValue]) -> dict[str, JsonValue] | Non
     return inner if isinstance(inner, dict) and schema.get("additionalProperties") is False else None
 
 
+# The functions
+
+
+class _MockHost:
+    """Runs the declared functions of a mock."""
+
+    def __init__(self, contexts: Contexts) -> None:
+        self.declared = DeclaredTools()
+        self._contexts = contexts
+        self._calls: set[asyncio.Task[Outcome]] = set()
+        self._closed: Future[None] = Future()
+        # Whoever stops waiting cancels no more than its own wait.
+        self._closed.set_running_or_notify_cancel()
+
+    async def join(self, context: Context, task_id: str) -> None:
+        """Offer nothing: the Agent of the mock calls the functions here."""
+
+    async def serve(self, context: Context) -> None:  # noqa: ARG002 -- the names of `ToolHost`
+        """Wait for `close()`."""
+        with self.declared.served():
+            await end_of(self._closed)
+
+    async def close(self, patience: timedelta) -> None:
+        """Let the functions that run in this event loop finish."""
+        if not self._closed.done():
+            self._closed.set_result(None)
+        here = {call for call in self._calls if call.get_loop() is asyncio.get_running_loop()}
+        if here:
+            await asyncio.wait(here, timeout=patience.total_seconds())
+
+    async def call(
+        self, name: str, inputs: Mapping[str, object], *, task_id: str, started_by: TaskParticipant
+    ) -> _ToolOutput:
+        """Run one function as for a call of Duale AI, but for its messages."""
+        tool = self.declared.all.get(name)
+        if tool is None:
+            others = f" Declared: {', '.join(self.declared.all)}." if self.declared.all else ""
+            raise ValueError(
+                f'No function "{name}" is declared on this mock: declare your functions in one function that receives '
+                f"the client.{others}"
+            )
+        sent = _written(inputs, '"inputs" has')
+        if not isinstance(sent, dict):
+            raise TypeError('"inputs" takes a dict with what the model sends, such as {"sku": "chair-01"}.')
+        context = await self._contexts.current(task_id=None)
+        call_id, variables = secrets.token_hex(32), contextvars.copy_context()
+        own = ToolContext(task_id=task_id, tool_call_id=call_id, timeout=tool.timeout, started_by=started_by)
+        running = Running(tool, sent, own, run=1, held=context.timing.held)
+        work = context.start(running.outcome(), name=f"running {name}", variables=variables)
+        self._calls.add(work)
+        work.add_done_callback(self._calls.discard)
+        try:
+            await asyncio.wait({work}, timeout=tool.timeout.total_seconds())
+        finally:
+            # Nobody waits for it any more, unless it has ended.
+            running.abort()
+        if not work.done():
+            raise RuntimeError("TimeoutError: The function gave no answer in time.")
+        outcome = work.result()
+        if isinstance(outcome.result, ToolRunSuccess):
+            return outcome.result.output
+        if isinstance(outcome.result, ToolRunError):
+            CallLines(name, started_by.id, task_id, call_id, variables).without_value(outcome)
+            raise RuntimeError(outcome.result.message) from outcome.error
+        # Only `close()` ends it otherwise.
+        raise (outcome.error and another_host_asked(outcome.error)) or closed_error(None)
+
+
 # The Tasks
 
 
@@ -341,14 +460,11 @@ class _HeldTask:
 class _Tasks:
     """The Tasks that Duale AI would hold. They outlive the event loop that asked for them."""
 
-    def __init__(self, agent: Callable[[MockTask], object]) -> None:
-        self._agent = agent
+    def __init__(self, agent: Callable[[MockTask], object] | None, host: _MockHost) -> None:
+        self.agent = agent
+        self._host = host
         self._tasks: dict[str, _HeldTask] = {}
-        self._calls: dict[str, Future[_ToolOutput]] = {}
-        """The calls that wait for an answer, by their ID. It can come from another thread, with its own event loop."""
         self._readers: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
-        self.offered: list[str] = []
-        """The names of the declared functions."""
         self.lost = False
 
     # What the SDK asks
@@ -380,7 +496,8 @@ class _Tasks:
         return held
 
     async def follow(self, task_id: str) -> AsyncGenerator[bytes, None]:
-        """Give every event of a Task, then each new one. Waits for a Task that nobody asked for, as Duale AI does."""
+        """Give every event of a Task, then each new one, to its end. Waits for a Task that nobody asked for, as Duale
+        AI does."""
         changed = asyncio.Event()
         reader = (asyncio.get_running_loop(), changed)
         self._readers.add(reader)
@@ -390,12 +507,15 @@ class _Tasks:
                 # Before the events are read: one that comes later ends the wait below.
                 changed.clear()
                 held = self._tasks.get(task_id)
+                is_over = held is not None and held.over
                 while held is not None and given < len(held.events):
                     given += 1
                     yield held.events[given - 1]
                 if self.lost:
                     raise connection_lost(None)
                 self.known(task_id)
+                if is_over:
+                    return
                 await changed.wait()
         finally:
             self._readers.discard(reader)
@@ -426,24 +546,12 @@ class _Tasks:
             self.add(held, _stopped("stop_request", reason))
         return TaskStopAccepted(task_id=task_id, accepted_at=datetime.now(UTC))
 
-    def answer(self, request: BridgeToolResultsRequest) -> None:
-        """Give the answer of a function to the call that waits for it."""
-        for result in request.tool_results:
-            call = self._calls.pop(result.tool_call_id, None)
-            # The function of the test can give up a call.
-            if call is None or call.done():
-                continue
-            if isinstance(result, BridgeToolResultSuccess):
-                call.set_result(result.output)
-            else:
-                call.set_exception(RuntimeError(result.message))
-
     # What the function of the test does
 
-    async def play(self, held: _HeldTask, request: _NewTask) -> None:
+    async def play(self, agent: Callable[[MockTask], object], held: _HeldTask, request: _NewTask) -> None:
         """Run the function of the test, and end the Task as it says."""
         try:
-            returned = self._agent(
+            returned = agent(
                 MockTask(
                     task_id=request.task_id,
                     parent_task_id=request.parent_task_id if isinstance(request, BridgeTaskContinueRequest) else None,
@@ -476,37 +584,21 @@ class _Tasks:
         except BaseException as error:  # noqa: BLE001 -- such as `pytest.fail()`, which raises no `Exception`
             self._break(held, error)
 
-    async def call(self, held: _HeldTask, name: str, inputs: Mapping[str, object]) -> _ToolOutput:
-        """Ask the SDK for a call, and wait for its answer."""
-        if name not in self.offered:
-            others = f" Declared: {', '.join(self.offered)}." if self.offered else ""
-            raise ValueError(
-                f'No function "{name}" is declared on this mock: declare your functions in one function that receives '
-                f"the client.{others}"
-            )
-        now, call_id = datetime.now(UTC), str(uuid4())
-        fields = {
-            "type": "tool.use",
-            "timestamp": now,
-            "tool_call_id": call_id,
-            "name": name,
-            "input": _written(inputs, '"inputs" has'),
-            # Far away: the SDK ends the function at the time limit of its declaration.
-            "deadline_at": now + timedelta(days=1),
-        }
-        use = checked_request(BridgeToolUseResponse, fields, {"input": "inputs"})
-        answer = self._calls[call_id] = Future()
-        self.add(held, use)
-        return await asyncio.wrap_future(answer)
+    async def call(self, held: _HeldTask, task_id: str, name: str, inputs: Mapping[str, object]) -> _ToolOutput:
+        """Run a function for a Task that has not ended."""
+        if held.over:
+            raise _TaskOver("This Task is over.")
+        return await self._host.call(name, inputs, task_id=task_id, started_by=_STARTED_BY)
 
     def add(self, held: _HeldTask, event: TaskEnd | TaskStep) -> None:
         """Give an event to every reader of the Task. After its end, this ends a function that goes on."""
         if held.over:
             raise _TaskOver("This Task is over.")
         number, data = len(held.events) + 1, event.model_dump_json()
+        held.events.append(f"id: {number}:1\nevent: {event.type}\ndata: {data}\n\n".encode())
+        # Last: a reader in another thread leaves once it sees the end.
         if isinstance(event, TaskEnd):
             held.end = event
-        held.events.append(f"id: {number}:1\nevent: {event.type}\ndata: {data}\n\n".encode())
         self._tell()
 
     def end(self, held: _HeldTask, event: TaskEnd) -> Never:
@@ -541,8 +633,8 @@ def _raise_fault(error: BaseException, trace: TracebackType | None) -> Never:
 
     reader = asyncio.current_task()
     if reader is not None:
-        # The reader that serves the functions is a task that nobody waits for: asyncio would report this error there
-        # too, long after the test.
+        # The live text is read in a task of its own. When nobody waits for this task any more, asyncio would report the
+        # error there too, long after the test.
         reader.add_done_callback(seen)
     raise error.with_traceback(trace)
 
@@ -691,13 +783,8 @@ class _MemoryTransport:
         self, service: Service, request: Callable[[Target], OutgoingRequest]
     ) -> AsyncGenerator[_Answer, None]:
         asked = request(_TARGET)
-        sent = _REQUEST.validate_json(asked.body or b"") if asked.path == _TARGET.tasks_path else None
         if self._tasks.lost:
-            loss = unreachable(os.strerror(errno.ECONNREFUSED))
-            # The connection never comes back. The answer of a function would be tried until the time limit of its call,
-            # and close() waits for it.
-            loss.retryable = not isinstance(sent, BridgeToolResultsRequest)
-            raise loss
+            raise unreachable(_ENDPOINT, os.strerror(errno.ECONNREFUSED))
         if service == "libraries":
             yield self._libraries.answer(asked)
         elif service == "analytics" and asked.method == "POST":
@@ -705,10 +792,10 @@ class _MemoryTransport:
         elif service == "analytics":
             # `…/tasks/<ID>/status`
             yield self._tasks.status(urlsplit(asked.path).path.split("/")[-2])
-        elif sent is not None:
-            await self._take(sent)
+        elif asked.path == _TARGET.tasks_path:
+            await self._take(_REQUEST.validate_json(asked.body or b""))
             yield _whole(HTTPStatus.ACCEPTED, None)
-        elif asked.path.startswith(f"{_TARGET.tasks_path}/"):
+        else:
             task_id = asked.path.removeprefix(f"{_TARGET.tasks_path}/").partition("/")[0]
             if asked.method == "GET":
                 async with aclosing(self._tasks.follow(task_id)) as events:
@@ -716,34 +803,30 @@ class _MemoryTransport:
             else:
                 stop = TaskStopRequest.model_validate_json(asked.body or b"")
                 yield _whole(HTTPStatus.ACCEPTED, self._tasks.stop(task_id, stop.reason))
-        else:
-            offer = AgentRegistrationMessage.model_validate_json(asked.body or b"")
-            self._tasks.offered = [one.tool.name for one in offer.tools]
-            yield _whole(HTTPStatus.ACCEPTED, None)
 
-    async def _take(self, request: _NewTask | BridgeToolResultsRequest) -> None:
-        """Take a new Task, or the answer of a function."""
-        if isinstance(request, BridgeToolResultsRequest):
-            self._tasks.answer(request)
-            return
+    async def _take(self, request: _NewTask) -> None:
+        """Take a new Task, and have the function of the test play it."""
+        agent = self._tasks.agent
+        if agent is None:
+            raise TypeError("This create_mock_sdk() has no Agent: give it the function that does the Tasks.")
         held = self._tasks.submit(request)
         if held is not None:
             play = asyncio.create_task(
-                self._tasks.play(held, request), name=f"dualeai: playing the Agent of Task {request.task_id}"
+                self._tasks.play(agent, held, request), name=f"dualeai: playing the Agent of Task {request.task_id}"
             )
             self._plays.add(play)
             play.add_done_callback(self._plays.discard)
             # A function that waits for nothing ends here: its Task can then be read in another asyncio.run().
             await asyncio.sleep(0)
 
+    async def prepare(self, service: Service) -> None:
+        """Do nothing: memory is always ready."""
+
     async def put(self, url: str, size: int, pieces: AsyncIterator[bytes]) -> StorageAnswer:  # noqa: ARG002 -- the names of `Transport`
         # Read as the real one does, so that a file that changes meanwhile is refused here too.
         async for _ in pieces:
             pass
         return StorageAnswer(HTTPStatus.OK, '"mock"', b"")
-
-    def now(self) -> datetime:
-        return datetime.now(UTC)
 
     async def close(self) -> None:
         """End the functions that still play an Agent: nobody can read their Tasks any more."""

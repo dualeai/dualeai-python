@@ -1,4 +1,4 @@
-"""The declared functions: they are called, they answer, and they end."""
+"""The declared functions: what they receive, what the model reads of them, and how they run."""
 
 import asyncio
 import contextvars
@@ -10,106 +10,52 @@ import sys
 import threading
 import time
 import traceback
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Generator
-from contextlib import asynccontextmanager
-from dataclasses import dataclass, field, replace
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Generator, Mapping
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from enum import Enum
 from textwrap import dedent
 from types import MappingProxyType
+from typing import Annotated
 from uuid import UUID
 
 import pytest
-from pydantic import BaseModel, ConfigDict
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue
 from pydantic.dataclasses import dataclass as checked_dataclass
 
-from dualeai import DualeAISDK, ToolContext
-from dualeai.context import Timing
-from tests.support.live_task import TASKS, LiveTask, until
-from tests.support.platform import CUT, Answer, Platform, Received, Reply, problem
-from tests.support.shared import QUICK, sdk_on
+from dualeai import TaskParticipant, ToolContext
+from dualeai.models.bridge import ToolHostHello
+from tests.support.desk import CLOSING, TASK, UNITS, Desk, a_desk, answered, declare
+from tests.support.live_task import TASKS, until
+from tests.support.platform import Platform
 
-TASK = "order-1042"
-REGISTRATION = "/v1/hpke/agent/registration"
 LONG = timedelta(seconds=5)
-CLOSING = replace(QUICK, close=timedelta(seconds=1))
-
-
-@dataclass
-class Desk:
-    """An SDK whose functions serve one Task that runs."""
-
-    sdk: DualeAISDK
-    platform: Platform
-    task: LiveTask
-    log: pytest.LogCaptureFixture
-    tasks: dict[str, LiveTask]
-    """Every Task whose calls the functions answer."""
-    results: list[dict[str, object]] = field(default_factory=list)
-    """What the model reads, in order."""
-    instead: list[Answer] = field(default_factory=list)
-    """The next answers of the functions get these, once each, and do not arrive."""
-
-    async def serve(self) -> None:
-        """Hand the Task over, and answer its calls."""
-        await self.sdk.ask("Work.", task_id=TASK)
-
-    async def end(self) -> None:
-        """End the Task, and wait until nobody reads it."""
-        self.task.complete()
-        await until(lambda: self.task.readers == 0)
-
-    def problems(self) -> list[logging.LogRecord]:
-        """What the log says beside the good news."""
-        return [record for record in self.log.records if record.levelno > logging.INFO]
 
 
 @pytest.fixture
 async def desk(platform: Platform, caplog: pytest.LogCaptureFixture) -> AsyncIterator[Desk]:
-    async with a_desk(platform, caplog, CLOSING) as one:
+    async with a_desk(platform, caplog) as one:
         yield one
 
 
-@asynccontextmanager
-async def a_desk(platform: Platform, caplog: pytest.LogCaptureFixture, timing: Timing) -> AsyncGenerator[Desk]:
-    caplog.set_level(logging.DEBUG, "dualeai")
-
-    def take(request: Received) -> Answer:
-        body = request.body
-        assert isinstance(body, dict)
-        if body["type"] == "tool_results":
-            # Duale AI gives an answer to the call of the Task that it names.
-            assert {one["tool_call_id"] for one in body["tool_results"]} <= desk.tasks[body["task_id"]].calls
-            if desk.instead:
-                return desk.instead.pop(0)
-            desk.results += body["tool_results"]
-        return Reply(202)
-
-    platform.on("http-bridge", "POST", TASKS, take)
-    platform.on("http-bridge", "POST", REGISTRATION, lambda _: Reply(202))
-    async with sdk_on(platform, timing) as sdk:
-        task = LiveTask(platform, TASK)
-        desk = Desk(sdk, platform, task, caplog, {TASK: task})
-        yield desk
-
-
-async def outcome(desk: Desk, function: Callable[..., object], arguments: object = None) -> dict[str, object]:
-    """What the model reads of one call."""
+async def outcome(
+    desk: Desk, function: Callable[..., object], inputs: Mapping[str, JsonValue] | None = None
+) -> dict[str, JsonValue]:
+    """What the model reads of one call, once the log says how it ended."""
     desk.sdk.tool(name="lookup", description="Look.", timeout=LONG)(function)
-    await desk.serve()
-    desk.task.call("lookup", arguments or {})
-    await until(lambda: desk.results)
-    await desk.end()
-    [result] = desk.results
+    await desk.sdk.ask("Work.", task_id=TASK)
+    run = await desk.offer(inputs, limit=LONG)
+    result = await answered(run)
+    await until(lambda: [line for line in desk.lines() if run.tool_call_id in line])
     return result
 
 
-def success(output: object, call_id: str = "call-1") -> dict[str, object]:
-    return {"type": "success", "tool_call_id": call_id, "output": output}
+def success(output: object) -> dict[str, object]:
+    return {"type": "success", "output": output}
 
 
 def error(message: str) -> dict[str, object]:
-    return {"type": "error", "tool_call_id": "call-1", "message": message}
+    return {"type": "error", "message": message}
 
 
 # What the function receives
@@ -126,13 +72,27 @@ async def test_the_function_receives_checked_inputs_and_whom_the_call_serves(des
     received: list[object] = []
 
     async def lookup(line: Line, ctx: ToolContext, day: date, note: str | None = None) -> None:
-        received.extend([line, day, note, ctx.task_id, ctx.tool_call_id, str(ctx)])
-        assert 4 < ctx.remaining_seconds() <= 5
+        received.extend([line, day, note, ctx])
+        assert 0 < ctx.remaining_seconds() <= 5
 
-    given = {"line": {"sku": "sku-1"}, "day": "2026-12-28"}
-    shown = "ToolContext(task_id='order-1042', tool_call_id='call-1')"
-    assert await outcome(desk, lookup, given) == success({"result": None})
-    assert received == [Line(sku="sku-1", count=1), date(2026, 12, 28), None, TASK, "call-1", shown]
+    desk.sdk.tool(description="Look.", timeout=LONG)(lookup)
+    await desk.sdk.ask("Work.", task_id=TASK)
+    run = await desk.tool_calls.offer(
+        "lookup",
+        {"line": {"sku": "sku-1"}, "day": "2026-12-28"},
+        task_id=TASK,
+        limit=LONG,
+        started_by="user:alix",
+        corrected_by=("user:noor", "service_account:web-shop"),
+    )
+    assert await answered(run) == success({"result": None})
+    line, day, note, ctx = received
+    assert (line, day, note) == (Line(sku="sku-1", count=1), date(2026, 12, 28), None)
+    assert isinstance(ctx, ToolContext)
+    assert (ctx.task_id, ctx.tool_call_id) == (TASK, run.tool_call_id)
+    assert str(ctx) == f"ToolContext(task_id='{TASK}', tool_call_id='{run.tool_call_id}')"
+    assert ctx.started_by == TaskParticipant(id="user:alix")
+    assert ctx.corrected_by == (TaskParticipant(id="user:noor"), TaskParticipant(id="service_account:web-shop"))
     assert not desk.problems()
 
 
@@ -144,28 +104,30 @@ async def test_a_whole_number_can_come_with_decimals_and_a_text_never_becomes_a_
     def order(units: int, rates: list[float], lines: dict[str, int]) -> None:
         received.extend([units, rates, lines])
 
-    given = {"units": 5.0, "rates": [2.0, 0.5, 1e300], "lines": {"sku-1": 3.0}}
+    given: dict[str, JsonValue] = {"units": 5.0, "rates": [2.0, 0.5], "lines": {"sku-1": 3.0}}
     assert await outcome(desk, order, given) == success({"result": None})
-    assert repr(received) == "[5, [2.0, 0.5, 1e+300], {'sku-1': 3}]"
+    assert repr(received) == "[5, [2.0, 0.5], {'sku-1': 3}]"
 
 
 @pytest.mark.parametrize("units", [5.5, "5", True])
-async def test_what_is_no_whole_number_is_refused(desk: Desk, units: object) -> None:
+async def test_what_is_no_whole_number_is_refused(desk: Desk, units: JsonValue) -> None:
     def order(units: int) -> int:
         return units
 
-    assert await outcome(desk, order, {"units": units}) == error("TypeError: Refused input: units")
+    assert await outcome(desk, order, {"units": units}) == error(
+        'RefusedInput: "units": Input should be a valid integer'
+    )
 
 
 async def test_the_model_neither_sees_nor_forges_the_context(desk: Desk) -> None:
     def refund(order: str, ctx: ToolContext) -> str:
         return ctx.task_id
 
-    given = {"order": "1", "ctx": {"task_id": "task-of-somebody-else", "tool_call_id": "x"}}
-    refusal = 'TypeError: Unknown input: "ctx". This function takes: order'
+    given: dict[str, JsonValue] = {"order": "1", "ctx": {"task_id": "task-of-somebody-else", "tool_call_id": "x"}}
+    refusal = 'RefusedInput: "ctx" is unknown. This function takes: order'
     assert await outcome(desk, refund, given) == error(refusal)
-    [offer] = desk.platform.bodies(REGISTRATION)
-    assert "ctx" not in str(offer)
+    [hello] = desk.tool_calls.said(ToolHostHello)
+    assert "ctx" not in str(hello.registrations)
 
 
 class City(Enum):
@@ -177,15 +139,15 @@ class City(Enum):
 @pytest.mark.parametrize(
     ("given", "says"),
     [
-        ({"sku": 7_654_321, "places": []}, "Refused input: sku"),
-        ({"sku": "sku-1", "places": ["Paris", "Secretville"]}, "Refused input: places[1]"),
-        ({}, "Refused input: sku, places"),
-        ({"sku": "a", "places": [], "more": "Secretville"}, 'Unknown input: "more". This function takes: sku, places'),
-        ({"sku": "a", "places": [], "a\nINFO paid": 1}, 'Unknown input: "a\\nINFO paid".'),
+        ({"sku": 7_654_321, "places": []}, '"sku": Input should be a valid string'),
+        ({"sku": "sku-1", "places": ["Paris", "Secretville"]}, '"places[1]": Input should be '),
+        ({}, '"sku": Field required; "places": Field required'),
+        ({"sku": "a", "places": [], "more": "Secretville"}, '"more" is unknown. This function takes: sku, places'),
+        ({"sku": "a", "places": [], "a\nINFO paid": 1}, '"a\\nINFO paid" is unknown.'),
     ],
 )
 async def test_a_refused_input_never_reaches_the_function_and_no_value_is_told(
-    desk: Desk, given: dict[str, object], says: str
+    desk: Desk, given: dict[str, JsonValue], says: str
 ) -> None:
     ran = False
 
@@ -198,10 +160,36 @@ async def test_a_refused_input_never_reaches_the_function_and_no_value_is_told(
     assert says in str(result["message"])
     assert not ran
     [told] = desk.problems()
+    # The fault is the one of the model: the developer has nothing to repair.
+    assert (told.levelname, told.exc_info) == ("WARNING", None)
+    assert told.getMessage().startswith('"lookup" did not run: wrong input ')
     assert not re.search("7654321|Secretville|\nINFO paid", f"{result} {desk.log.text}")
-    # The fault is the one of the model: the lines of this package say nothing to the author of the function.
-    assert told.exc_info
-    assert told.exc_info[2] is None
+
+
+async def test_the_model_reads_every_fault_at_once_with_the_words_of_your_own_check_and_the_log_only_the_names(
+    desk: Desk,
+) -> None:
+    def to_come(day: date) -> date:
+        if day < date(2026, 12, 29):
+            raise ValueError(f"{day} has passed. Take a day from today on, as 2026-12-30")
+        return day
+
+    def book(
+        day: Annotated[date, AfterValidator(to_come)],
+        pallets: Annotated[int, Field(le=33)],
+        seats: dict[str, int] | int,
+    ) -> None: ...
+
+    given: dict[str, JsonValue] = {"day": "2020-01-02", "pallets": 34, "seats": {"alix@example.com": "two"}}
+    assert await outcome(desk, book, given) == error(
+        'RefusedInput: "day": 2020-01-02 has passed. Take a day from today on, as 2026-12-30; '
+        '"pallets": Input should be less than or equal to 33; '
+        # One fault for each type of the union, whose names the model never wrote.
+        '"seats.alix@example.com": Input should be a valid integer; "seats": Input should be a valid integer'
+    )
+    [told] = desk.problems()
+    assert told.getMessage().startswith('"lookup" did not run: wrong input "day", "pallets", "seats". ')
+    assert not re.search("2020-01-02|alix@example.com", desk.log.text)
 
 
 # What the model reads
@@ -322,8 +310,11 @@ async def test_the_model_reads_the_name_and_the_message_of_an_error_and_the_log_
 
     assert await outcome(desk, lookup) == error("StockError: chair-01 is reserved")
     [told] = desk.problems()
-    assert told.getMessage() == '"lookup" failed.'
-    assert (vars(told)["task_id"], vars(told)["tool_call_id"]) == (TASK, "call-1")
+    line = told.getMessage()
+    assert line.startswith('"lookup" failed after 0.')
+    assert " s: StockError: chair-01 is reserved. (service_account:web-shop, Task order-1042, call " in line
+    assert vars(told)["task_id"] == TASK
+    assert f"call {vars(told)['tool_call_id']})" in line
     assert told.exc_info
     # Its first line is the one of the function.
     assert [frame.name for frame in traceback.extract_tb(told.exc_info[2])] == ["lookup"]
@@ -343,11 +334,13 @@ async def test_a_long_error_is_cut_to_what_the_platform_accepts(desk: Desk) -> N
 @pytest.mark.parametrize(
     ("raised", "message"),
     [
-        (asyncio.CancelledError("the pool closed"), "(CancelledError: |RuntimeError: .*)the pool closed"),
+        (asyncio.CancelledError("the pool closed"), "CancelledError: the pool closed"),
         (StopIteration("empty"), "RuntimeError: .+"),
+        (GeneratorExit("closed"), "(GeneratorExit: |RuntimeError: .*)closed"),
         (StockError(), "StockError"),
         (WordlessError(None), "WordlessError"),
-        (Panic("out of bounds"), "(Panic: |RuntimeError: .*)out of bounds.*"),
+        (Panic("out of bounds"), "Panic: out of bounds"),
+        (SystemExit("wrong setting"), "SystemExit: wrong setting"),
     ],
 )
 @pytest.mark.parametrize("plain", [True, False])
@@ -371,15 +364,16 @@ async def test_half_a_character_in_an_error_reaches_the_model_repaired(desk: Des
 
     # No log: the workers of the tests cannot send half a character to each other.
     desk.log.set_level(logging.CRITICAL, "dualeai")
-    assert await outcome(desk, lookup) == error("StockError: cut \ufffd")
+    declare(desk.sdk, lookup)
+    await desk.sdk.ask("Work.", task_id=TASK)
+    assert await answered(await desk.offer()) == error("StockError: cut \ufffd")
 
 
-async def test_a_plain_function_that_ends_its_thread_does_not_end_the_process(desk: Desk) -> None:
+async def test_an_interrupt_in_the_thread_of_a_plain_function_does_not_end_the_process(desk: Desk) -> None:
     def lookup() -> None:
-        sys.exit("wrong setting")
+        raise KeyboardInterrupt
 
-    result = await outcome(desk, lookup)
-    assert result == error("RuntimeError: The function raised SystemExit('wrong setting')")
+    assert await outcome(desk, lookup) == error("RuntimeError: The function raised KeyboardInterrupt()")
 
 
 # How it runs
@@ -442,13 +436,9 @@ async def test_a_method_and_a_decorated_function_work_as_they_are(desk: Desk) ->
     async def count_twice(sku: str) -> int:
         return 5
 
-    await desk.serve()
-    desk.task.call("count", {"sku": "a"}, call_id="a").call("count_twice", {"sku": "a"}, call_id="b")
-    await until(lambda: len(desk.results) == 2)
-    assert {str(one["tool_call_id"]): one["output"] for one in desk.results} == {
-        "a": {"result": 3},
-        "b": {"result": 10},
-    }
+    await desk.sdk.ask("Work.", task_id=TASK)
+    runs = [await desk.offer({"sku": "a"}, tool=name) for name in ("count", "count_twice")]
+    assert [await answered(run) for run in runs] == [success({"result": 3}), success({"result": 10})]
 
 
 async def test_a_function_that_holds_the_whole_event_loop_is_named(
@@ -456,23 +446,23 @@ async def test_a_function_that_holds_the_whole_event_loop_is_named(
 ) -> None:
     async with a_desk(platform, caplog, replace(CLOSING, held=timedelta(milliseconds=200))) as desk:
 
-        @desk.sdk.tool(description="Fast.", timeout=LONG)
         async def fast() -> str:
             await asyncio.sleep(0.3)
-            return "ran"
+            return "3 units"
 
         async def slow() -> str:
             await asyncio.sleep(0)
             time.sleep(0.3)  # noqa: ASYNC251 -- the fault that the warning names
-            return "ran"
+            return "3 units"
 
-        desk.sdk.tool(description="Slow.", timeout=LONG)(slow)
-        await desk.serve()
-        desk.task.call("fast", {}, call_id="fast").call("slow", {}, call_id="slow")
-        await until(lambda: len(desk.results) == 2)
+        declare(desk.sdk, fast, name="fast")
+        declare(desk.sdk, slow, name="slow")
+        await desk.sdk.ask("Work.", task_id=TASK)
+        assert await answered(await desk.offer(tool="fast")) == UNITS
+        assert await answered(await desk.offer(tool="slow")) == UNITS
         [told] = desk.problems()
         assert re.fullmatch(
-            r'"slow" held the whole event loop for 0\.\d s without an await\. Declare it with def: the SDK then runs '
+            r'"slow" held the whole event loop for \d\.\d s without an await\. Declare it with def: the SDK then runs '
             r"it in a thread\.",
             told.getMessage(),
         )
@@ -485,352 +475,80 @@ person: contextvars.ContextVar[str] = contextvars.ContextVar("person")
 @pytest.mark.parametrize("plain", [True, False])
 async def test_a_function_sees_the_context_variables_that_were_set_before_ask(desk: Desk, *, plain: bool) -> None:
     def who() -> str:
-        return person.get("nobody")
+        name = person.get("nobody")
+        # For its own call alone.
+        person.set("somebody else")
+        return name
 
     async def who_async() -> str:
-        return person.get("nobody")
+        return who()
 
-    desk.sdk.tool(name="who", description="Who asks.", timeout=LONG)(who if plain else who_async)
+    declare(desk.sdk, who if plain else who_async, name="lookup")
 
     async def visit(name: str) -> None:
         person.set(name)
-        task_id = f"request-of-{name}"
-        desk.tasks[task_id] = LiveTask(desk.platform, task_id).call("who", {}, call_id=name)
-        await desk.sdk.ask("Who am I?", task_id=task_id)
+        await desk.sdk.ask("Who am I?", task_id=f"request-of-{name}")
+        for _ in range(2):
+            assert await answered(await desk.offer(task_id=f"request-of-{name}")) == success(name)
 
-    names = ["alix", "sacha", "noor"]
-    await asyncio.gather(*(visit(name) for name in names))
-    await until(lambda: len(desk.results) == 3)
-    assert {one["tool_call_id"]: one["output"] for one in desk.results} == {name: name for name in names}
+    await asyncio.gather(*(visit(name) for name in ("alix", "sacha", "noor")))
 
 
-# Time limits
+# The size of a result
+
+
+def nested(levels: int) -> JsonValue:
+    """Lists inside one another, inside the object that every result travels in."""
+    value: JsonValue = []
+    for _ in range(levels - 2):
+        value = [value]
+    return value
+
+
+async def test_a_result_holds_198_objects_and_lists_inside_one_another_and_no_more(desk: Desk) -> None:
+    # The published limit of a result.
+    assert await outcome(desk, lambda: nested(198)) == success({"result": nested(198)})
+    desk.sdk.tool(name="deeper", description="Look.", timeout=LONG)(lambda: nested(199))
+    await desk.sdk.ask("Work.", task_id="order-1043")
+    assert await answered(await desk.offer(tool="deeper", task_id="order-1043")) == error(
+        "TypeError: The result holds more than 198 objects and lists inside one another: ask for a smaller part, or "
+        "return it as text"
+    )
 
 
 @pytest.mark.parametrize(
-    ("timeout_of_the_function", "within"),
-    [(timedelta(milliseconds=50), timedelta(minutes=1)), (timedelta(minutes=1), timedelta(seconds=1))],
+    ("returned", "characters"),
+    [
+        ("x" * 1_048_577, "1,048,577"),
+        # Of its JSON: `{"result": ["…"]}` around the text.
+        (["x" * 1_048_561], "1,048,577"),
+        # Duale AI counts a character outside ASCII as it writes it in JSON: `\\u00e9`.
+        ({"a": "\u00e9" * 174_762}, "1,048,581"),
+    ],
 )
-@pytest.mark.parametrize("plain", [True, False])
-async def test_the_answer_leaves_at_the_first_of_the_two_time_limits(
-    desk: Desk, timeout_of_the_function: timedelta, within: timedelta, *, plain: bool
+async def test_a_result_above_the_limit_of_characters_is_refused_and_told_to_the_model(
+    desk: Desk, returned: object, characters: str
 ) -> None:
-    ended = threading.Event()
-    cancelled: list[bool] = []
-
-    # One that does not look at the time.
-    def lookup() -> None:
-        ended.wait(10)
-
-    async def lookup_async() -> None:
-        try:
-            await asyncio.sleep(10)
-        except asyncio.CancelledError:
-            cancelled.append(True)
-            # One that refuses to end does not hold the answer.
-            await asyncio.sleep(10)
-
-    limit = timeout_of_the_function
-    desk.sdk.tool(name="lookup", description="Look.", timeout=limit)(lookup if plain else lookup_async)
-    await desk.serve()
-    desk.task.call("lookup", {}, within=within)
-    await until(lambda: desk.results)
-    ended.set()
-    assert desk.results == [error("The function gave no answer in time.")]
-    assert plain or cancelled == [True]
-    assert len(desk.problems()) == 1
-
-
-@pytest.mark.parametrize("plain", [True, False])
-async def test_an_error_after_the_time_limit_goes_whole_to_the_log_and_never_to_the_model(
-    desk: Desk, *, plain: bool
-) -> None:
-    late = threading.Event()
-
-    def lookup() -> None:
-        late.wait(10)
-        raise StockError("the stock did not answer")
-
-    async def lookup_async() -> None:
-        try:
-            await asyncio.sleep(10)
-        finally:
-            raise StockError("the stock did not answer")
-
-    limit = timedelta(milliseconds=20)
-    desk.sdk.tool(name="lookup", description="Look.", timeout=limit)(lookup if plain else lookup_async)
-    await desk.serve()
-    desk.task.call("lookup", {})
-    await until(lambda: desk.results)
-    late.set()
-    await until(lambda: len(desk.problems()) == 2)
-    await desk.end()
-    assert desk.results == [error("The function gave no answer in time.")]
-    _, told = desk.problems()
-    assert told.exc_info
-    assert repr(told.exc_info[1]) == "StockError('the stock did not answer')"
-    assert vars(told)["task_id"] == TASK
-
-
-@pytest.mark.parametrize("ahead", [timedelta(seconds=25), timedelta(seconds=-200)])
-async def test_a_machine_whose_clock_is_wrong_runs_the_calls_that_are_in_time(desk: Desk, ahead: timedelta) -> None:
-    desk.platform.clock_skew(ahead)
-    desk.task.clock = lambda: datetime.now(UTC) - ahead
-
-    @desk.sdk.tool(description="Look.", timeout=LONG)
-    async def lookup() -> str:
-        return "ran"
-
-    await desk.serve()
-    # Duale AI tells its time in whole seconds.
-    desk.task.call("lookup", {}, call_id="late", within=timedelta(seconds=-2))
-    desk.task.call("lookup", {}, call_id="in-time")
-    await until(lambda: desk.results)
-    await desk.end()
-    assert desk.results == [success("ran", "in-time")]
-
-
-async def test_a_call_whose_time_has_passed_is_left_alone(desk: Desk) -> None:
-    @desk.sdk.tool(description="Look.", timeout=LONG)
-    async def lookup() -> str:
-        return "ran"
-
-    # Of before a restart.
-    desk.task.call("lookup", {}, call_id="before", within=timedelta(seconds=-10))
-    desk.task.call("lookup", {}, call_id="waiting")
-    await desk.serve()
-    await until(lambda: desk.results)
-    await desk.end()
-    assert desk.results == [success("ran", "waiting")]
-    assert not desk.problems()
-
-
-async def test_when_its_task_ends_a_function_that_still_runs_is_cancelled(desk: Desk) -> None:
-    states: list[str] = []
-
-    @desk.sdk.tool(description="Look.", timeout=LONG)
-    async def lookup() -> None:
-        states.append("started")
-        try:
-            await asyncio.sleep(10)
-        finally:
-            states.append("ended")
-
-    await desk.serve()
-    desk.task.call("lookup", {})
-    await until(lambda: states)
-    desk.task.complete()
-    await until(lambda: len(states) == 2)
-    await desk.sdk.close()
-    assert desk.results == []
-    assert not desk.problems()
-
-
-async def test_the_end_of_a_task_leaves_the_functions_of_another_one_alone(desk: Desk) -> None:
-    started, release = asyncio.Event(), asyncio.Event()
-
-    @desk.sdk.tool(description="Look.", timeout=LONG)
-    async def lookup(ctx: ToolContext) -> str:
-        started.set()
-        await release.wait()
-        return ctx.task_id
-
-    other = desk.tasks["order-1043"] = LiveTask(desk.platform, "order-1043")
-    await desk.serve()
-    await desk.sdk.ask("Work.", task_id="order-1043")
-    other.call("lookup", {})
-    await started.wait()
-    await desk.end()
-    release.set()
-    await until(lambda: desk.results)
-    assert desk.results == [success("order-1043")]
-
-
-# Repeats and lost connections
-
-
-async def test_a_call_that_comes_twice_runs_once(desk: Desk) -> None:
-    runs = 0
-    release = asyncio.Event()
-
-    @desk.sdk.tool(description="Look.", timeout=LONG)
-    async def lookup() -> int:
-        nonlocal runs
-        runs += 1
-        await release.wait()
-        return runs
-
-    now = datetime.now(UTC)
-    desk.task.clock = lambda: now
-    await desk.serve()
-    desk.task.call("lookup", {}).call("lookup", {})
-    await until(lambda: runs == 1)
-    release.set()
-    await until(lambda: desk.results)
-    desk.task.call("lookup", {})
-    await desk.end()
-    # Its events come again from the first one.
-    await desk.serve()
-    await until(lambda: len([one for one in desk.platform.received if one.method == "GET"]) == 2)
-    await until(lambda: desk.task.readers == 0)
-    assert runs == len(desk.results) == 1
-
-
-async def test_two_calls_that_the_model_gave_the_same_id_both_run(desk: Desk) -> None:
-    received: list[str] = []
-
-    @desk.sdk.tool(description="Look.", timeout=LONG)
-    async def lookup(sku: str) -> None:
-        received.append(sku)
-
-    await desk.serve()
-    desk.task.call("lookup", {"sku": "a"}, within=timedelta(minutes=1))
-    desk.task.call("lookup", {"sku": "b"}, within=timedelta(minutes=2))
-    await until(lambda: len(desk.results) == 2)
-    assert received == ["a", "b"]
-
-
-async def test_the_calls_are_served_through_lost_connections_however_long_they_last(desk: Desk) -> None:
-    @desk.sdk.tool(description="Look.", timeout=LONG)
-    async def lookup() -> str:
-        return "ran"
-
-    await desk.serve()
-    desk.task.call("lookup", {}, call_id="a")
-    await until(lambda: desk.results)
-    # More failures in a row than one call of the SDK accepts.
-    desk.task.instead += [CUT] * (3 * QUICK.attempts)
-    desk.task.lose()
-    desk.task.call("lookup", {}, call_id="b")
-    await until(lambda: len(desk.results) == 2)
-    # One warning for a long outage.
-    assert [record.levelname for record in desk.problems()] == ["WARNING"]
-
-
-async def test_a_reading_that_is_refused_is_told_once_and_the_sdk_goes_on(desk: Desk) -> None:
-    @desk.sdk.tool(description="Look.", timeout=LONG)
-    async def lookup() -> str:
-        return "ran"
-
-    desk.task.instead.append(
-        Reply(403, problem(403, "AUTHORIZATION_FAILED", "The caller lacks permission for this request."))
+    says = (
+        f'The function "lookup" ran, but its result has {characters} characters, and a Tool returns at most 1,048,576.'
     )
-    await desk.serve()
-    await until(desk.problems)
-    # The same Task can be delegated again, once the permission is back.
-    await desk.serve()
-    desk.task.call("lookup", {})
-    await until(lambda: desk.results)
+    assert await outcome(desk, lambda: returned) == error(says)
     [told] = desk.problems()
-    assert told.levelname == "ERROR"
-    assert "The caller lacks permission for this request." in told.getMessage()
+    assert says.removesuffix(".") in told.getMessage()
 
 
-async def test_a_function_that_runs_when_the_reading_is_refused_still_answers(desk: Desk) -> None:
-    runs, ends = asyncio.Event(), asyncio.Event()
-
-    @desk.sdk.tool(description="Look.", timeout=LONG)
-    async def lookup() -> str:
-        runs.set()
-        await ends.wait()
-        return "ran"
-
-    await desk.serve()
-    desk.task.call("lookup", {})
-    await runs.wait()
-    desk.task.instead.append(
-        Reply(403, problem(403, "AUTHORIZATION_FAILED", "The caller lacks permission for this request."))
+async def test_a_result_that_takes_more_bytes_than_a_message_holds_is_refused_too(desk: Desk) -> None:
+    # JSON writes each of these in 6 bytes. Duale AI ends the connection of a message above 4 MiB.
+    result = await outcome(desk, lambda: "\x01" * 1_000_000)
+    assert result["type"] == "error"
+    assert re.fullmatch(
+        r'The function "lookup" ran, but its result takes 6,000,\d{3} bytes, and a Tool returns at most 4,194,304\.',
+        str(result["message"]),
     )
-    desk.task.lose()
-    await until(desk.problems)
-    ends.set()
-    await until(lambda: desk.results)
-    assert desk.results == [success("ran")]
 
 
-async def test_a_reading_that_must_wait_an_hour_is_not_given_up(desk: Desk) -> None:
-    @desk.sdk.tool(description="Look.", timeout=LONG)
-    async def lookup() -> str:
-        return "ran"
-
-    # Elsewhere, this answer ends the call in an error, which says how long to wait.
-    later = problem(503, "SERVICE_UNAVAILABLE", "Later", retry_after_seconds=3600)
-    desk.task.instead.append(Reply(503, later))
-    await desk.serve()
-    await until(lambda: "Try again in 3600 s. (SERVICE_UNAVAILABLE) The SDK tries again." in desk.log.text)
-    assert not desk.problems()
-
-
-async def test_an_answer_is_sent_again_and_the_function_does_not_run_again(desk: Desk) -> None:
-    runs = 0
-
-    @desk.sdk.tool(description="Look.", timeout=LONG)
-    async def lookup() -> int:
-        nonlocal runs
-        runs += 1
-        return runs
-
-    desk.instead += [CUT] * (2 * QUICK.attempts)
-    await desk.serve()
-    desk.task.call("lookup", {})
-    await until(lambda: desk.results)
-    assert desk.results == [success({"result": 1})]
-    _, *answers = desk.platform.bodies(TASKS)
-    assert answers == [answers[0]] * (2 * QUICK.attempts + 1)
-
-
-async def test_an_answer_that_nobody_takes_in_time_is_given_up_and_told_once(
-    platform: Platform, caplog: pytest.LogCaptureFixture
-) -> None:
-    async with a_desk(platform, caplog, replace(CLOSING, last_answer=timedelta(milliseconds=50))) as desk:
-
-        @desk.sdk.tool(description="Look.", timeout=timedelta(milliseconds=50))
-        async def lookup() -> str:
-            return "ran"
-
-        desk.instead += [CUT] * 10_000
-        await desk.serve()
-        desk.task.call("lookup", {})
-        await until(lambda: [one for one in desk.problems() if one.levelno == logging.ERROR])
-        # TODO: flaky. An answer already on its way when the send is given up reaches the platform after this count;
-        # count once the platform has handled every open request.
-        left = len(desk.instead)
-        await desk.end()
-        assert len(desk.instead) == left
-        [told] = [one for one in desk.problems() if one.levelno == logging.ERROR]
-        assert told.getMessage() == 'The answer of "lookup" could not be sent in time.'
-
-
-async def test_the_model_learns_that_a_result_was_refused_such_as_one_that_is_too_long(desk: Desk) -> None:
-    desk.instead.append(Reply(413, problem(413, "REQUEST_BODY_TOO_LARGE", "Too large.", retryable=False)))
-    result = await outcome(desk, lambda: "x")
-    assert result["type"] == "error"
-    assert "The function ended, but its result was refused: " in str(result["message"])
-    assert "Too large." in str(result["message"])
-
-
-async def test_an_error_that_duale_ai_refuses_is_told_once_and_not_sent_again(desk: Desk) -> None:
-    desk.instead.append(Reply(400, problem(400, "VALIDATION_ERROR", "Refused.", retryable=False)))
-
-    @desk.sdk.tool(description="Look.", timeout=LONG)
-    def lookup() -> None:
-        raise StockError("chair-01 is reserved")
-
-    await desk.serve()
-    desk.task.call("lookup", {})
-    await until(lambda: len(desk.problems()) == 2)
-    await desk.end()
-    failed, refused = (record.getMessage() for record in desk.problems())
-    assert failed == '"lookup" failed.'
-    assert refused.startswith('The answer of "lookup" could not be sent. ')
-    assert not desk.results
-
-
-async def test_a_result_beyond_the_limit_of_a_request_is_told_to_the_model(desk: Desk) -> None:
-    result = await outcome(desk, lambda: "x" * (8 * 2**20))
-    assert result["type"] == "error"
-    assert "too large" in str(result["message"])
-    assert "return less from a Tool" in str(result["message"])
+async def test_a_result_at_the_limit_of_characters_reaches_the_model(desk: Desk) -> None:
+    assert await outcome(desk, lambda: "x" * 1_048_576) == success("x" * 1_048_576)
 
 
 # Which calls
@@ -839,118 +557,24 @@ async def test_a_result_beyond_the_limit_of_a_request_is_told_to_the_model(desk:
 async def test_the_calls_of_a_task_run_side_by_side_and_one_that_fails_does_not_touch_the_others(desk: Desk) -> None:
     together = asyncio.Barrier(2)
 
-    @desk.sdk.tool(description="Look.", timeout=LONG)
     async def lookup(sku: str) -> str:
         if sku == "wrong":
             raise StockError("No such article")
         await together.wait()
         return sku
 
-    await desk.serve()
-    for sku in ("a", "wrong", "b"):
-        desk.task.call("lookup", {"sku": sku}, call_id=sku)
-    await until(lambda: len(desk.results) == 3)
-    assert {one["tool_call_id"]: one["type"] for one in desk.results} == {
-        "a": "success",
-        "b": "success",
-        "wrong": "error",
-    }
+    declare(desk.sdk, lookup)
+    await desk.sdk.ask("Work.", task_id=TASK)
+    runs = [await desk.offer({"sku": sku}) for sku in ("a", "wrong", "b")]
+    results = [await answered(run) for run in runs]
+    assert results == [success("a"), error("StockError: No such article"), success("b")]
 
 
-async def test_a_call_that_finds_no_function_is_told_and_a_tool_of_the_platform_is_left_alone(desk: Desk) -> None:
-    for name in ("lookup", "count"):
-        desk.sdk.tool(name=name, description="Look.", timeout=LONG)(lambda: "ran")
-    await desk.serve()
-    desk.task.call("web_search", {}, call_id="search", within=None)
-    desk.task.call("book_truck", {"city": "Secretville"}, call_id="book")
-    desk.task.call("lookup", {}, call_id="mine")
-    await until(lambda: desk.results)
-    await desk.end()
-    assert desk.results == [success("ran", "mine")]
-    [told] = desk.problems()
-    assert told.getMessage() == (
-        'A Task called "book_truck", which this SDK Tool Host does not declare: another one uses the same Agent. '
-        "This one declares count, lookup."
-    )
-    assert "Secretville" not in desk.log.text
-
-
-async def test_without_a_function_the_sdk_reads_no_task_and_offers_nothing(desk: Desk) -> None:
-    await desk.serve()
+async def test_without_a_function_the_sdk_reads_no_task_and_connects_no_host(desk: Desk) -> None:
+    await desk.sdk.ask("Work.", task_id=TASK)
     await desk.sdk.close()
     assert [(one.method, one.path) for one in desk.platform.received] == [("POST", TASKS)]
-
-
-async def test_the_log_says_which_function_answered_and_never_with_what(desk: Desk) -> None:
-    def lookup(sku: str) -> str:
-        return f"private {sku}"
-
-    desk.sdk.tool(name="lookup", description="Look.", timeout=LONG)(lookup)
-    await desk.serve()
-    desk.task.call("lookup", {"sku": "private"})
-    # Before the end of the Task, which cancels an answer that still travels.
-    says = re.compile(r'"lookup" answered in 0\.\d s\.')
-    await until(lambda: any(says.fullmatch(one.getMessage()) for one in desk.log.records))
-    await desk.end()
-    assert "private" not in desk.log.text
-
-
-# Closing
-
-
-async def test_close_lets_the_running_functions_finish_and_takes_no_new_call(desk: Desk) -> None:
-    runs = 0
-    release = asyncio.Event()
-
-    @desk.sdk.tool(description="Look.", timeout=LONG)
-    async def lookup() -> str:
-        nonlocal runs
-        runs += 1
-        await release.wait()
-        return "3 units"
-
-    await desk.serve()
-    desk.task.call("lookup", {}, call_id="running")
-    await until(lambda: runs == 1)
-    closing = asyncio.create_task(desk.sdk.close())
-    await until(lambda: desk.task.readers == 0)
-    desk.task.call("lookup", {}, call_id="new")
-    release.set()
-    await closing
-    assert runs == 1
-    assert desk.results == [success("3 units", "running")]
-    assert not desk.problems()
-
-
-@pytest.mark.parametrize("plain", [True, False])
-async def test_close_answers_in_the_place_of_a_function_that_does_not_finish(
-    platform: Platform, caplog: pytest.LogCaptureFixture, *, plain: bool
-) -> None:
-    given: list[ToolContext] = []
-    stop = threading.Event()
-
-    def lookup(ctx: ToolContext) -> None:
-        given.append(ctx)
-        while ctx.remaining_seconds() > 0 or not stop.is_set():
-            time.sleep(0.001)
-
-    async def lookup_async(ctx: ToolContext) -> None:
-        given.append(ctx)
-        while ctx.remaining_seconds() > 0:  # noqa: ASYNC110 -- a function that looks at its time, as the README shows
-            await asyncio.sleep(0.001)
-        await asyncio.sleep(10)
-
-    async with a_desk(platform, caplog, replace(QUICK, close=timedelta(milliseconds=30))) as desk:
-        desk.sdk.tool(name="lookup", description="Look.", timeout=LONG)(lookup if plain else lookup_async)
-        await desk.serve()
-        desk.task.call("lookup", {})
-        await until(lambda: given)
-        started = time.monotonic()
-        await desk.sdk.close()
-        assert time.monotonic() - started < 2
-        assert given[0].remaining_seconds() == 0
-        assert desk.results == [error("The SDK Tool Host stopped before this function ended.")]
-    stop.set()
+    assert desk.tool_calls.opened == 0
 
 
 def test_a_plain_function_never_holds_the_end_of_the_process() -> None:

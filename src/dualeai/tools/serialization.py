@@ -1,5 +1,6 @@
 """What the model reads of the value that a function returns."""
 
+import json
 import math
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -9,58 +10,118 @@ from typing import Final
 from pydantic import BaseModel, JsonValue
 from pydantic.dataclasses import is_pydantic_dataclass
 from pydantic_core import PydanticSerializationError, to_jsonable_python
+from typing_extensions import TypeAliasType
 
+from dualeai._wire import largest, wire_bytes
+from dualeai.models.bridge import (
+    ToolHostMessageBytes,
+    ToolHostResult,
+    ToolRunOutputCharacters,
+    ToolRunOutputLevels,
+    ToolRunSuccess,
+)
 from dualeai.result_schema import LARGEST_WHOLE_NUMBER
 from dualeai.tools.errors import whole_characters
 
 _BINARY: Final = (bytes, bytearray, memoryview)
+
+_DEEPEST: Final = largest(ToolRunOutputLevels)
+"""The objects and lists that a result holds inside one another. Duale AI reads no more."""
+
+_MOST_CHARACTERS: Final = largest(ToolRunOutputCharacters)
+"""Of a text, or of the JSON of anything else. Duale AI refuses more."""
+
+MOST_BYTES: Final = largest(ToolHostMessageBytes)
+"""Of one message. Duale AI refuses more."""
+
+
+_Place = TypeAliasType("_Place", "tuple[_Place, int | str] | None")
+"""A part of a result: the place of what holds it, then its name or its number there. Only a refusal writes it."""
+
+
+class TooLongError(Exception):
+    """The function ran, and Duale AI would refuse what it returned. The model reads the text alone."""
+
+
+def result_message(tool: str, message: ToolHostResult) -> bytes:
+    """Write how a run ended, as it travels. Raises a `TooLongError` when Duale AI would refuse it."""
+    if isinstance(message.result, ToolRunSuccess):
+        output = message.result.output
+        # Duale AI counts the JSON as Python writes it by default, each character outside ASCII as `\uXXXX`.
+        length = len(output if isinstance(output, str) else json.dumps(output))
+        if length > _MOST_CHARACTERS:
+            raise _too_long(tool, f"has {length:,} characters", _MOST_CHARACTERS)
+    written = wire_bytes(message)
+    if len(written) > MOST_BYTES:
+        raise _too_long(tool, f"takes {len(written):,} bytes", MOST_BYTES)
+    return written
+
+
+def _too_long(tool: str, size: str, most: int) -> TooLongError:
+    return TooLongError(f'The function "{tool}" ran, but its result {size}, and a Tool returns at most {most:,}.')
 
 
 def tool_success_output(returned: object) -> str | dict[str, JsonValue]:
     """Give text, or an object. Any other value travels as `{"result": …}`. A `TypeError` names what cannot be sent."""
     if isinstance(returned, str):
         return whole_characters(returned)
-    output = _written(returned, "", ())
+    output = _written(returned, None, ())
     return output if isinstance(output, dict) else {"result": output}
 
 
-def _written(value: object, where: str, around: tuple[object, ...]) -> JsonValue:
+def _written(value: object, place: _Place, around: tuple[object, ...]) -> JsonValue:
     """Write a value as JSON, part by part, so that a refusal names its place. `around` holds what the value is in."""
-    if isinstance(value, _BINARY):
-        # pydantic writes it as text when it is UTF-8, and refuses the rest: the same function would fail with another
-        # file.
-        raise _refused(where, "is binary data: put it in a Library and return its ID")
-    if any(value is one for one in around):
-        raise _refused(where, "contains itself, which JSON cannot hold")
-    inside = (*around, value)
-    if is_dataclass(value) and not isinstance(value, type) and not is_pydantic_dataclass(type(value)):
-        value = {field.name: getattr(value, field.name) for field in fields(value)}
-    if isinstance(value, Mapping):
-        return {_key(name, where): _written(part, f"{where}.{name}", inside) for name, part in value.items()}
-    if isinstance(value, Sequence | AbstractSet) and not isinstance(value, str):
-        return [_written(part, f"{where}[{index}]", inside) for index, part in enumerate(value)]
-    plain = _plain(value, where, inside)
-    if isinstance(plain, str):
-        return whole_characters(plain)
-    if isinstance(plain, dict | list):
-        return _written(plain, where, inside)
-    if isinstance(plain, float) and not math.isfinite(plain):
-        raise _refused(where, "is not a finite number")
-    if plain is not None and abs(plain) > LARGEST_WHOLE_NUMBER:
+    # These types come first: a large result holds them by the thousand.
+    if isinstance(value, str):
+        return whole_characters(value)
+    if value is None or isinstance(value, bool):
+        return value
+    if type(value) is int or type(value) is float:
+        if abs(value) <= LARGEST_WHOLE_NUMBER:
+            return value
+        if isinstance(value, float) and not math.isfinite(value):
+            raise _refused(place, "is not a finite number")
         # A `float` of that size is a whole number too.
-        raise _refused(where, "is too big a number to be sent exactly: return it as text")
-    return plain
+        raise _refused(place, "is too big a number to be sent exactly: return it as text")
+    for one in around:
+        if value is one:
+            raise _refused(place, "contains itself, which JSON cannot hold")
+    inside = (*around, value)
+    if type(value) is not dict and type(value) is not list:
+        if isinstance(value, _BINARY):
+            # pydantic writes it as text when it is UTF-8, and refuses the rest: the same function would fail with
+            # another file.
+            raise _refused(place, "is binary data: put it in a Library and return its ID")
+        if is_dataclass(value) and not isinstance(value, type) and not is_pydantic_dataclass(type(value)):
+            value = {field.name: getattr(value, field.name) for field in fields(value)}
+    if isinstance(value, Mapping):
+        _check_depth(inside)
+        return {(key := _key(name, place)): _written(part, (place, key), inside) for name, part in value.items()}
+    if isinstance(value, Sequence | AbstractSet):
+        # A list that the function returns travels in an object.
+        inside = inside if around else (None, value)
+        _check_depth(inside)
+        return [_written(part, (place, index), inside) for index, part in enumerate(value)]
+    return _written(_plain(value, place, inside), place, around)
 
 
-def _key(name: object, where: str) -> str:
+def _check_depth(inside: tuple[object, ...]) -> None:
+    if len(inside) > _DEEPEST:
+        raise TypeError(
+            f"The result holds more than {_DEEPEST} objects and lists inside one another: ask for a smaller part, or "
+            "return it as text"
+        )
+
+
+def _key(name: object, place: _Place) -> str:
     """Write the name of a part, such as a number or a date."""
     if isinstance(name, str):
         return whole_characters(name)
-    written = _plain({name: None}, where, ())
+    written = _plain({name: None}, place, ())
     return next(iter(written)) if isinstance(written, dict) else str(name)
 
 
-def _plain(value: object, where: str, inside: tuple[object, ...]) -> JsonValue:
+def _plain(value: object, place: _Place, inside: tuple[object, ...]) -> JsonValue:
     """Have pydantic write a date, a model and the like: a model says how to write its own parts."""
     try:
         return to_jsonable_python(value, by_alias=True, fallback=_as_dict)
@@ -72,9 +133,9 @@ def _plain(value: object, where: str, inside: tuple[object, ...]) -> JsonValue:
     if is_dataclass(value) and is_pydantic_dataclass(type(value)):
         parts = [(one.name, getattr(value, one.name)) for one in fields(value)]
     for name, part in parts:
-        _written(part, f"{where}.{name}", inside)
+        _written(part, (place, name), inside)
     raise _refused(
-        where, f"is a {type(value).__name__}, which JSON cannot hold: return text, a number, a list or a plain object"
+        place, f"is a {type(value).__name__}, which JSON cannot hold: return text, a number, a list or a plain object"
     )
 
 
@@ -85,5 +146,9 @@ def _as_dict(value: object) -> object:
     raise PydanticSerializationError("unknown type")
 
 
-def _refused(where: str, why: str) -> TypeError:
+def _refused(place: _Place, why: str) -> TypeError:
+    where = ""
+    while place is not None:
+        place, part = place
+        where = f"[{part}]{where}" if isinstance(part, int) else f".{part}{where}"
     return TypeError(f'"{where.removeprefix(".")}" {why}' if where else f"The result {why}")

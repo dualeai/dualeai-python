@@ -84,6 +84,9 @@ include = ["dualeai*"]
 dualeai = ["py.typed", "resources/*.pem"]
 
 
+[tool.ty.environment]
+extra-paths = ["examples/serve_tools"] # Python looks beside the script that it runs.
+
 [[tool.ty.overrides]]
 # Generated: pydantic reads the type of the unknown fields from this annotation.
 include = ["src/dualeai/models/**"]

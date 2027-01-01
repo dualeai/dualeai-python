@@ -54,7 +54,6 @@ class PublicErrorCode(StrEnum):
     rate_limit_exceeded = "RATE_LIMIT_EXCEEDED"
     request_blocked = "REQUEST_BLOCKED"
     request_body_too_large = "REQUEST_BODY_TOO_LARGE"
-    reserved_tool_name = "RESERVED_TOOL_NAME"
     result_unavailable = "RESULT_UNAVAILABLE"
     service_unavailable = "SERVICE_UNAVAILABLE"
     size_mismatch = "SIZE_MISMATCH"
@@ -111,7 +110,6 @@ class PublicErrorCode(StrEnum):
             PublicErrorCode.rate_limit_exceeded: "Rate Limit Exceeded",
             PublicErrorCode.request_blocked: "Request Blocked",
             PublicErrorCode.request_body_too_large: "Request Body Too Large",
-            PublicErrorCode.reserved_tool_name: "Reserved Tool Name",
             PublicErrorCode.result_unavailable: "Result Unavailable",
             PublicErrorCode.service_unavailable: "Service Unavailable",
             PublicErrorCode.size_mismatch: "Size Mismatch",
@@ -169,7 +167,6 @@ class PublicErrorCode(StrEnum):
             PublicErrorCode.rate_limit_exceeded: None,
             PublicErrorCode.request_blocked: "A safety check blocked the request. Continue the Task with a changed request.",
             PublicErrorCode.request_body_too_large: None,
-            PublicErrorCode.reserved_tool_name: None,
             PublicErrorCode.result_unavailable: "The Task did not produce its result. To get it, continue the Task within 30 days after it was submitted.",
             PublicErrorCode.service_unavailable: None,
             PublicErrorCode.size_mismatch: "The uploaded bytes do not match the size declared for the file. Upload the file again from an unchanged copy.",
@@ -334,7 +331,6 @@ class PublicErrorCode(StrEnum):
                     "description": "A safety check blocked the request. Continue the Task with a changed request.",
                 },
                 {"const": "REQUEST_BODY_TOO_LARGE", "title": "Request Body Too Large"},
-                {"const": "RESERVED_TOOL_NAME", "title": "Reserved Tool Name"},
                 {
                     "const": "RESULT_UNAVAILABLE",
                     "title": "Result Unavailable",

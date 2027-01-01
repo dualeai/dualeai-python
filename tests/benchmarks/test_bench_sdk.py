@@ -16,7 +16,7 @@ from dualeai._wire import read_wire_model
 from dualeai.config import Settings
 from dualeai.models.bridge import BridgeContentDeltaResponse, BridgeTaskCompletedResponse, BridgeTaskResult
 from dualeai.result_schema import result_reader
-from dualeai.tool_context import ToolContext
+from dualeai.tool_context import TaskParticipant, ToolContext
 from dualeai.tools._contract import HostedTool, compile_tool
 from dualeai.tools.serialization import tool_success_output
 from tests.support.roots import ROOT
@@ -112,7 +112,8 @@ class TestTool:
 
     def test_inputs(self, benchmark: BenchmarkFixture) -> None:
         tool = declared()
-        context = ToolContext(task_id="order-1042", tool_call_id="call-1", timeout=tool.timeout)
+        ann = TaskParticipant(id="user:ann")
+        context = ToolContext(task_id="order-1042", tool_call_id="call-1", timeout=tool.timeout, started_by=ann)
         inputs = benchmark(lambda: tool.arguments({"product": "bolt", "quantity": 3}, context))
         assert inputs == {"product": "bolt", "quantity": 3, "ctx": context}
 

@@ -7,7 +7,6 @@ that they give each other.
 
 import asyncio
 import contextvars
-import logging
 import random
 import time
 from dataclasses import dataclass, field
@@ -22,12 +21,11 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from pydantic import SecretBytes, SecretStr
 
 from dualeai._failures import answer_error, outer_failure, problem_of, silent, system_word, unreachable
+from dualeai._log import log
 from dualeai._wire import read_wire_model
 from dualeai.events.http_transport import USER_AGENT, http_session
 from dualeai.exceptions import DualeAIError
 from dualeai.models.platform_token import PlatformTokenIssueRequest, PlatformTokenIssueResponse
-
-log = logging.getLogger("dualeai")
 
 
 @dataclass(frozen=True)
@@ -184,7 +182,8 @@ async def _issue(endpoint: str, token: SecretStr) -> _Held:
     request = PlatformTokenIssueRequest(client_public_key=key.public_key().public_bytes_raw().hex())
     try:
         async with (
-            http_session(url, None) as session,
+            # The caller has the limit.
+            http_session(url, None, aiohttp.ClientTimeout()) as session,
             session.post(
                 url,
                 data=request.model_dump_json(exclude_unset=True).encode(),
@@ -200,7 +199,7 @@ async def _issue(endpoint: str, token: SecretStr) -> _Held:
     except aiohttp.ClientHttpProxyError as error:
         failure = outer_failure(error.status, None)
     except (aiohttp.ClientError, OSError) as error:
-        failure = unreachable(system_word(error))
+        failure = unreachable(endpoint, system_word(error))
     else:
         if status != HTTPStatus.CREATED:
             problem = problem_of(data)

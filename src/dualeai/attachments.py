@@ -145,7 +145,6 @@ async def attach_files(context: Context, task_id: str, files: Sequence[FileInput
         request,
         read=lambda data: read_wire_model(LibraryWithRevision, data, "a Library"),
         task_id=task_id,
-        patient=False,
     )
     to = _Destination(context, str(library.id), task_id)
     receipts = await _send_each(opened, await _documents_of(to), to)
@@ -191,7 +190,6 @@ async def library_call(
         lambda target: OutgoingRequest(method, _path_of(target, path), written, None),
         read=read,
         task_id=task_id,
-        patient=False,
     )
 
 
@@ -501,7 +499,7 @@ async def _send_part(part: _Part, data: _Data, to: _Destination) -> LibraryDocum
         raise failure
 
     async with context.part_turns:
-        etag = await attempt(context, once, task_id=to.task_id, patient=False)
+        etag = await attempt(context, once, task_id=to.task_id)
     return LibraryDocumentCreatePartRef(part_number=part.number, etag=etag)
 
 

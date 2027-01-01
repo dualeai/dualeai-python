@@ -1,7 +1,6 @@
 """One Task: it is handed over, read, continued and stopped."""
 
 import asyncio
-import logging
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass
@@ -14,11 +13,12 @@ from uuid import uuid4
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import TypeForm, TypeVar
 
-from dualeai._failures import REFUSED, can_be_running, task_failure, task_stop
+from dualeai._failures import CHECK_THE_AGENT, REFUSED, can_be_running, task_failure, task_stop
+from dualeai._log import log
 from dualeai._wire import checked_request, read_wire_model, unreadable
 from dualeai.attachments import attach_files
 from dualeai.context import Contexts
-from dualeai.events.client import CHECK_THE_AGENT, TaskEnd, TaskStep, call, follow_task, log_end, nothing
+from dualeai.events.client import TaskEnd, TaskStep, call, follow_task, log_end, nothing
 from dualeai.events.text import text_steps
 from dualeai.events.transport import OutgoingRequest, Target
 from dualeai.exceptions import BusinessError, DualeAIAuthError, DualeAIConnectionError
@@ -53,7 +53,6 @@ from dualeai.types import (
     TaskStopAccepted,
 )
 
-log = logging.getLogger("dualeai")
 T = TypeVar("T")
 T_co = TypeVar("T_co", covariant=True, default=str)
 
@@ -110,9 +109,10 @@ async def hand_over(
     context = await shared.contexts.current(task_id=task_id)
     if files is not None:
         fields["attachments"] = await attach_files(context, task_id, files)
-    await shared.tools.offer(context, task_id)
+    offered = await shared.tools.join(context, task_id)
     # Written again, since the default deadline is counted from here: sending the files can take minutes.
     body = _written(fields)
+    is_accepted = False
     try:
         # The Task ID makes two sendings one Task.
         await call(
@@ -121,8 +121,8 @@ async def hand_over(
             lambda target: OutgoingRequest("POST", target.tasks_path, body, None),
             read=nothing,
             task_id=task_id,
-            patient=False,
         )
+        is_accepted = True
     except asyncio.CancelledError as gone:
         gone.add_note(can_be_running(task_id))
         raise
@@ -131,10 +131,12 @@ async def hand_over(
         if error.retryable and error.code != ErrorCode.rate_limit_exceeded:
             error.args = (f"{error} {can_be_running(task_id)}",)
         raise
+    finally:
+        if offered is not None and not is_accepted:
+            offered.leave()
     log.info("Task %s was accepted.", task_id, extra={"task_id": task_id})
-    # This call can end while the SDK closes: a function that starts then would be cut in the middle.
-    if not shared.contexts.refused:
-        shared.tools.serve(context, task_id)
+    if offered is not None:
+        offered.keep()
     return AgentResponse(shared, task_id, reader)
 
 
@@ -215,7 +217,7 @@ class AgentResponse(Generic[T_co]):
         """
         context = await self._shared.contexts.current(task_id=self.task_id)
         try:
-            end = await follow_task(context, self.task_id, _skip, patient=False)
+            end = await follow_task(context, self.task_id, _skip)
         except asyncio.CancelledError as gone:
             gone.add_note(f"The Task goes on: {self!r} reads it or stops it.")
             raise
@@ -248,7 +250,6 @@ class AgentResponse(Generic[T_co]):
                 ),
                 read=lambda data: read_wire_model(WireOutcome, data, "the answer to status()"),
                 task_id=self.task_id,
-                patient=False,
             )
         except BusinessError as error:
             if error.code == ErrorCode.not_found:
@@ -302,7 +303,7 @@ class AgentResponse(Generic[T_co]):
             )
 
         context = await self._shared.contexts.current(task_id=self.task_id)
-        return await call(context, "analytics", request, read=read, task_id=self.task_id, patient=False)
+        return await call(context, "analytics", request, read=read, task_id=self.task_id)
 
     def stream_text(self) -> AsyncGenerator[str, None]:
         """Give the whole text so far, each time it changes: show it in place of the one before.
@@ -349,7 +350,6 @@ class AgentResponse(Generic[T_co]):
             lambda target: OutgoingRequest("POST", f"{target.tasks_path}/{self.task_id}/stop", body, None),
             read=lambda data: read_wire_model(WireStopAccepted, data, "the answer to stop()"),
             task_id=self.task_id,
-            patient=False,
         )
         return TaskStopAccepted(task_id=self.task_id, accepted_at=accepted.accepted_at)
 

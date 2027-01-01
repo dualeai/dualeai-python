@@ -60,7 +60,11 @@ class DualeAIConnectionError(DualeAIError):
 
 
 class ConfigurationError(DualeAIError):
-    """A setting is missing or refused, or the SDK cannot trust or read the key of the endpoint."""
+    """A setting is missing or refused, such as the token, or the SDK cannot trust or read the key of the endpoint.
+
+    Functions that cannot be served raise it too: `serve_tools()` finds none or runs already, or they are too large
+    together.
+    """
 
 
 class TaskFailedError(DualeAIError):

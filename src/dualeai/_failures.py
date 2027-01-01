@@ -14,6 +14,8 @@ from datetime import timedelta
 from errno import errorcode
 from http import HTTPStatus
 
+import aiohttp
+
 from dualeai._wire import clock_gap, read_wire_model
 from dualeai.exceptions import (
     BusinessError,
@@ -32,6 +34,12 @@ REFUSED = "Duale AI refused the token or a permission."
 SEND_LESS = 'Send large content as "files", and return less from a Tool.'
 """What to do about a request that is too large."""
 
+CHECK_THE_AGENT = (
+    "Check the Agent: DUALEAI_AGENT_ID or create_sdk(agent_id=…) names it, by the ID on its page in the Platform. "
+    "Without this setting, the SDK uses the ID of the token's service account."
+)
+"""A service token does not say which Agent works, and a wrong Agent is refused in the words of a missing permission."""
+
 _WRONG_DATE = b'"https://iana.org/assignments/http-problem-types#date"'
 """The `type` of the refusal of a request whose time is too far from the clock of Duale AI (RFC 9458, section 6.5.2).
 
@@ -40,8 +48,6 @@ With its quotes, it is never found inside a longer text: JSON writes a quote the
 _FURTHEST_AHEAD = timedelta(seconds=30)
 _FURTHEST_BEHIND = timedelta(seconds=330)
 """Between them, Duale AI accepts the clock of this machine: "Check the time" in `PROTOCOL.md` of hpke-http."""
-
-_CHECK_THE_WAY = 'Check the network, "endpoint", and any proxy or firewall on the way.'
 
 
 # A refusal
@@ -56,7 +62,12 @@ def problem_of(data: bytes) -> WireProblem | None:
         return None
 
 
-def refused_inside(status: int, headers: Mapping[str, str], data: bytes) -> DualeAIError | None:
+def refusal_error(status: int, headers: Mapping[str, str], data: bytes) -> DualeAIError:
+    """Give the error of an answer inside the encryption that is not a success."""
+    return _refused_unread(status, headers, data) or answer_error(status, problem_of(data))
+
+
+def _refused_unread(status: int, headers: Mapping[str, str], data: bytes) -> DualeAIError | None:
     """Give the error of a request that the encryption opened, then refused. `None` for any other answer.
 
     A service gives a `content-type` with each 400, 409 and 421. The encryption gives a status alone, except for a wrong
@@ -79,7 +90,7 @@ def refused_inside(status: int, headers: Mapping[str, str], data: bytes) -> Dual
 
 
 def answer_error(status: int, problem: WireProblem | None) -> DualeAIError:
-    """Give the error of an answer that is not a success."""
+    """Give the error of a refusal by a service, from what it says of it."""
     kind, sentence = _meaning(status)
     crowded = status == HTTPStatus.TOO_MANY_REQUESTS
     said = problem.retryable if problem else None
@@ -170,9 +181,12 @@ def unopened() -> DualeAIConnectionError:
     return lost("Duale AI could not open an encrypted request.")
 
 
-def unreachable(word: str) -> DualeAIConnectionError:
-    """Give the error of a request that did not reach Duale AI. `word` names the cause, such as `system_word()`."""
-    return lost(f"Duale AI could not be reached ({word}). {_CHECK_THE_WAY}")
+def unreachable(endpoint: str, why: str) -> DualeAIConnectionError:
+    """Give the error of a request that did not reach Duale AI. `why` is a few words, such as those of the system."""
+    return lost(
+        f"Duale AI cannot be reached at {endpoint}: {why}. Check this address, the network, and any proxy or firewall "
+        "on the way."
+    )
 
 
 def foreign_answer() -> DualeAIConnectionError:
@@ -193,13 +207,16 @@ def system_word(error: BaseException) -> str:
     # Python ends a wait at its time limit with a cancellation, which says less than the limit.
     while link is not None and not isinstance(link, asyncio.CancelledError):
         deepest = link
-        if isinstance(link, ssl.SSLCertVerificationError):
-            # The one of aiohttp has no word of its own: its cause, the next link, has it.
-            word = getattr(link, "verify_message", None)
+        if isinstance(link, ssl.SSLError):
+            # Its number is none of the system's. The one that aiohttp puts around it has neither word: its cause, the
+            # next link, has them.
+            word = getattr(link, "verify_message", None) or getattr(link, "reason", None)
         elif isinstance(link, socket.gaierror):
             word = link.strerror
         elif isinstance(link, OSError) and link.errno is not None and link.errno in errorcode:
             word = os.strerror(link.errno)
+        elif isinstance(link, aiohttp.ServerDisconnectedError):
+            word = "the connection was closed"
         link = link.__cause__
     return word or type(deepest).__name__
 
@@ -245,6 +262,10 @@ def outer_failure(status: int, retry_after: str | None) -> DualeAIConnectionErro
     )
 
 
+class ClockError(DualeAIConnectionError):
+    """The clock of this machine is wrong. It has a type for the SDK alone: whoever calls it catches the parent."""
+
+
 def date_error(gap: timedelta) -> DualeAIConnectionError:
     """Give the error of a request whose date Duale AI refuses. `gap` says how far Duale AI is ahead now."""
     if -_FURTHEST_AHEAD < gap < _FURTHEST_BEHIND:
@@ -252,7 +273,7 @@ def date_error(gap: timedelta) -> DualeAIConnectionError:
         # The next try has a new date.
         return lost("An encrypted request arrived too late at Duale AI.")
     side = "ahead" if gap < timedelta(0) else "behind"
-    return DualeAIConnectionError(
+    return ClockError(
         f"The clock of this machine is wrong, {round(abs(gap).total_seconds())} s {side}: Duale AI refuses its "
         "encrypted requests. Set it, then try again."
     )
@@ -266,7 +287,7 @@ def can_be_running(task_id: str) -> str:
 
 
 def closed_error(task_id: str | None) -> DualeAIConnectionError:
-    """Give the error of a call that `close()` ended, or that came after it."""
+    """Give the error of a call that `close()` or a signal ended, or that came after `close()`."""
     return DualeAIConnectionError("The SDK was closed before this call ended. close() stops no Task.", task_id=task_id)
 
 

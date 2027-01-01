@@ -7,7 +7,8 @@ import sys
 from textwrap import dedent
 
 from tests.support.live_task import TASKS, LiveTask, until
-from tests.support.platform import Platform, Received, Reply
+from tests.support.platform import Platform, Reply
+from tests.support.tool_calls import Run
 
 SCRIPT = """
 import asyncio
@@ -43,24 +44,19 @@ asyncio.run(main())
 
 async def test_an_installed_package_delegates_a_task_and_answers_its_call(platform: Platform) -> None:
     task = LiveTask(platform)
-    answers: list[object] = []
+    platform.on("http-bridge", "POST", TASKS, lambda _: Reply(202))
 
-    def take(request: Received) -> Reply:
-        assert isinstance(request.body, dict)
-        answers.extend(request.body.get("tool_results", []))
-        return Reply(202)
+    async def act() -> Run:
+        run = await platform.tool_calls.offer("count_units", {"sku": "chair"}, task_id=task.id)
+        await until(lambda: run.results)
+        task.complete(None, {"units": 5})
+        return run
 
-    platform.on("http-bridge", "POST", TASKS, take)
-    platform.on("http-bridge", "POST", "/v1/hpke/agent/registration", lambda _: Reply(202))
-    # Counted from here, before the process has started.
-    task.call("count_units", {"sku": "chair"})
+    agent = asyncio.create_task(act())
     command = [sys.executable, "-I", "-W", "error", "-c", dedent(SCRIPT)]
     env = {**os.environ, "DUALEAI_ENDPOINT": platform.endpoint, "DUALEAI_TOKEN": platform.token}
-    running = asyncio.create_task(
-        asyncio.to_thread(subprocess.run, command, env=env, capture_output=True, text=True, timeout=20, check=False)
+    ended = await asyncio.to_thread(
+        subprocess.run, command, env=env, capture_output=True, text=True, timeout=20, check=False
     )
-    await until(lambda: answers or running.done())
-    task.complete(None, {"units": 5})
-    ended = await running
     assert (ended.stdout, ended.stderr) == ("Order(units=5) True\n", "")
-    assert answers == [{"type": "success", "tool_call_id": "call-1", "output": {"result": 5}}]
+    assert (await agent).results == [{"type": "success", "output": {"result": 5}}]

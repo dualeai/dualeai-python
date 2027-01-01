@@ -6,7 +6,6 @@ The real one encrypts (`http_transport.py`), the one of `dualeai.testing` answer
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Literal, Protocol, TypeAlias
 
 Service: TypeAlias = Literal["http-bridge", "libraries", "analytics"]
@@ -85,12 +84,15 @@ class Transport(Protocol):
         """
         ...
 
-    async def put(self, url: str, size: int, pieces: AsyncIterator[bytes]) -> StorageAnswer:
-        """Send one part of a file to the address that Duale AI signed. No error quotes that address."""
+    async def prepare(self, service: Service) -> None:
+        """Open the way to a service while something else is waited for.
+
+        It raises nothing: the next request says what fails.
+        """
         ...
 
-    def now(self) -> datetime:
-        """Give the time at Duale AI, which sets the time limit of each Tool call."""
+    async def put(self, url: str, size: int, pieces: AsyncIterator[bytes]) -> StorageAnswer:
+        """Send one part of a file to the address that Duale AI signed. No error quotes that address."""
         ...
 
     async def close(self) -> None:

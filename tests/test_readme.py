@@ -7,16 +7,19 @@ example, as the README says.
 import ast
 import asyncio
 import builtins
+import importlib
 import inspect
 import json
 import os
 import re
+import signal
 import sys
 import tomllib
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from importlib.metadata import packages_distributions
 from pathlib import Path
+from textwrap import indent
 from types import FunctionType, ModuleType
 from typing import Final, TypeAlias
 
@@ -26,15 +29,18 @@ from fastapi import HTTPException
 from packaging.requirements import Requirement
 from pydantic import JsonValue
 
-from dualeai import DualeAIConnectionError
+from dualeai import DualeAIConnectionError, ToolContext
 from tests.support.agent import PlayedAgent
+from tests.support.host_process import running
 from tests.support.libraries import DOCUMENTS, LIBRARY, Libraries
 from tests.support.live_task import LLM_COSTS, TASKS, LiveTask, status_path, until
 from tests.support.platform import Platform, Received, Reply, problem
 
 PACKAGE: Final = Path(__file__).parents[1]
 README: Final = (PACKAGE / "README.md").read_text()
-EXAMPLES: Final = sorted((PACKAGE / "examples").glob("*.py"))
+EXAMPLES: Final = sorted((PACKAGE / "examples").rglob("*.py"))
+SERVED: Final = PACKAGE / "examples" / "serve_tools" / "tools.py"
+"""The scripts beside it import it, so it names no package."""
 FIRST: Final = "Run a first Task"
 UUID: Final = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
@@ -52,6 +58,11 @@ class Block:
     code: str
     output: str | None = None
     """What the README says that it prints."""
+
+    @property
+    def is_host(self) -> bool:
+        """It is a file of its own, which runs until it is told to stop."""
+        return "serve_tools()" in self.code
 
 
 def blocks_of(text: str) -> list[Block]:
@@ -76,6 +87,10 @@ def blocks_of(text: str) -> list[Block]:
 BLOCKS: Final = blocks_of(README)
 [MOCKED, LIVE] = [block for block in BLOCKS if block.section == FIRST]
 """The first example, and its two lines that make it live."""
+[TOOLS] = [block for block in BLOCKS if "def declare_tools(" in block.code]
+"""The file `tools.py`, which other blocks import."""
+[REFUND] = [block for block in BLOCKS if "def refund_order(" in block.code]
+"""The second Tool of `tools.py`."""
 SECTIONS: Final = list(dict.fromkeys(block.section for block in BLOCKS if block.section != FIRST))
 
 
@@ -164,9 +179,14 @@ async def reads_the_stock(agent: Agent, task: LiveTask, body: Mapping[str, JsonV
 
 
 async def refunds_twice(agent: Agent, task: LiveTask, body: Mapping[str, JsonValue]) -> None:
-    answers = [await agent.call(task, "refund_order", {"order": "1042"}) for _ in range(2)]
-    refused = await agent.call(task, "refund_order", {"order": "9999"})
-    task.complete("\n".join(map(str, [*answers, refused])))
+    asked = [("user:ana", "1042"), ("user:ana", "1042"), ("user:ana", "9999"), ("user:ben", "1042")]
+    answers = [await agent.call(task, "refund_order", {"order_id": order}, started_by=who) for who, order in asked]
+    task.complete("\n".join(map(str, answers)))
+
+
+async def reads_the_order(agent: Agent, task: LiveTask, body: Mapping[str, JsonValue]) -> None:
+    whose = "service_account:stock-desk"
+    task.complete(str(await agent.call(task, "read_order", {"order_id": "1042"}, started_by=whose)))
 
 
 def drafts(order: str) -> Script:
@@ -231,7 +251,7 @@ SCRIPTS: Final[dict[str, Script]] = {
     "Draft a reply to the late delivery of order 1044.": drafts("1044"),
     "Can we ship 12 units of chair-01 today?": reads_the_stock,
     # The tests of its functions
-    "Refund orders 1042 and 9999.": refunds_twice,
+    "Refund orders.": refunds_twice,
     "What do we sell?": says("Chairs."),
     # The examples
     "Write a short poem.": says("Roses are red.", "Roses ", "are blue"),
@@ -244,6 +264,7 @@ SCRIPTS: Final[dict[str, Script]] = {
     "How many units of sku-widget are in stock?": uses_the_shop,
     "Reserve 5 units of sku-widget for order 42, then say how many are left.": uses_the_shop,
     "Set the price of sku-gadget to 90000 cents.": uses_the_shop,
+    "What is the state of order 1042?": reads_the_order,
     "Summarize the attached document and list its main sections.": says("One section."),
 }
 
@@ -269,12 +290,15 @@ async def owns_task(person_id: str, task_id: str) -> bool:
     return OWNERS.get(task_id) == person_id
 
 
-async def owner_of(task_id: str) -> str:
-    return OWNERS[task_id]
+async def customer_of(ctx: ToolContext) -> str | None:
+    """Find the visitor by the Task when the website started it, and anybody else by their own ID."""
+    if ctx.started_by.id == "service_account:web-shop":
+        return OWNERS.get(ctx.task_id)
+    return ctx.started_by.id.removeprefix("user:")
 
 
 async def has_ordered(person_id: str, order: str) -> bool:
-    return (person_id, order) == ("ann", "1042")
+    return (person_id, order) == ("ana", "1042")
 
 
 async def pay_once(key: str, order: str) -> None:
@@ -282,7 +306,13 @@ async def pay_once(key: str, order: str) -> None:
         PAID.append(key)
 
 
-THEIRS: Final = (save_owner, owns_task, owner_of, has_ordered, pay_once)
+THEIRS: Final = (save_owner, owns_task, customer_of, has_ordered, pay_once)
+
+
+def tools_file() -> str:
+    """The file `tools.py`, with both Tools in `declare_tools()`."""
+    imports, function = REFUND.code.split("\n\n\n")
+    return f"{imports}\n{TOOLS.code}\n{indent(function, '    ')}"
 
 
 # The first example
@@ -383,6 +413,11 @@ class Reader:
         return self.module
 
     async def run(self, block: Block) -> None:
+        if block is TOOLS or block is REFUND:
+            return  # In `tools.py`
+        if block.is_host:
+            await self._serve(block)
+            return
         for name, value in self._settings.items():
             self._monkeypatch.setenv(name, value)
         before = set(vars(self.module))
@@ -395,6 +430,15 @@ class Reader:
         self.said = UUID.sub("ID", self._capsys.readouterr().out)
         if block.output is not None:
             assert self.said == shown(block)
+
+    async def _serve(self, block: Block) -> None:
+        """Run a host as the file that it is, until the signal of the README."""
+        script = Path("host.py")
+        await asyncio.to_thread(script.write_text, block.code)
+        async with running(script, self._settings) as host:
+            await until(lambda: host.is_serving)
+            host.signal(signal.SIGTERM)
+            assert await host.ended() == 0
 
     async def _call(self, function: FunctionType) -> None:
         # As in a script, no event loop runs around a block that waits for nothing: it can call `asyncio.run()`.
@@ -412,6 +456,9 @@ async def reader(
     monkeypatch.chdir(tmp_path)
     for name in ("2025.pdf", "2026.pdf"):
         (tmp_path / name).write_text(name)
+    (tmp_path / "tools.py").write_text(tools_file())
+    monkeypatch.syspath_prepend(tmp_path)
+    vars(importlib.import_module("tools")).update({function.__name__: function for function in THEIRS})
     LiveTask(platform, "order-1042-supplier").complete(None, DECISION)
     platform.on("analytics", "GET", status_path("order-1042-supplier"), lambda _: Reply(200, OUTCOME))
     platform.on("analytics", "POST", LLM_COSTS, lambda _: Reply(200, COSTS))
@@ -431,18 +478,34 @@ async def test_the_types_of_the_blocks_are_right(tmp_path: Path) -> None:
     lines = [""] * README.count("\n")
     lines[0] = f"from tests.test_readme import {', '.join(function.__name__ for function in THEIRS)}"
     section = FIRST
+    modules = [tmp_path / "README.py"]
     for block in BLOCKS:
+        if block.is_host or block is TOOLS:
+            modules.append(tmp_path / f"line_{block.line}.py")
+            modules[-1].write_text(block.code)
+            continue
         if block.section != section:
             # On the line of the fence. Each section stands alone.
             section, lines[block.line - 2] = block.section, f"async def line_{block.line}() -> None:"
         for number, line in enumerate(block.code.splitlines(), start=block.line - 1):
             lines[number] = line if section == FIRST or line == "" else f"    {line}"
-    module = tmp_path / "README.py"
-    module.write_text("\n".join(lines))
+    modules[0].write_text("\n".join(lines))
     python = sys.executable
     # Not `ran()`: what the checker refuses is the message of this test.
     checking = await asyncio.create_subprocess_exec(
-        *(python, "-m", "ty", "check", "--python", python, "--project", PACKAGE, "--output-format", "concise", module),
+        *(
+            python,
+            "-m",
+            "ty",
+            "check",
+            "--python",
+            python,
+            "--project",
+            PACKAGE,
+            "--output-format",
+            "concise",
+            *modules,
+        ),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
     )
@@ -480,11 +543,10 @@ async def test_a_batch_loses_nothing_to_one_failure_and_starts_nothing_twice(rea
 
 async def test_the_same_refund_under_two_calls_pays_once_and_only_for_the_person_who_asks(reader: Reader) -> None:
     readme = await reader.read("Let a Task call your functions")
-    OWNERS["refund-of-ann"] = "ann"
-    task = await readme.sdk.ask("Refund orders 1042 and 9999.", task_id="refund-of-ann")
+    task = await readme.sdk.ask("Refund orders.")
     refunded = "Order 1042 is refunded."
     refused = "Refused: this person did not place this order."
-    assert await task.result() == f"{refunded}\n{refunded}\n{refused}"
+    assert await task.result() == f"{refunded}\n{refunded}\n{refused}\n{refused}"
     assert PAID == ["refund-1042"]
 
 
@@ -499,8 +561,7 @@ async def test_a_task_that_was_handed_over_stops_when_the_person_leaves(
     work = asyncio.create_task(readme.research("Read every contract."))
     await until(lambda: agent.tasks.keys() - before)
     [task_id] = agent.tasks.keys() - before
-    # One reader answers the calls of the functions, and `result()` is the other.
-    await until(lambda: agent.tasks[task_id].readers == 2)
+    await until(lambda: agent.tasks[task_id].readers == 1)
     work.cancel()
     with pytest.raises(asyncio.CancelledError):
         await work
@@ -534,6 +595,7 @@ PRINTS: Final[dict[str, str]] = {
         "Library ID: agent/stock-desk/library-management/ID\nsynthetic-policy.txt: ready\n"
         "The Library stays until a person who can delete it does so in the Dashboard.\n"
     ),
+    "serve_tools/try.py": "user:ana shipped on 18 December\nuser:ben No such order for this account.\n",
     "streaming_minimal.py": "Roses are blue\n[corrected]\nRoses are red.\n",
     "streaming_web_ui_pattern.py": (
         "[waiting] \n[writing] They built\n[writing] They built a desk.\n[complete] They built a desk.\n"
@@ -551,10 +613,26 @@ async def test_each_example_prints_what_its_task_gives(
         arguments = [tmp_path / "offer.txt"]
         (tmp_path / "offer.txt").write_text("Four desks.")
     example = PACKAGE / "examples" / name
-    printed, log = await ran(sys.executable, "-W", "error", example, *arguments, env=settings(platform), agent=agent)
+    # This one needs no account.
+    env = None if name == "serve_tools/try.py" else settings(platform)
+    printed, log = await ran(sys.executable, "-W", "error", example, *arguments, env=env, agent=agent)
     assert printed == PRINTS[name]
     # An error of a function is whole in the log alone.
     assert ("not-a-real-password" in log) if name == "inventory_agent.py" else (log == "")
+
+
+async def test_two_hosts_of_the_example_serve_another_process_and_one_answers_after_the_other_stops(
+    platform: Platform, agent: Agent
+) -> None:
+    folder, env = PACKAGE / "examples" / "serve_tools", settings(platform)
+    async with running(folder / "host.py", env) as first, running(folder / "host.py", env) as second:
+        await until(lambda: first.is_serving and second.is_serving)
+        for host in (first, second):
+            answered = await ran(sys.executable, "-W", "error", folder / "ask.py", env=env, agent=agent)
+            assert answered == ("shipped on 18 December\n", "")
+            if host is first:
+                first.signal(signal.SIGINT)
+                assert await first.ended() == 0
 
 
 SITE: Final = "follow_task.py"
@@ -621,10 +699,11 @@ async def test_the_site_refuses_a_stranger_another_site_and_the_task_of_somebody
 
 
 def test_every_example_runs_here() -> None:
-    assert {one.name for one in EXAMPLES} == {*PRINTS, SITE}
+    folder = {f"serve_tools/{name}.py" for name in ("tools", "host", "ask")}
+    assert {str(one.relative_to(PACKAGE / "examples")) for one in EXAMPLES} == {*PRINTS, SITE, *folder}
 
 
-@pytest.mark.parametrize("example", EXAMPLES, ids=lambda example: example.name)
+@pytest.mark.parametrize("example", [one for one in EXAMPLES if one != SERVED], ids=lambda example: example.name)
 def test_an_example_names_the_packages_that_it_imports_and_no_other(example: Path) -> None:
     source = example.read_text()
     header = re.match(r"# /// script\n((?:#.*\n)+?)# ///\n", source)
@@ -639,7 +718,7 @@ def test_an_example_names_the_packages_that_it_imports_and_no_other(example: Pat
         elif isinstance(node, ast.ImportFrom):
             imported.add(node.module or "")
     owners = packages_distributions()
-    names = {name.partition(".")[0] for name in imported} - sys.stdlib_module_names
+    names = {name.partition(".")[0] for name in imported} - sys.stdlib_module_names - {SERVED.stem}
     assert {Requirement(one).name for one in settings["dependencies"]} == {
         owner for name in names for owner in owners.get(name, [name])
     }

@@ -6,7 +6,7 @@ from collections.abc import Mapping
 
 from pydantic import JsonValue
 
-from tests.support.live_task import TASKS, LiveTask
+from tests.support.live_task import TASKS, LiveTask, until
 from tests.support.platform import Platform, Received, Reply, problem
 
 
@@ -19,23 +19,27 @@ class PlayedAgent:
         self.tasks: dict[str, LiveTask] = {}
         self.stopped: list[str] = []
         self._platform = platform
-        self._answers: dict[str, asyncio.Future[JsonValue]] = {}
         self._plays: list[asyncio.Task[None]] = []
         platform.on("http-bridge", "POST", TASKS, self._take)
-        platform.on("http-bridge", "POST", "/v1/hpke/agent/registration", lambda _: Reply(202))
         platform.on("http-bridge", "POST", re.compile(r"/stop$"), self._stop)
 
     async def play(self, task: LiveTask, body: Mapping[str, JsonValue]) -> None:
         """Do one Task, from its request to its end."""
         raise NotImplementedError
 
-    async def call(self, task: LiveTask, name: str, inputs: Mapping[str, object]) -> JsonValue:
+    async def call(
+        self,
+        task: LiveTask,
+        name: str,
+        inputs: Mapping[str, JsonValue],
+        *,
+        started_by: str = "service_account:web-shop",
+    ) -> JsonValue:
         """Call a declared function, and give what the model reads."""
-        call_id = f"call-{len(self._answers)}"
-        answer = self._answers[call_id] = asyncio.get_running_loop().create_future()
-        # The time limit of the declaration ends the function first, however busy this computer is.
-        task.call(name, inputs, call_id=call_id)
-        return await answer
+        run = await self._platform.tool_calls.offer(name, inputs, task_id=task.id, started_by=started_by)
+        await until(lambda: run.results)
+        [result] = run.results
+        return result["output" if result["type"] == "success" else "message"]
 
     def end(self) -> None:
         """Raise what `play` raised."""
@@ -46,10 +50,7 @@ class PlayedAgent:
     def _take(self, request: Received) -> Reply:
         body = request.body
         assert isinstance(body, dict)
-        if body["type"] == "tool_results":
-            for one in body["tool_results"]:
-                self._answers[one["tool_call_id"]].set_result(one["output" if one["type"] == "success" else "message"])
-        elif body["task_id"] not in self.asked:
+        if body["task_id"] not in self.asked:
             self.asked[body["task_id"]] = body
             task = self.tasks[body["task_id"]] = LiveTask(self._platform, body["task_id"])
             self._plays.append(asyncio.create_task(self._play(task, body)))

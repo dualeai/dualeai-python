@@ -15,7 +15,8 @@ from dualeai.libraries import LibrariesClient
 from dualeai.page_response import TaskPage
 from dualeai.response import AgentResponse
 from dualeai.sdk import DualeAISDK, create_sdk
-from dualeai.tool_context import ToolContext
+from dualeai.tool_context import TaskParticipant, ToolContext
+from dualeai.tools.errors import TryAnotherHost
 from dualeai.types import (
     Capability,
     ErrorCode,
@@ -72,9 +73,11 @@ __all__ = [
     "TaskLLMCost",
     "TaskOutcome",
     "TaskPage",
+    "TaskParticipant",
     "TaskStopAccepted",
     "TaskStoppedError",
     "ToolContext",
+    "TryAnotherHost",
     "__version__",
     "create_sdk",
 ]

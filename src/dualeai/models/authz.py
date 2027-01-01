@@ -228,8 +228,6 @@ class AuthzPermissionAction(StrEnum):
     agent_create = "agent:create"
     agent_create_task = "agent:create_task"
     agent_delete = "agent:delete"
-    agent_deregister_process = "agent:deregister_process"
-    agent_heartbeat = "agent:heartbeat"
     agent_manage_tools = "agent:manage_tools"
     agent_read = "agent:read"
     agent_read_task = "agent:read_task"
@@ -286,12 +284,10 @@ class AuthzPermissionAction(StrEnum):
             AuthzPermissionAction.agent_create: "Create an Agent Identity",
             AuthzPermissionAction.agent_create_task: "Create a Task",
             AuthzPermissionAction.agent_delete: "Delete an Agent Identity",
-            AuthzPermissionAction.agent_deregister_process: "Deregister an SDK process",
-            AuthzPermissionAction.agent_heartbeat: "Send an SDK heartbeat",
             AuthzPermissionAction.agent_manage_tools: "Assign Tool Sources to an Agent Identity",
             AuthzPermissionAction.agent_read: "Read an Agent Identity",
             AuthzPermissionAction.agent_read_task: "Read a Task",
-            AuthzPermissionAction.agent_register_tools: "Register an SDK Tool catalog",
+            AuthzPermissionAction.agent_register_tools: "Host Tools",
             AuthzPermissionAction.agent_stop_task: "Stop a Task",
             AuthzPermissionAction.agent_update: "Update an Agent Identity",
             AuthzPermissionAction.agent_view_memory: "Read an Agent Identity's memory",
@@ -341,16 +337,14 @@ class AuthzPermissionAction(StrEnum):
     @property
     def description(self) -> str:
         return {
-            AuthzPermissionAction.agent_continue_task: "Posts Tool Results into a running Task, or starts a continuation Task. A continuation Task inherits its parent Task's history and runs under the parent's Agent Identity. Each request answers with an event stream: posting Tool Results answers with the running Task's stream, and starting a continuation answers with the new Task's stream. Each stream needs `agent:read_task` on its Task. Starting a continuation also needs `agent:read_task` on its parent.",
+            AuthzPermissionAction.agent_continue_task: "Starts a continuation Task, which inherits its parent Task's history and runs under the parent's Agent Identity. It also needs `agent:read_task` on the parent, and on the new Task to read its events.",
             AuthzPermissionAction.agent_create: "Creates an Agent Identity, which runs your Tasks.",
-            AuthzPermissionAction.agent_create_task: "Starts a Task on an Agent Identity. The request answers with the new Task's event stream, so it also needs `agent:read_task` on that Task.",
+            AuthzPermissionAction.agent_create_task: "Starts a Task on an Agent Identity. Reading the new Task's events also needs `agent:read_task` on that Task.",
             AuthzPermissionAction.agent_delete: "Deletes an Agent Identity with its supplied service account, and recovers a deleted one.",
-            AuthzPermissionAction.agent_deregister_process: "Reports that one SDK process is shutting down.",
-            AuthzPermissionAction.agent_heartbeat: "Lets an SDK process keep its registered Tools available.",
             AuthzPermissionAction.agent_manage_tools: "Assigns and withdraws the Tool Sources that one Agent Identity can call.",
-            AuthzPermissionAction.agent_read: "Reads one Agent Identity, with the Tools assigned to it and its model cost. It also reads the outcomes and Effects of the Tool Calls that the Agent Identity's Tasks made, including calls to SDK Tools that another Agent Identity hosts. SDK Tools are your own functions, which an SDK Tool Host runs. Each Effect count leads to the Tasks behind it: a Task appears only when you can also read it with `agent:read_task`, and the others appear only as a number. Reading its memory needs `agent:view_memory`.",
+            AuthzPermissionAction.agent_read: "Reads one Agent Identity, with the Tools assigned to it and its model cost. It also reads the outcomes and Effects of the Tool Calls that the Agent Identity's Tasks made. Each Effect count leads to the Tasks behind it: a Task appears only when you can also read it with `agent:read_task`, and the others appear only as a number. Reading its memory needs `agent:view_memory`.",
             AuthzPermissionAction.agent_read_task: "Reads a Task: its event stream, its result, and its Analytics records. An Executor is one part of a Task's work. Reading the memory that an Executor of the Task started with also needs `agent:view_memory`.",
-            AuthzPermissionAction.agent_register_tools: "Registers the complete Tool catalog an SDK process offers for an Agent Identity.",
+            AuthzPermissionAction.agent_register_tools: "Runs SDK Tools for an Agent Identity: declares them, receives their Tool Calls, and answers them. Each Tool Call shows its arguments, and who started the Task. Whoever has it can read every Tool Call to the Agent Identity's SDK Tools.",
             AuthzPermissionAction.agent_stop_task: "Requests a Stop of a Task and of the work started under it.",
             AuthzPermissionAction.agent_update: "Changes an Agent Identity's name or description.",
             AuthzPermissionAction.agent_view_memory: "Reads what an Agent Identity learned from its Tasks: its current memory, and the memory that each Executor of its Tasks started with. Reading an Executor's starting memory also needs `agent:read_task` on that Task. Memory can hold personal data.",
@@ -406,7 +400,7 @@ class AuthzPermissionAction(StrEnum):
                 {
                     "const": "agent:continue_task",
                     "title": "Continue a Task",
-                    "description": "Posts Tool Results into a running Task, or starts a continuation Task. A continuation Task inherits its parent Task's history and runs under the parent's Agent Identity. Each request answers with an event stream: posting Tool Results answers with the running Task's stream, and starting a continuation answers with the new Task's stream. Each stream needs `agent:read_task` on its Task. Starting a continuation also needs `agent:read_task` on its parent.",
+                    "description": "Starts a continuation Task, which inherits its parent Task's history and runs under the parent's Agent Identity. It also needs `agent:read_task` on the parent, and on the new Task to read its events.",
                 },
                 {
                     "const": "agent:create",
@@ -416,22 +410,12 @@ class AuthzPermissionAction(StrEnum):
                 {
                     "const": "agent:create_task",
                     "title": "Create a Task",
-                    "description": "Starts a Task on an Agent Identity. The request answers with the new Task's event stream, so it also needs `agent:read_task` on that Task.",
+                    "description": "Starts a Task on an Agent Identity. Reading the new Task's events also needs `agent:read_task` on that Task.",
                 },
                 {
                     "const": "agent:delete",
                     "title": "Delete an Agent Identity",
                     "description": "Deletes an Agent Identity with its supplied service account, and recovers a deleted one.",
-                },
-                {
-                    "const": "agent:deregister_process",
-                    "title": "Deregister an SDK process",
-                    "description": "Reports that one SDK process is shutting down.",
-                },
-                {
-                    "const": "agent:heartbeat",
-                    "title": "Send an SDK heartbeat",
-                    "description": "Lets an SDK process keep its registered Tools available.",
                 },
                 {
                     "const": "agent:manage_tools",
@@ -441,7 +425,7 @@ class AuthzPermissionAction(StrEnum):
                 {
                     "const": "agent:read",
                     "title": "Read an Agent Identity",
-                    "description": "Reads one Agent Identity, with the Tools assigned to it and its model cost. It also reads the outcomes and Effects of the Tool Calls that the Agent Identity's Tasks made, including calls to SDK Tools that another Agent Identity hosts. SDK Tools are your own functions, which an SDK Tool Host runs. Each Effect count leads to the Tasks behind it: a Task appears only when you can also read it with `agent:read_task`, and the others appear only as a number. Reading its memory needs `agent:view_memory`.",
+                    "description": "Reads one Agent Identity, with the Tools assigned to it and its model cost. It also reads the outcomes and Effects of the Tool Calls that the Agent Identity's Tasks made. Each Effect count leads to the Tasks behind it: a Task appears only when you can also read it with `agent:read_task`, and the others appear only as a number. Reading its memory needs `agent:view_memory`.",
                 },
                 {
                     "const": "agent:read_task",
@@ -450,8 +434,8 @@ class AuthzPermissionAction(StrEnum):
                 },
                 {
                     "const": "agent:register_tools",
-                    "title": "Register an SDK Tool catalog",
-                    "description": "Registers the complete Tool catalog an SDK process offers for an Agent Identity.",
+                    "title": "Host Tools",
+                    "description": "Runs SDK Tools for an Agent Identity: declares them, receives their Tool Calls, and answers them. Each Tool Call shows its arguments, and who started the Task. Whoever has it can read every Tool Call to the Agent Identity's SDK Tools.",
                 },
                 {
                     "const": "agent:stop_task",

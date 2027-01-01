@@ -27,11 +27,13 @@ from dualeai import (
     TaskLLMCost,
     TaskOutcome,
     TaskPage,
+    TaskParticipant,
     TaskStopAccepted,
     TaskStoppedError,
     ToolContext,
     create_sdk,
 )
+from dualeai.testing import create_mock_sdk
 
 T = TypeVar("T")
 SOON = timedelta(seconds=5)
@@ -146,6 +148,8 @@ async def functions(sdk: DualeAISDK) -> None:
     @sdk.tool(description="Count the units.", timeout=SOON)
     async def units(sku: str, ctx: ToolContext) -> int:
         assert_type(ctx.remaining_seconds(), float)
+        assert_type(ctx.started_by.id, str)
+        assert_type(ctx.corrected_by, tuple[TaskParticipant, ...])
         return len(sku + ctx.task_id)
 
     @sdk.tool(name="hours", description="Say when the shop opens.", timeout=SOON)
@@ -155,7 +159,17 @@ async def functions(sdk: DualeAISDK) -> None:
     # The function stays what it was.
     assert_type(opening_hours(), str)
     # A test calls it with a `ToolContext` of its own.
-    await units("sku-1042", ToolContext(task_id="order-1042", tool_call_id="call-1", timeout=SOON))
+    ann = TaskParticipant(id="user:ann")
+    await units("sku-1042", ToolContext(task_id="order-1042", tool_call_id="call-1", timeout=SOON, started_by=ann))
+    assert_type(await sdk.serve_tools(), None)
+
+
+async def functions_by_hand() -> None:
+    sdk = create_mock_sdk()
+    ann = TaskParticipant(id="user:ann")
+    answer = await sdk.call_tool("units", {"sku": "sku-1042"}, task_id="order-1042", started_by=ann)
+    assert_type(answer, str | dict[str, JsonValue])
+    assert_type(sdk.tools, tuple[dict[str, JsonValue], ...])
 
 
 def why_it_stopped(error: TaskStoppedError) -> str:
@@ -189,6 +203,8 @@ async def refused(sdk: DualeAISDK, schema: Mapping[str, object]) -> None:
     sdk.tool(description="x", timeout=5)  # type: ignore
     create_sdk("dualeai_0")  # type: ignore
     create_sdk(agent="invoice-review")  # type: ignore
+    # A real client calls no function by hand.
+    await sdk.call_tool("units", {})  # type: ignore
 
 
 def refused_of_what_was_read(outcome: TaskOutcome, cost: TaskLLMCost) -> None:

@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["dualeai~=0.5.0", "fastapi~=0.115", "pydantic~=2.12", "uvicorn~=0.34"]
+# dependencies = ["dualeai~=0.6.0", "fastapi~=0.115", "pydantic~=2.12", "uvicorn~=0.34"]
 # ///
 """A page that delegates a Task and follows it: uv run examples/follow_task.py, then http://localhost:8000.
 

@@ -16,9 +16,10 @@ from enum import Enum
 from functools import cache
 from typing import Annotated, Union, get_args, get_origin
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, create_model
+from annotated_types import MaxLen
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError, create_model
 from pydantic_core import from_json
-from typing_extensions import TypeAliasType, TypeVar
+from typing_extensions import TypeAliasType, TypeForm, TypeVar
 
 from dualeai.exceptions import DualeAIConnectionError
 
@@ -71,6 +72,22 @@ def property_names(part: JsonValue) -> frozenset[str]:
     fields = part.get("properties")
     own = frozenset(fields if isinstance(fields, dict) else ())
     return own.union(*(property_names(one) for one in part.values()))
+
+
+def most_characters(model: type[BaseModel], field: str) -> int:
+    """Read how long a text can be for Duale AI."""
+    return next(rule.max_length for rule in model.model_fields[field].metadata if isinstance(rule, MaxLen))
+
+
+def largest(size: TypeForm[int]) -> int:
+    """Read how large a size can be for Duale AI."""
+    return TypeAdapter(size).json_schema()["maximum"]
+
+
+def wire_bytes(message: BaseModel) -> bytes:
+    """Write one message as it travels."""
+    # `serialize_as_any` writes each value by the type that it has. Otherwise, the model tries each type of JSON.
+    return message.model_dump_json(by_alias=True, exclude_unset=True, serialize_as_any=True).encode()
 
 
 def checked_request(model: type[ModelT], fields: Mapping[str, object], names: Mapping[str, str]) -> ModelT:

@@ -1,19 +1,18 @@
-"""Sends every encrypted request, and every file.
+"""Sends every encrypted request and every file, and opens each encrypted WebSocket.
 
-What a service reads travels inside an encrypted request (HPKE, RFC 9180), so that whoever stands on the way sees
-neither its path nor its content. The key of a service is used only when one of the trusted roots signed it. Files use
-HTTPS alone. So does the exchange of the credential, which leaves from `_platform_token.py` with the session and the
-proxy of this module.
+What a service reads travels inside the encryption (HPKE, RFC 9180), so that whoever stands on the way sees neither its
+path nor its content. The key of a service is used only when one of the trusted roots signed it. Files use HTTPS alone.
+So does the exchange of the credential, which leaves from `_platform_token.py` with the session and the proxy of this
+module.
 """
 
 import asyncio
-import logging
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, TypeAlias
 from urllib.request import getproxies_environment, proxy_bypass
 
 import aiohttp
@@ -24,9 +23,12 @@ from hpke_http.middleware.aiohttp import (  # noqa: TID251 -- this is the module
     HPKEClientSession,
     HPKEEndpoint,
     HPKEStreamResponse,
+    HPKEWebSocket,
+    HPKEWebSocketRefusedError,
 )
 from hpke_http.protocol import ProtocolError, ServerKey  # noqa: TID251 -- this is the module
 from hpke_http.transport import TransportError  # noqa: TID251 -- this is the module
+from typing_extensions import TypeVar
 from yarl import URL
 
 from dualeai._failures import (
@@ -35,11 +37,12 @@ from dualeai._failures import (
     foreign_answer,
     lost,
     outer_failure,
+    refusal_error,
     system_word,
     unopened,
     unreachable,
 )
-from dualeai._wire import clock_gap
+from dualeai._log import log
 from dualeai.events.transport import OutgoingRequest, Service, StorageAnswer, Target
 from dualeai.exceptions import BusinessError, ConfigurationError, DualeAIError
 from dualeai.types import ErrorCode
@@ -49,7 +52,10 @@ if TYPE_CHECKING:
     from dualeai._platform_token import Credentials, PlatformToken
     from dualeai.config import TrustedRoots
 
-log = logging.getLogger("dualeai")
+T = TypeVar("T")
+
+Socket: TypeAlias = HPKEWebSocket
+"""An open WebSocket. The encryption answers and sends its pings itself."""
 
 USER_AGENT: Final = f"dualeai-python/{__version__}"
 DUALE_AI_ENDPOINT: Final = "https://api.beta.duale.ai"
@@ -62,6 +68,12 @@ less answers 413."""
 _FAILURES: Final = (TransportError, ProtocolError, aiohttp.ClientError, OSError)
 """What the encryption, the HTTP library and the system raise. A timeout is an `OSError`."""
 
+_UNHEARD: Final = ("outer_status", "outer_subprotocol", "network_error")
+"""The codes of a WebSocket that nobody answered: something on the way refused it, or it was lost."""
+
+_GOODBYE: Final = timedelta(seconds=1)
+"""For the goodbye of the other side. One that it no longer hears must not hold what comes next."""
+
 _KEY_ON_THE_WAY: Final = (
     "If that is done, something on the way, such as a proxy, changes the key or gives an old one: check it. If it "
     "replaced the key, it could read the service token too: replace the token."
@@ -70,8 +82,10 @@ _KEY_ON_THE_WAY: Final = (
 
 @dataclass
 class _ServiceKey:
-    """The public key of one service, kept as long as its record says, with the requests that use its session."""
+    """The public key of one service, kept as long as its record says, with the requests and WebSockets that use it."""
 
+    # TODO: a client made for each request asks for the key each time, although the process keeps its credential.
+    # hpke-http takes no key that another endpoint read: share it like the credential once it does.
     source: HPKEEndpoint
     users: int = 0
 
@@ -79,42 +93,132 @@ class _ServiceKey:
 class HttpTransport:
     """The real way out. It belongs to the event loop that makes it."""
 
-    def __init__(self, endpoint: str, credentials: "Credentials", agent_id: str | None, roots: "TrustedRoots") -> None:
+    def __init__(
+        self,
+        endpoint: str,
+        credentials: "Credentials",
+        agent_id: str | None,
+        roots: "TrustedRoots",
+        *,
+        names_file: bool,
+    ) -> None:
         self._endpoint = endpoint
         self._credentials = credentials
         self._agent_id = agent_id
         """`None` for the ID of the token's service account: the one supplied with an Agent has the ID of this Agent."""
         self._roots = roots
+        self._names_file = names_file
+        """Whether an error shows the path of the file of roots. The clients of one host can each have the same roots in
+        another file."""
         # Finds a process that still trusts an old root, after an installation has changed it.
         log.debug(
             "The SDK uses a key of %s only when one of these roots signed it: %s.",
             endpoint,
             ", ".join(roots.fingerprints),
         )
-        # Without a limit: each reader of a Task holds one connection.
+        # Without a limit: each reader of a Task holds one connection. The library keeps an idle one for a few seconds.
+        # Not longer: HTTP/1.1 has no sign of life to ask for, and a request on a dead one waits for its whole limit.
         self._connector = aiohttp.TCPConnector(limit=0)
         self._keys: dict[Service, _ServiceKey] = {}
-        self._clock_gap = timedelta(0)
-        """How far Duale AI is ahead of the clock of this computer. An encrypted answer alone can tell."""
+
+    def send(
+        self, service: Service, request: Callable[[Target], OutgoingRequest]
+    ) -> AbstractAsyncContextManager[HPKEStreamResponse]:
+        """Give what came back inside the encryption, whatever its status. Renews a refused credential once itself."""
+
+        def ask(client: HPKEClientSession, target: Target) -> AbstractAsyncContextManager[HPKEStreamResponse]:
+            one = request(target)
+            # The service reads it. Outside, the encryption library takes no header of ours.
+            headers = {"user-agent": USER_AGENT}
+            if one.body is not None:
+                headers["content-type"] = "application/json"
+                if len(one.body) > _MAX_REQUEST_BYTES:
+                    raise BusinessError(
+                        f"The request has {len(one.body)} bytes, which is too large. {SEND_LESS}",
+                        code=ErrorCode.request_body_too_large,
+                    )
+            if one.last_event_id is not None:
+                headers["last-event-id"] = one.last_event_id
+            return client.stream(one.method, self._endpoint + one.path, headers=headers, data=one.body)
+
+        return self._answer(service, ask, patience=None)
+
+    async def prepare(self, service: Service) -> None:
+        """Get the key, by the connection that the next request uses. Raises nothing.
+
+        Not the credential: the host asks for it at the same time, and the process shares it.
+        """
+        with suppress(*_FAILURES, DualeAIError):
+            async with self._key_of(service) as key:
+                await key.source.get_key()
 
     @asynccontextmanager
-    async def send(
-        self, service: Service, request: Callable[[Target], OutgoingRequest]
-    ) -> AsyncGenerator[HPKEStreamResponse, None]:
-        """Give what came back inside the encryption, whatever its status. Renews a refused credential once itself."""
+    async def socket(
+        self, service: Service, path: Callable[[Target], str], *, patience: timedelta, within: timedelta
+    ) -> AsyncGenerator[tuple[Socket, Target] | None, None]:
+        """Open a WebSocket, and say goodbye on it at the end. A refusal of the service raises, as the one of a request.
+
+        `None` when nobody answered, although the key of the service can be read just after: something on the way
+        refuses WebSockets alone, or this one was lost. `patience` is for the credential and the key, `within` for the
+        WebSocket.
+        """
+
+        @asynccontextmanager
+        async def ask(
+            client: HPKEClientSession, target: Target
+        ) -> AsyncGenerator[tuple[Socket, Target] | HPKEWebSocketRefusedError | None, None]:
+            url, headers = self._endpoint + path(target), {"user-agent": USER_AGENT}
+            opened: tuple[Socket, Target] | HPKEWebSocketRefusedError | None = None
+            try:
+                opened = await client.ws_connect(url, headers=headers, open_timeout_s=within.total_seconds()), target
+            except HPKEWebSocketRefusedError as refusal:
+                opened = refusal
+            except (TransportError, TimeoutError) as error:
+                if isinstance(error, TransportError) and error.code not in _UNHEARD:
+                    raise
+                log.debug("The WebSocket did not open: %s.", _word(error))
+            yield opened
+
+        async with self._answer(service, ask, patience=patience) as opened:
+            if isinstance(opened, HPKEWebSocketRefusedError):
+                raise refusal_error(opened.status, opened.headers or {}, opened.body)
+            if opened is not None:
+                try:
+                    yield opened
+                finally:
+                    with suppress(TimeoutError):
+                        async with asyncio.timeout(_GOODBYE.total_seconds()):
+                            await opened[0].close()
+                return
+        async with self._key_of(service) as key:
+            self._forget(service, key)
+            # It raises as any other request does.
+            async with self._answer(service, lambda *_: nullcontext(), patience=patience):
+                pass
+        yield None
+
+    @asynccontextmanager
+    async def _answer(
+        self,
+        service: Service,
+        ask: Callable[[HPKEClientSession, Target], AbstractAsyncContextManager[T]],
+        *,
+        patience: timedelta | None,
+    ) -> AsyncGenerator[T, None]:
+        """Give what `ask` gets, with a credential and a key that the service takes: each is renewed once."""
         answered = False
         try:
             for last in (False, True):
                 async with self._key_of(service) as key:
-                    # At the same time: the first request needs both, and the next ones have them.
-                    token, _ = await asyncio.gather(self._credentials.get(), key.source.get_key())
+                    token = await self._ready(service, key, patience)
                     target = Target(token.tenant_id, self._agent_id or token.service_account_id)
                     try:
-                        async with self._exchange(key, token, request(target)) as answer:
+                        async with (
+                            # One for each: the credential is a value of it, so a renewal never disturbs what is open.
+                            HPKEClientSession(key.source, token.psk.get_secret_value(), token.psk_id) as client,
+                            ask(client, target) as answer,
+                        ):
                             if last or not _refuses_credential(answer) or not self._credentials.refused(token.psk_id):
-                                # A refusal of the encryption has none, except for a wrong date: the last gap stays.
-                                if "date" in answer.headers:
-                                    self._clock_gap = clock_gap(answer.headers["date"])
                                 answered = True
                                 yield answer
                                 return
@@ -123,14 +227,16 @@ class HttpTransport:
                             raise
                         # The credential is revoked, or the key of the service changed: it does not say which. Another
                         # call may have replaced each of them already.
-                        if self._keys.get(service) is key:
-                            del self._keys[service]
+                        self._forget(service, key)
                         self._credentials.refused(token.psk_id)
         except _FAILURES as error:
             # Raised after the `except`, not in it, nor `from None`: Python would keep the error of the library on ours,
             # and a crash reporter would show the address that it quotes.
-            failure = self._key_failure(error) or _failure(error, answered=answered)
+            failure = self._key_failure(error) or _failure(self._endpoint, error, answered=answered)
         raise failure
+
+    def _address_of(self, service: Service) -> str:
+        return f"{self._endpoint}/{service}/v1/hpke"
 
     def _key_failure(self, error: BaseException) -> DualeAIError | None:
         """Give the error of a key of a service that the SDK does not use, and what corrects it. `None` for another
@@ -156,9 +262,10 @@ class HttpTransport:
             case "untrusted_key":
                 fingerprints = ", ".join(self._roots.fingerprints)
                 if self._roots.file is not None:
+                    which = f"in {self._roots.file}" if self._names_file else "that the SDK trusts"
                     return ConfigurationError(
-                        f"{key} is signed by none of the roots in {self._roots.file} ({fingerprints}). Ask the "
-                        "administrator of the installation at this address for the file of its root public keys. "
+                        f"{key} is signed by none of the roots {which} ({fingerprints}). Ask the administrator of the "
+                        "installation at this address for the file of its root public keys. "
                         f"{_KEY_ON_THE_WAY}"
                     )
                 repair = "Install its latest release."
@@ -174,34 +281,33 @@ class HttpTransport:
                 )
         return None
 
-    @asynccontextmanager
-    async def _exchange(
-        self, key: _ServiceKey, token: "PlatformToken", request: OutgoingRequest
-    ) -> AsyncGenerator[HPKEStreamResponse, None]:
-        # The service reads it. Outside, the encryption library takes no header of ours.
-        headers = {"user-agent": USER_AGENT}
-        if request.body is not None:
-            headers["content-type"] = "application/json"
-            if len(request.body) > _MAX_REQUEST_BYTES:
-                raise BusinessError(
-                    f"The request has {len(request.body)} bytes, which is too large. {SEND_LESS}",
-                    code=ErrorCode.request_body_too_large,
-                )
-        if request.last_event_id is not None:
-            headers["last-event-id"] = request.last_event_id
-        url = self._endpoint + request.path
-        async with (
-            # One for each request: the credential is a value of it, so a renewal never disturbs an open stream.
-            HPKEClientSession(key.source, token.psk.get_secret_value(), token.psk_id) as client,
-            client.stream(request.method, url, headers=headers, data=request.body) as answer,
-        ):
-            yield answer
+    async def _ready(self, service: Service, key: _ServiceKey, patience: timedelta | None) -> "PlatformToken":
+        """Give the credential, once the key has come too."""
+        limit = asyncio.timeout(None if patience is None else patience.total_seconds())
+        try:
+            async with limit:
+                # At the same time: the first request needs both, and the next ones have them.
+                token, _ = await asyncio.gather(self._credentials.get(), key.source.get_key())
+                return token
+        except TimeoutError:
+            # The key has a limit of its own.
+            if patience is None or not limit.expired():
+                raise
+            # The library goes on with a request that nobody waits for, and the next try would wait for the same one.
+            self._forget(service, key)
+            failure = unreachable(self._endpoint, f"no answer in {patience.total_seconds():g} s")
+        raise failure
+
+    def _forget(self, service: Service, key: _ServiceKey) -> None:
+        """Have the next call read the key again. Another one may have done it already."""
+        if self._keys.get(service) is key:
+            del self._keys[service]
 
     @asynccontextmanager
     async def _key_of(self, service: Service) -> AsyncGenerator[_ServiceKey, None]:
         key = self._keys.get(service)
         if key is None:
-            url = f"{self._endpoint}/{service}/v1/hpke"
+            url = self._address_of(service)
             source = HPKEEndpoint(
                 url,
                 # One text holds them all.
@@ -216,7 +322,7 @@ class HttpTransport:
             yield key
         finally:
             key.users -= 1
-            # A key that was replaced leaves with its last request.
+            # A key that was replaced leaves with its last user.
             if key.users == 0 and self._keys.get(service) is not key:
                 await key.source.close()
 
@@ -224,7 +330,8 @@ class HttpTransport:
         """Send one part of a file to the address that Duale AI signed. No error quotes that address."""
         try:
             async with (
-                http_session(url, self._connector) as session,
+                # The caller counts the time in which nothing moves. A large part can take long.
+                http_session(url, self._connector, aiohttp.ClientTimeout(total=None)) as session,
                 session.put(
                     # The signature covers the address as it is written.
                     URL(url, encoded=True),
@@ -235,8 +342,6 @@ class HttpTransport:
                     # After a 307, aiohttp would announce a body that is already read, and wait for ever. After a 303,
                     # the answer to its `GET` would pass for a stored part.
                     allow_redirects=False,
-                    # The caller counts the time in which nothing moves. A large part can take long.
-                    timeout=aiohttp.ClientTimeout(total=None),
                 ) as answer,
             ):
                 return StorageAnswer(answer.status, answer.headers.get("ETag"), await answer.read())
@@ -244,11 +349,6 @@ class HttpTransport:
             # Raised after the `except`, as in `send()`: the error of the library quotes the signed address.
             failure = lost(f"The file storage of Duale AI could not be reached ({system_word(error)}).")
         raise failure
-
-    def now(self) -> datetime:
-        """Give the time at Duale AI."""
-        # The header has whole seconds: a gap that small says nothing.
-        return datetime.now(UTC) + (self._clock_gap if abs(self._clock_gap) > timedelta(seconds=2) else timedelta(0))
 
     async def close(self) -> None:
         """Close every connection."""
@@ -268,12 +368,15 @@ def refuses_roots(text: str) -> bool:
     return False
 
 
-def http_session(url: str, connector: aiohttp.BaseConnector | None) -> aiohttp.ClientSession:
+def http_session(
+    url: str, connector: aiohttp.BaseConnector | None, timeout: aiohttp.ClientTimeout
+) -> aiohttp.ClientSession:
     """Open a session for one address outside the encryption, without a cookie. Without a connector, it has its own."""
     return aiohttp.ClientSession(
         connector=connector,
         connector_owner=connector is None,
         cookie_jar=aiohttp.DummyCookieJar(),
+        timeout=timeout,
         proxy=_proxy_of(url),
     )
 
@@ -297,24 +400,42 @@ def _proxy_of(url: str) -> URL | None:
     return address
 
 
+def _outer_status(error: TransportError) -> int | None:
+    """Give the status of a refusal outside the encryption. On a WebSocket, a close code stands for it."""
+    if error.close_code is None:
+        return error.status_code
+    if error.close_code == aiohttp.WSCloseCode.INTERNAL_ERROR:
+        return HTTPStatus.SERVICE_UNAVAILABLE
+    return error.close_code - 4000
+
+
 def _is_unopened(error: TransportError) -> bool:
-    return error.code == "outer_status" and error.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+    return error.code.startswith("outer_") and _outer_status(error) == HTTPStatus.UNPROCESSABLE_ENTITY
 
 
-def _refuses_credential(answer: HPKEStreamResponse) -> bool:
+def _refuses_credential(answer: object) -> bool:
     """A route that asks for a stronger sign-in also answers 401, and a new credential does not repair that."""
-    challenge = answer.headers.get("www-authenticate", "")
+    if not isinstance(answer, HPKEStreamResponse | HPKEWebSocketRefusedError):
+        return False
+    challenge = (answer.headers or {}).get("www-authenticate", "")
     return answer.status == HTTPStatus.UNAUTHORIZED and "insufficient_user_authentication" not in challenge
 
 
-def _failure(error: BaseException, *, answered: bool) -> DualeAIError:
+def _word(error: TransportError | TimeoutError) -> str:
+    """Say why a WebSocket did not open. Never the text of the error, which can quote the password of a proxy."""
+    if isinstance(error, TransportError) and error.status_code is not None:
+        return f"HTTP {error.status_code}"
+    return error.code if isinstance(error, TransportError) and error.__cause__ is None else system_word(error)
+
+
+def _failure(endpoint: str, error: BaseException, *, answered: bool) -> DualeAIError:
     """Give the public error of any failure of a request."""
     if answered:
         return connection_lost(error)
-    if isinstance(error, TransportError) and error.status_code is not None:
+    if isinstance(error, TransportError) and (status := _outer_status(error)) is not None:
         # Without the wait that a 429 can ask for: the library gives no header of an answer that it does not open. The
         # SDK then waits as it does for any busy service.
-        return unopened() if _is_unopened(error) else outer_failure(error.status_code, None)
+        return unopened() if _is_unopened(error) else outer_failure(status, None)
     # An answer came that the library cannot use: it then gives neither its status nor a cause.
     if isinstance(error, TransportError) and error.__cause__ is None:
         # NOTE: the library raises a few other errors without a cause, such as `discovery_expired`, which read as this.
@@ -325,5 +446,5 @@ def _failure(error: BaseException, *, answered: bool) -> DualeAIError:
     if isinstance(error, ProtocolError) or (
         isinstance(error, TransportError) and isinstance(error.__cause__, ProtocolError)
     ):
-        return unreachable(error.code)
-    return unreachable(system_word(error))
+        return unreachable(endpoint, error.code)
+    return unreachable(endpoint, system_word(error))

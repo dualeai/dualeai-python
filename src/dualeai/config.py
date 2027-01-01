@@ -73,7 +73,8 @@ class Settings:
     """The options of one client.
 
     A wrong one raises at once, except a token or an Agent without a value: the first call refuses it, so that a module
-    that makes a client can be imported without one. The environment is read at the first call of each event loop.
+    that makes a client can be imported without one. The environment is read at the first call of each event loop, and
+    when functions are offered.
     """
 
     def __init__(
@@ -123,6 +124,8 @@ class Settings:
         roots = self._roots or (self._roots_of_variable(given_roots) if given_roots else _duale_ai_roots())
         return Config(endpoint=endpoint, token=token, agent_id=agent_id, roots=roots)
 
+    # NOTE: read again in each event loop, so a host and a request can trust two versions of a file that changed. Read
+    # it once for each client to close it.
     def _roots_of_variable(self, value: str) -> TrustedRoots:
         """Read the file that the variable names. A relative path is found once, so that a client that changes folder
         reads the same file in each event loop."""

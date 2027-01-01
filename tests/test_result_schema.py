@@ -16,7 +16,7 @@ from typing_extensions import TypedDict
 from dualeai import DualeAISDK, ResultValidationError, create_sdk
 from dualeai.models.response_format import JsonSchemaResponseFormat
 from tests.support.live_task import TASKS, LiveTask
-from tests.support.platform import Platform, Received, Reply
+from tests.support.platform import OuterRequest, Platform, Reply
 from tests.support.shared import sdk_on
 
 TASK = "order-1042"
@@ -203,12 +203,12 @@ async def test_a_whole_number_of_any_size_comes_back_exactly(asked: Asked) -> No
 async def test_no_later_change_of_a_plain_schema_reaches_the_request(asked: Asked) -> None:
     given: dict[str, object] = {"type": "object", "properties": {"a": {"type": "string"}}}
 
-    def changed(_: Received) -> Reply:
-        given["properties"] = {}
-        return Reply(202)
+    def changed(one: OuterRequest) -> None:
+        if one.is_websocket:
+            given["properties"] = {}
 
     # A function is offered before the Task leaves, which takes time.
-    asked.platform.on("http-bridge", "POST", "/v1/hpke/agent/registration", changed)
+    asked.platform.intercept(changed)
     asked.sdk.tool(name="look", description="Look.", timeout=timedelta(seconds=1))(lambda: "")
     assert (await asked.sent(given))["properties"] == {"a": {"type": "string"}}
 

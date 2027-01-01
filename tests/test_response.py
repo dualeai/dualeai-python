@@ -29,7 +29,7 @@ from dualeai import (
 )
 from tests.support.live_task import LLM_COSTS, TASKS, LiveTask, status_path, until
 from tests.support.platform import CUT, Platform, Reply, problem
-from tests.support.shared import QUICK, sdk_on
+from tests.support.shared import QUICK, completed, sdk_on
 
 TASK = "order-1042"
 TRACE_ID = "0af7651916cd43dd8448eb211c80319c"
@@ -70,6 +70,21 @@ async def test_a_text_comes_back_as_it_was_written_as_many_times_as_it_is_read(
     assert await task.result() == "Hello."
     # Another process, or the same one after a restart.
     assert await sdk.open_task(TASK).result() == "Hello."
+
+
+async def test_the_next_request_uses_the_connection_of_the_task_that_ended(platform: Platform, sdk: DualeAISDK) -> None:
+    async def ends_behind() -> AsyncIterator[str]:
+        yield completed(1, "Hello.")
+        # The reader has the result before the end of the stream.
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    platform.on("http-bridge", "GET", f"{TASKS}/{TASK}", lambda _: ends_behind())
+    assert await sdk.open_task(TASK).result() == "Hello."
+    opened = {one.port for one in platform.outer}
+    for _ in range(3):
+        assert await sdk.open_task(TASK).result() == "Hello."
+    assert {one.port for one in platform.outer} == opened
 
 
 async def test_a_result_longer_than_one_piece_of_the_encryption_comes_back_whole(
@@ -342,8 +357,6 @@ async def test_each_step_is_the_whole_text_so_far_whatever_the_order_of_its_piec
     piece(10, "?", 1)
     piece(0, "Good", 2)
     assert await anext(steps) == "Good"
-    # The Agent can call a Tool while it writes.
-    live.call("lookup", {}, within=None)
     piece(11, "?", 1)
     piece(1, " day", 2)
     assert await anext(steps) == "Good day"

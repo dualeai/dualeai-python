@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 
 from dualeai import DualeAIError, DualeAISDK, FileData, ResultValidationError, ToolContext
 from tests.support.libraries import SIGNATURE, Libraries
@@ -43,6 +43,11 @@ class World:
     task: LiveTask
     log: pytest.LogCaptureFixture
 
+    async def call(self, inputs: dict[str, JsonValue]) -> None:
+        """Have the model call the declared function, once Duale AI has the Task."""
+        await until(lambda: self.platform.bodies(TASKS))
+        await self.platform.tool_calls.offer("lookup", inputs, task_id=TASK)
+
     async def ask(self, **options: object) -> object:
         """Delegate the Task and wait for its result."""
         asked = await self.sdk.ask(OBJECTIVE, task_id=TASK, **options)  # ty: ignore[no-matching-overload] -- any option
@@ -67,7 +72,6 @@ async def world(
     caplog.set_level(logging.DEBUG)
     Libraries(platform)
     platform.on("http-bridge", "POST", TASKS, lambda _: Reply(202))
-    platform.on("http-bridge", "POST", "/v1/hpke/agent/registration", lambda _: Reply(202))
     timing = replace(QUICK, attempts=2, document_poll=timedelta(milliseconds=5), close=timedelta(milliseconds=50))
     async with running_proxy() as proxy:
         monkeypatch.setenv("HTTPS_PROXY", f"http://user:{PASSWORD}@{proxy.address}")
@@ -94,9 +98,10 @@ async def well(world: World) -> object:
         assert sku == INPUT
         return RETURNED
 
-    world.task.write(ANSWER).call("lookup", {"sku": INPUT})
+    world.task.write(ANSWER)
     waiting = asyncio.create_task(world.ask_with_a_file())
-    await until(lambda: "answered" in world.log.text)
+    await world.call({"sku": INPUT})
+    await until(lambda: '"lookup" answered in ' in world.log.text)
     world.task.complete(ANSWER)
     return await waiting
 
@@ -158,8 +163,8 @@ async def function_that_raises(world: World) -> object:
     async def lookup(sku: str, ctx: ToolContext) -> str:
         raise StockError(f"{sku} is not in stock")
 
-    world.task.call("lookup", {"sku": INPUT})
     waiting = asyncio.create_task(world.ask())
+    await world.call({"sku": INPUT})
     await until(lambda: "StockError" in world.log.text)
     world.task.complete(ANSWER)
     return await waiting
@@ -170,8 +175,8 @@ async def function_whose_result_cannot_be_sent(world: World) -> object:
     async def lookup(sku: str) -> dict[str, bytes]:
         return {"photo": RETURNED.encode() + b"\xff"}
 
-    world.task.call("lookup", {"sku": INPUT})
     waiting = asyncio.create_task(world.ask())
+    await world.call({"sku": INPUT})
     await until(lambda: "binary data" in world.log.text)
     world.task.complete(ANSWER)
     return await waiting
@@ -181,22 +186,27 @@ async def input_that_is_refused(world: World) -> object:
     @world.sdk.tool(description="Look.", timeout=timedelta(seconds=5))
     async def lookup(units: int) -> None: ...
 
-    world.task.call("lookup", {"units": INPUT})
     waiting = asyncio.create_task(world.ask())
-    await until(lambda: "Refused input" in world.log.text)
+    await world.call({"units": INPUT})
+    await until(lambda: "wrong input" in world.log.text)
     world.task.complete(ANSWER)
     return await waiting
 
 
 async def close_in_the_middle(world: World) -> object:
+    runs = asyncio.Event()
+
     @world.sdk.tool(description="Look.", timeout=timedelta(seconds=5))
     async def lookup(sku: str) -> str:
+        runs.set()
         await asyncio.Event().wait()
         return RETURNED
 
-    world.task.write(ANSWER).call("lookup", {"sku": INPUT})
+    world.task.write(ANSWER)
     waiting = asyncio.create_task(world.ask())
-    await until(lambda: world.task.readers == 2)
+    await world.call({"sku": INPUT})
+    await runs.wait()
+    await until(lambda: world.task.readers == 1)
     await world.sdk.close()
     return await waiting
 

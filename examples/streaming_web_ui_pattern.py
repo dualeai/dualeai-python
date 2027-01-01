@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["dualeai~=0.5.0"]
+# dependencies = ["dualeai~=0.6.0"]
 # ///
 """Keeps the text and the status of an answer apart, as a screen shows them.
 

@@ -17,7 +17,7 @@ from tests.support.certificate import CA
 from tests.support.libraries import ROOT as LIBRARIES
 from tests.support.platform import BRIDGE, Platform, Reply
 from tests.support.proxy import running_proxy
-from tests.support.roots import ROOT, fingerprint_of
+from tests.support.roots import ROOT, fingerprint_of, roots_file
 
 TOKEN = "dualeai_test-token"
 ELSEWHERE = "https://duale.example.com"
@@ -159,6 +159,13 @@ async def test_a_value_that_is_no_service_token_is_refused_at_once_and_never_quo
     assert str(token) not in "".join(traceback.format_exception(error))
 
 
+@pytest.mark.parametrize("most", [0, -1, 1.5, True, "10", None])
+def test_the_calls_at_once_are_a_whole_number_from_1(most: int) -> None:
+    with pytest.raises(ConfigurationError, match=r'^"max_concurrent_tools" takes a whole number from 1\.$'):
+        create_sdk(max_concurrent_tools=most)
+    assert isinstance(create_sdk(max_concurrent_tools=1), DualeAISDK)
+
+
 @pytest.mark.parametrize(
     ("given", "host"),
     [
@@ -219,13 +226,6 @@ async def test_an_endpoint_with_anything_after_it_is_refused_and_never_quoted(
 
 
 # The roots that sign the key of each service
-
-
-def roots_file(folder: Path, *roots: str) -> Path:
-    """A file of root public keys, one after the other, as an installation gives it."""
-    file = folder / "roots.public.pem"
-    file.write_text("".join(roots))
-    return file
 
 
 def quotes(error: BaseException, text: str) -> bool:

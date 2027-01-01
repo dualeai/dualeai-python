@@ -1,8 +1,8 @@
-"""The declaration of a function: what the model reads of it, and the check of what the model sends."""
+"""The declaration of a function: what Duale AI gets of it, and the check of what the model sends."""
 
 import inspect
 import json
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from types import FunctionType, MethodType
@@ -10,9 +10,8 @@ from typing import Annotated, Final, get_args, get_origin, get_type_hints
 
 from annotated_types import Le
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, PydanticUserError, ValidationError, create_model
-from pydantic_core import to_json
+from pydantic_core import ErrorDetails, to_json
 
-from dualeai._wire import place, property_names
 from dualeai.models.bridge import RegisteredTool
 from dualeai.result_schema import LARGEST_WHOLE_NUMBER, SchemaWriter, described
 from dualeai.tool_context import ToolContext
@@ -27,6 +26,15 @@ _LONGEST: Final = timedelta(
 """The longest time limit that Duale AI accepts."""
 
 
+class RefusedInput(TypeError):  # noqa: N818 -- the model reads this name
+    """The model reads the whole text, which can quote what it sent. The log takes `inputs` alone."""
+
+    def __init__(self, text: str, inputs: Iterable[object]) -> None:
+        super().__init__(text)
+        self.inputs = ", ".join(dict.fromkeys(json.dumps(name) for name in inputs))
+        """In quotes, which keep a name that the model wrote on its line of the log."""
+
+
 @dataclass(frozen=True)
 class HostedTool:
     """One declared function."""
@@ -34,9 +42,9 @@ class HostedTool:
     function: Callable[..., object]
     timeout: timedelta
     published: RegisteredTool
-    """What Duale AI and the model read of it."""
+    """What Duale AI gets of it."""
     arguments: Callable[[Mapping[str, JsonValue], ToolContext], dict[str, object]]
-    """Check what the model sent, and give the arguments of the function. A `TypeError` names what is refused."""
+    """Check what the model sent, and give the arguments of the function. A `RefusedInput` says what is refused."""
 
 
 def compile_tool(function: object, *, name: str | None, description: str, timeout: timedelta) -> HostedTool:
@@ -77,10 +85,8 @@ def compile_tool(function: object, *, name: str | None, description: str, timeou
     if faults:
         raise _refused(function, list(dict.fromkeys(faults)))
 
-    names = property_names(schema)
-
     def arguments(sent: Mapping[str, JsonValue], context: ToolContext) -> dict[str, object]:
-        checked = _checked(model, sent, taken, names)
+        checked = _checked(model, sent, taken)
         return {name: context if field is None else getattr(checked, field) for name, field in sources.items()}
 
     return HostedTool(function=function, timeout=timeout, published=published, arguments=arguments)
@@ -102,7 +108,7 @@ def _fault(path: tuple[int | str, ...], message: str) -> str:
 
 def _seconds_of(timeout: object, faults: list[str]) -> float:
     if not isinstance(timeout, timedelta):
-        faults.append('"timeout" takes a duration, such as timedelta(seconds=5).')
+        faults.append('"timeout" takes a duration, such as timedelta(seconds=30).')
         return 0.0
     if not timedelta(0) < timeout <= _LONGEST:
         faults.append(f'"timeout" goes from above 0 to {_LONGEST.total_seconds():g} seconds.')
@@ -149,7 +155,9 @@ def _inputs_of(
 def _named(annotation: object, name: str) -> object:
     """Give the field of a parameter its name. A name that you chose, with `Field(alias=…)`, comes after it."""
     kind, *notes = get_args(annotation) if get_origin(annotation) is Annotated else (annotation,)
-    return Annotated[(kind, Field(alias=name), *notes)]  # ty: ignore[invalid-type-form] -- read from the signature
+    # A plain text describes the input too. pydantic drops it.
+    text = " ".join(note for note in notes if isinstance(note, str)) or None
+    return Annotated[(kind, Field(alias=name, description=text), *notes)]  # ty: ignore[invalid-type-form] -- read from the signature
 
 
 def _asks_context(annotation: object) -> bool:
@@ -187,17 +195,32 @@ def _whole(value: JsonValue) -> JsonValue:
     return value
 
 
-def _checked(
-    model: type[BaseModel], sent: Mapping[str, JsonValue], taken: Collection[str], names: frozenset[str]
-) -> BaseModel:
-    """Check what the model sent. Its error names the place, and never quotes the value."""
-    unknown = [json.dumps(name) for name in sent if name not in taken]
+def _checked(model: type[BaseModel], sent: Mapping[str, JsonValue], taken: Collection[str]) -> BaseModel:
+    """Check what the model sent. Its error says what is accepted at each place."""
+    unknown = [name for name in sent if name not in taken]
     if unknown:
-        raise TypeError(f"Unknown input: {', '.join(unknown)}. This function takes: {', '.join(taken) or 'nothing'}")
+        written, takes = ", ".join(map(json.dumps, unknown)), ", ".join(taken) or "nothing"
+        raise RefusedInput(f"{written} is unknown. This function takes: {takes}", unknown)
     try:
         # From JSON, where a text can be a date. Strict: the text "5" is no number.
         return model.model_validate_json(to_json(_whole(dict(sent))), strict=True)
     except ValidationError as error:
-        paths = [one["loc"] for one in error.errors(include_url=False, include_context=False, include_input=False)]
-    places = dict.fromkeys(place("", path, names).removeprefix(".") or "the input as a whole" for path in paths)
-    raise TypeError(f"Refused input: {', '.join(places)}")
+        found = error.errors(include_url=False, include_context=False, include_input=False)
+    # Not raised inside the `except`: the error of the library would stay beside it, and quotes the value.
+    faults = dict.fromkeys(_fault_of(one, sent) for one in found)
+    # Never a deeper name for the log: a key can be the customer's data.
+    raise RefusedInput("; ".join(faults), [name for one in found for name in one["loc"][:1]])
+
+
+def _fault_of(error: ErrorDetails, sent: Mapping[str, JsonValue]) -> str:
+    """Say one fault. The words that you gave to a check tell the model what to write."""
+    path = ""
+    value: object = sent
+    for part in error["loc"]:
+        if isinstance(part, int) and isinstance(value, list):
+            path, value = f"{path}[{part}]", value[part]
+        # Of a union, the library also names the type that it tried, which the model never wrote.
+        elif isinstance(value, Mapping) and (part in value or error["type"] == "missing"):
+            path, value = f"{path}.{part}", value.get(part)
+    where = json.dumps(path.removeprefix(".")) if path else "The input as a whole"
+    return f"{where}: {error['msg'].removeprefix('Value error, ')}"

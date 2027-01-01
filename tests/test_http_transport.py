@@ -3,18 +3,22 @@
 import asyncio
 import gc
 import re
+import ssl
+import time
 import traceback
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from functools import partial
 from importlib.metadata import version
 
 import pytest
 import trustme
+from hpke_http.keys import generate_root_key_pair  # noqa: TID251 -- the roots of another installation
 from hpke_http.middleware.aiohttp import HPKEEndpoint  # noqa: TID251 -- to make it wait less
 from hpke_http.transport import RESPONSE_MEDIA_TYPE  # noqa: TID251 -- what an altered answer still names
 
+from dualeai._failures import refusal_error
 from dualeai._platform_token import CREDENTIAL_TIMING, Credentials
 from dualeai.config import Settings
 from dualeai.events.http_transport import HttpTransport
@@ -33,6 +37,8 @@ from tests.support.platform import (
     BRIDGE,
     CUT,
     EXCHANGE,
+    HOSTS,
+    WRONG_DATE,
     Fault,
     OuterReply,
     OuterRequest,
@@ -49,17 +55,12 @@ from tests.support.shared import QUICK, sdk_on
 MEBIBYTE = 1024 * 1024
 TWO_TRIES = replace(QUICK, attempts=2)
 LIBRARIES_KEY = "/libraries/v1/hpke"
-WRONG_DATE = Reply(
-    400,
-    {"type": "https://iana.org/assignments/http-problem-types#date"},
-    {"content-type": "application/problem+json"},
-)
-"""What tells that the encryption refused a date: "Date refusal" in `PROTOCOL.md` of hpke-http. It reads the clock of
-this computer, which a test cannot move, so a service answers it here: the SDK reads the two alike."""
+NEVER = timedelta(seconds=20)
+"""A limit that a test does not expect to reach."""
 
 
 @pytest.fixture
-async def transport(platform: Platform) -> AsyncIterator[Transport]:
+async def transport(platform: Platform) -> AsyncIterator[HttpTransport]:
     one = open_transport(platform.endpoint, platform.token)
     yield one
     await one.close()
@@ -69,7 +70,7 @@ def open_transport(endpoint: str, token: str) -> HttpTransport:
     """A transport that trusts the roots of the environment, as a client does."""
     config = Settings(token=token, agent_id=..., endpoint=endpoint, trusted_roots_file=...).read()
     credentials = Credentials(config.endpoint, config.token, CREDENTIAL_TIMING)
-    return HttpTransport(config.endpoint, credentials, config.agent_id, config.roots)
+    return HttpTransport(config.endpoint, credentials, config.agent_id, config.roots, names_file=True)
 
 
 async def send(to: Transport, path: str, *, method: Method = "GET", body: bytes | None = None) -> tuple[int, bytes]:
@@ -83,11 +84,18 @@ async def failure_of(to: Transport, path: str = TASKS, *, body: bytes | None = N
     return caught.value
 
 
+async def opens(to: HttpTransport) -> bool:
+    """Open a WebSocket, then leave. False when nobody answers it, although the service does."""
+    async with to.socket("http-bridge", lambda _: HOSTS, patience=NEVER, within=NEVER) as opened:
+        return opened is not None
+
+
 def sent(platform: Platform) -> dict[str, int]:
     return {
         "exchanges": platform.outer_count("POST", EXCHANGE),
         "keys": platform.outer_count("GET", BRIDGE),
         "requests": platform.outer_count("POST", BRIDGE),
+        "sockets": platform.sockets,
     }
 
 
@@ -136,7 +144,7 @@ async def test_a_stream_gives_its_events_as_they_come(platform: Platform, transp
 
 async def test_on_the_way_a_request_shows_nothing_of_its_content(platform: Platform, transport: Transport) -> None:
     await send(transport, TASKS, method="POST", body=b'{"objective": "a secret plan"}')
-    assert sent(platform) == {"exchanges": 1, "keys": 1, "requests": 1}
+    assert sent(platform) == {"exchanges": 1, "keys": 1, "requests": 1, "sockets": 0}
     for one in platform.outer:
         expected = f"Bearer {platform.token}" if one.path == EXCHANGE else None
         assert one.headers.get("Authorization") == expected
@@ -164,7 +172,7 @@ async def test_every_call_succeeds_after_a_revocation_and_after_a_new_key_of_the
 ) -> None:
     platform.on("http-bridge", "GET", f"{TASKS}/task-0001", lambda _: Reply(200))
     assert await twenty(transport) == [200] * 20
-    assert sent(platform) == {"exchanges": 1, "keys": 1, "requests": 20}
+    assert sent(platform) == {"exchanges": 1, "keys": 1, "requests": 20, "sockets": 0}
     platform.revoke()
     assert await twenty(transport) == [200] * 20
     assert sent(platform)["exchanges"] == 2
@@ -174,6 +182,114 @@ async def test_every_call_succeeds_after_a_revocation_and_after_a_new_key_of_the
     # What read the earlier key is closed, or Python says so when it finds it.
     gc.collect()
     assert "Unclosed" not in caplog.text
+
+
+async def test_requests_and_a_websocket_use_one_key_and_ask_again_once_its_hour_is_over(
+    platform: Platform, transport: HttpTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert await opens(transport)
+    assert (await send(transport, "/v1/hpke/none"))[0] == 404
+    assert sent(platform) == {"exchanges": 1, "keys": 1, "requests": 1, "sockets": 1}
+    now = time.time
+    monkeypatch.setattr(time, "time", lambda: now() + 3600)
+    assert await opens(transport)
+    assert (await send(transport, "/v1/hpke/none"))[0] == 404
+    assert sent(platform) == {"exchanges": 1, "keys": 2, "requests": 2, "sockets": 2}
+
+
+async def test_the_service_reads_the_opening_of_a_websocket_as_a_request_and_the_way_sees_none_of_it(
+    platform: Platform, transport: HttpTransport
+) -> None:
+    assert await opens(transport)
+    assert (await send(transport, "/v1/hpke/none"))[0] == 404
+    [opening], [request] = platform.openings, platform.received
+    # The other header is the one that every WebSocket has.
+    assert opening.headers.pop("sec-websocket-version") == "13"
+    assert opening == replace(request, path=HOSTS)
+    [outer] = [one for one in platform.outer if one.is_websocket]
+    assert "Authorization" not in outer.headers
+    assert not re.search(r"tool-hosts|dualeai", str((outer.path, outer.headers)))
+
+
+@pytest.mark.parametrize("refuse", ["the credential", "the key", "both", "inside"])
+async def test_a_websocket_renews_what_the_service_refuses_and_opens(
+    platform: Platform, transport: HttpTransport, refuse: str
+) -> None:
+    assert (await send(transport, "/v1/hpke/none"))[0] == 404
+    if refuse in ("the credential", "both"):
+        platform.revoke()
+    if refuse in ("the key", "both"):
+        platform.rotate_key()
+    if refuse == "inside":
+        answers = [Reply(401), Reply(101)]
+        platform.on("http-bridge", "GET", HOSTS, lambda _: answers.pop(0))
+    assert await opens(transport)
+    # Which one was refused, the encryption does not say.
+    keys = 1 if refuse == "inside" else 2
+    assert sent(platform) == {"exchanges": 2, "keys": keys, "requests": 1, "sockets": 2}
+
+
+REFUSED = problem(403, "AUTHORIZATION_FAILED", "The caller lacks permission for this request.")
+FULL = problem(503, "SERVICE_UNAVAILABLE", "No room is left", retry_after_seconds=7, trace_id="0af7651916cd43dd")
+
+
+@pytest.mark.parametrize(
+    "trouble",
+    [
+        lambda platform: platform.on("http-bridge", "GET", HOSTS, lambda _: Reply(403, REFUSED)),
+        lambda platform: platform.on("http-bridge", "GET", HOSTS, lambda _: Reply(503, FULL)),
+        lambda platform: platform.on("http-bridge", "GET", HOSTS, lambda _: Reply(401)),
+        lambda platform: setattr(platform, "faults", [Fault.ELSEWHERE] * 2),
+        lambda platform: setattr(platform, "faults", [Fault.NO_STORE] * 2),
+        lambda platform: setattr(platform, "faults", [Fault.NO_LOOKUP] * 2),
+        lambda platform: platform.intercept(lambda one: platform.revoke() if one.path == BRIDGE else None),
+        lambda platform: platform.intercept(lambda one: OuterReply(502) if one.path == EXCHANGE else None),
+        lambda platform: platform.rotate_key(generate_root_key_pair()),
+    ],
+    ids=[
+        "another organization",
+        "no room",
+        "no new credential helps",
+        "another host",
+        "no memory of what arrived",
+        "no look at the credentials",
+        "a credential that nobody knows",
+        "no exchange",
+        "a key of somebody else",
+    ],
+)
+async def test_a_websocket_that_does_not_open_says_what_an_ordinary_request_says(
+    platform: Platform, trouble: Callable[[Platform], None]
+) -> None:
+    trouble(platform)
+    said = []
+    for is_websocket in (False, True):
+        one = open_transport(platform.endpoint, platform.token_of(f"desk-{is_websocket}"))
+        with pytest.raises(DualeAIError) as caught:
+            if is_websocket:
+                await opens(one)
+            else:
+                async with one.send("http-bridge", lambda _: OutgoingRequest("GET", HOSTS, None, None)) as answer:
+                    # As every client does.
+                    raise refusal_error(answer.status, answer.headers, await answer.read())
+        await one.close()
+        error = caught.value
+        said.append((type(error), str(error), error.code, error.retryable, error.trace_id, error.problem_details))
+    assert said[0] == said[1]
+
+
+async def test_a_websocket_goes_on_when_the_credential_and_the_key_are_replaced(
+    platform: Platform, transport: HttpTransport
+) -> None:
+    async with transport.socket("http-bridge", lambda _: HOSTS, patience=NEVER, within=NEVER) as opened:
+        assert opened is not None
+        socket, _ = opened
+        platform.revoke()
+        platform.rotate_key()
+        assert (await send(transport, "/v1/hpke/none"))[0] == 404
+        platform.tool_calls.links[0].write({"type": "after"})
+        assert (await anext(socket)).data == '{"type": "after"}'
+    assert platform.tool_calls.kinds == ["opened", "ended"]
 
 
 async def test_an_open_stream_goes_on_when_the_credential_and_the_key_are_replaced(
@@ -222,7 +338,7 @@ async def test_a_401_of_the_service_gets_one_new_credential_for_every_call_that_
     platform.on("http-bridge", "GET", re.compile(r"^/v1/hpke/\d+$"), answer)
     answers = await asyncio.gather(*(send(transport, f"/v1/hpke/{number}") for number in range(20)))
     assert [status for status, _ in answers] == [200] * 20
-    assert sent(platform) == {"exchanges": 2, "keys": 1, "requests": 40}
+    assert sent(platform) == {"exchanges": 2, "keys": 1, "requests": 40, "sockets": 0}
 
 
 async def test_a_401_that_asks_for_a_stronger_sign_in_refuses_no_credential(
@@ -231,7 +347,7 @@ async def test_a_401_that_asks_for_a_stronger_sign_in_refuses_no_credential(
     headers = {"www-authenticate": 'Bearer error="insufficient_user_authentication", acr_values="aal2"'}
     platform.on("http-bridge", "GET", "/v1/hpke/stronger", lambda _: Reply(401, headers=headers))
     assert (await send(transport, "/v1/hpke/stronger"))[0] == 401
-    assert sent(platform) == {"exchanges": 1, "keys": 1, "requests": 1}
+    assert sent(platform) == {"exchanges": 1, "keys": 1, "requests": 1, "sockets": 0}
 
 
 async def test_a_service_that_refuses_every_credential_does_not_start_an_exchange_for_each_call(
@@ -323,28 +439,6 @@ async def test_a_request_that_the_encryption_refuses_once_opened_says_why(
     assert "clock" not in str(caught.value)
 
 
-@pytest.mark.parametrize(
-    ("ahead", "gap"),
-    [(timedelta(seconds=20), 20), (timedelta(seconds=-200), -200), (timedelta(seconds=0.5), 0)],
-)
-async def test_the_time_of_duale_ai_is_known_on_a_machine_whose_clock_is_wrong(
-    platform: Platform, transport: Transport, ahead: timedelta, gap: int
-) -> None:
-    platform.clock_skew(ahead)
-    assert (await send(transport, "/v1/hpke/none"))[0] == 404
-    shown = (datetime.now(UTC) - transport.now()).total_seconds()
-    assert gap - 0.1 <= shown <= gap + 1.1
-
-
-async def test_a_date_outside_the_encryption_is_never_taken_for_the_time(
-    platform: Platform, transport: Transport
-) -> None:
-    """The platform of the tests writes a wrong one in every answer, that of the credential and of the key included."""
-    platform.intercept(lambda one: OuterReply(502) if (one.method, one.path) == ("POST", BRIDGE) else None)
-    await failure_of(transport)
-    assert abs(transport.now() - datetime.now(UTC)) < timedelta(seconds=2)
-
-
 @pytest.mark.parametrize("step", [("POST", EXCHANGE), ("GET", BRIDGE), ("POST", BRIDGE)])
 @pytest.mark.parametrize(
     ("status", "words", "retryable"),
@@ -381,7 +475,7 @@ async def test_a_gateway_that_refuses_the_request_of_the_key_refuses_no_credenti
     error = await failure_of(transport)
     assert "before Duale AI could read it (HTTP 422)" in str(error)
     assert not error.retryable
-    assert sent(platform) == {"exchanges": 1, "keys": 1, "requests": 0}
+    assert sent(platform) == {"exchanges": 1, "keys": 1, "requests": 0, "sockets": 0}
 
 
 def answer_the_key_with(platform: Platform, record: bytes) -> None:
@@ -434,8 +528,8 @@ async def test_a_key_that_the_encryption_cannot_read_is_named_by_its_word_and_tr
             await sdk.libraries.list()
     assert (type(caught.value), caught.value.retryable) == (DualeAIConnectionError, True)
     assert str(caught.value) == (
-        'Duale AI could not be reached (discovery_response). Check the network, "endpoint", and any proxy or firewall '
-        "on the way."
+        f"Duale AI cannot be reached at {platform.endpoint}: discovery_response. Check this address, the network, and "
+        "any proxy or firewall on the way."
     )
     assert platform.outer_count("GET", LIBRARIES_KEY) == TWO_TRIES.attempts
 
@@ -472,9 +566,9 @@ async def test_a_connection_that_is_lost_or_never_opens_can_be_tried_later_and_n
     await alone.close()
     for error in (lost, never):
         assert (type(error), error.retryable) == (DualeAIConnectionError, True)
-        assert '"endpoint"' in str(error)
-        assert "None" not in str(error)
-    assert "(Connection refused)" in str(never)
+        assert "Check this address" in str(error)
+    assert f"cannot be reached at {platform.endpoint}: the connection was closed." in str(lost)
+    assert f"cannot be reached at {nowhere}: Connection refused." in str(never)
 
 
 async def test_an_answer_that_stops_before_its_end_is_a_lost_connection(
@@ -650,19 +744,39 @@ async def test_a_key_that_never_comes_is_named_as_a_time_limit(
             await asyncio.Event().wait()
 
     platform.intercept(never)
-    assert "could not be reached (TimeoutError). Check the network" in str(await failure_of(transport))
+    says = f"Duale AI cannot be reached at {platform.endpoint}: TimeoutError. Check this address, the network"
+    assert str(await failure_of(transport)).startswith(says)
 
 
-async def test_a_certificate_of_an_unknown_authority_is_named() -> None:
-    """As behind a company proxy that opens TLS."""
-
-    async def hang_up(_: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+@pytest.mark.parametrize(
+    ("tls", "says"),
+    [
+        # As behind a company proxy that opens TLS.
+        (server_context(trustme.CA()), "unable to get local issuer certificate"),
+        # The words of OpenSSL, which change with its version, and never a name of Python.
+        (None, "[A-Z_]+"),
+    ],
+    ids=["a certificate of an unknown authority", "a server without TLS"],
+)
+async def test_a_failure_of_tls_is_named(tls: ssl.SSLContext | None, says: str) -> None:
+    async def answer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        # With something unread, the system would cut the connection.
+        await reader.read(2**16)
+        writer.write(b"HTTP/1.1 400 Bad Request\r\n\r\n")
         writer.close()
 
-    server = await asyncio.start_server(hang_up, "127.0.0.1", 0, ssl=server_context(trustme.CA()))
-    to = open_transport(f"https://localhost:{server.sockets[0].getsockname()[1]}", "dualeai_unknown_authority")
+    async def part() -> AsyncIterator[bytes]:
+        yield b"one"
+
+    server = await asyncio.start_server(answer, "127.0.0.1", 0, ssl=tls)
+    endpoint = f"https://localhost:{server.sockets[0].getsockname()[1]}"
+    to = open_transport(endpoint, "dualeai_unknown_authority")
     async with server:
         failure = await failure_of(to)
+        # No part of a file goes there either.
+        with pytest.raises(DualeAIConnectionError):
+            await to.put(f"{endpoint}/part", 3, part())
         await to.close()
     assert isinstance(failure, DualeAIConnectionError)
-    assert "could not be reached (unable to get local issuer certificate). Check the network" in str(failure)
+    start = f"Duale AI cannot be reached at {endpoint}: "
+    assert re.match(f"{start}{says}. Check this address, the network", str(failure)), failure
