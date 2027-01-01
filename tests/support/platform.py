@@ -45,7 +45,7 @@ CUT = Cut.CUT
 class Fault(Enum):
     """What happens to an encrypted request on its way, or at the platform before a service reads it."""
 
-    SHORTENED = "its last byte is lost"
+    SHORTENED = "its last byte is lost. Not for a WebSocket"
     TWICE = "it arrives a second time, and the SDK gets the answer to that one"
     ELSEWHERE = "it arrives at another host"
     NO_STORE = "the platform cannot tell whether it arrived before"
@@ -255,7 +255,7 @@ class Platform:
         return [one.body for one in self.received if (one.method, one.path) == ("POST", path)]
 
     def connections(self) -> int:
-        """How many connections are open now, each kept for the next request."""
+        """How many connections are open now, in use or kept for the next request."""
         return self._connections()
 
     # How it answers
@@ -365,7 +365,6 @@ class Platform:
         fault = self.faults.pop(0) if self.faults else None
         protocols = request.headers.get("Sec-WebSocket-Protocol", "").split(", ")
         socket = web.WebSocketResponse(protocols=protocols, compress=False)
-        frames: list[bytes] = []
         code = WSCloseCode.ABNORMAL_CLOSURE
 
         async def receive() -> Message:
@@ -374,9 +373,7 @@ class Platform:
             frame = await socket.receive()
             if frame.type is not WSMsgType.BINARY:
                 return {"type": "websocket.disconnect", "code": socket.close_code}
-            frames.append(frame.data)
-            is_cut = fault is Fault.SHORTENED and len(frames) == 1
-            return {"type": "websocket.receive", "bytes": frame.data[:-1] if is_cut else frame.data}
+            return {"type": "websocket.receive", "bytes": frame.data}
 
         async def send(message: Message) -> None:
             nonlocal code

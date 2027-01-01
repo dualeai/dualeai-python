@@ -956,16 +956,16 @@ wheels = [
 
 [[package]]
 name = "hpke-http"
-version = "6.0.1"
+version = "6.0.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "idna" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/30/83/75b0c724fe68607298f05582df35d08766ca82f37b2f2807f2a2e790b617/hpke_http-6.0.1.tar.gz", hash = "sha256:9072188292decfb11adc114dac03459ebd6bbba55741185fe51dbfe5d5b30568", size = 218707, upload-time = "2026-12-31T14:09:27.103Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/89/95/b39d0d96cdb16aa57dded832fd571843011fa9aa062a1a5ddaa8255ab334/hpke_http-6.0.4.tar.gz", hash = "sha256:f16dcd92163e20a28a7059935135d407e64c8b0c46d1a65ae8e8ba7a30b62558", size = 229737, upload-time = "2026-12-31T22:55:37.286Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/59/1f/2c79eb0d4a296169805e3f18a7b5416018f21b7c3fc71ff656d3f944efd5/hpke_http-6.0.1-cp311-abi3-macosx_10_12_universal2.macosx_10_12_x86_64.macosx_11_0_arm64.whl", hash = "sha256:02ddb679dcf6d4a653ede6077c209d88024dce77ef97ae30b3884391cd1ccd9f", size = 3482834, upload-time = "2026-12-31T14:09:22.313Z" },
-    { url = "https://files.pythonhosted.org/packages/51/02/9caadc794f1a4d8cb449e5b168aa8e48874ca15d9a68d16665b3d5e23027/hpke_http-6.0.1-cp311-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:24cb48119b00cba27bcc23c196ae24ba087f85b254699257c7d1615856577315", size = 1843199, upload-time = "2026-12-31T14:09:24.05Z" },
-    { url = "https://files.pythonhosted.org/packages/3d/01/de4c54965541ff9e1157ea48ee162410203f1bfa4299c9e5be04cb5b9921/hpke_http-6.0.1-cp311-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:db7d01724e2e378a369b48a7d7aea76183c35c4d3c3ceaf5527b1a78fca51e25", size = 1950347, upload-time = "2026-12-31T14:09:25.588Z" },
+    { url = "https://files.pythonhosted.org/packages/4e/1b/22f6760ef6a3e56e7249879effe287b79846b1bf0f583cd97957e37a6420/hpke_http-6.0.4-cp311-abi3-macosx_10_12_universal2.macosx_10_12_x86_64.macosx_11_0_arm64.whl", hash = "sha256:c8dac6e6bb124c5d09a8606ab0904d88385009570890a64e28a9ed5d44842437", size = 3502405, upload-time = "2026-12-31T22:55:33.134Z" },
+    { url = "https://files.pythonhosted.org/packages/6e/0e/a5cdb1732ee54a6318ce6e650af637c6febed86968e2040055144f0266e8/hpke_http-6.0.4-cp311-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:f4d87e189f5df91915eb8f9167a542c2084fdfa30a3d8e6ae9c889f10d751fca", size = 1853063, upload-time = "2026-12-31T22:55:34.642Z" },
+    { url = "https://files.pythonhosted.org/packages/67/49/57c755101f999a31a84fdd74563b29c75547605199ffe4d7bba5a65485f5/hpke_http-6.0.4-cp311-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:c1a379723486fd38643c9efff6e866b1bb2e1630da33c6b7b83a04e131f3351b", size = 1960989, upload-time = "2026-12-31T22:55:35.967Z" },
 ]
 
 [package.optional-dependencies]

@@ -18,7 +18,6 @@ from hpke_http.keys import generate_root_key_pair  # noqa: TID251 -- the roots o
 from hpke_http.middleware.aiohttp import HPKEEndpoint  # noqa: TID251 -- to make it wait less
 from hpke_http.transport import RESPONSE_MEDIA_TYPE  # noqa: TID251 -- what an altered answer still names
 
-from dualeai._failures import refusal_error
 from dualeai._platform_token import CREDENTIAL_TIMING, Credentials
 from dualeai.config import Settings
 from dualeai.events.http_transport import HttpTransport
@@ -32,7 +31,7 @@ from dualeai.exceptions import (
 )
 from tests.support.certificate import server_context
 from tests.support.libraries import ROOT as LIBRARIES
-from tests.support.live_task import TASKS, until
+from tests.support.live_task import TASKS, settled, until
 from tests.support.platform import (
     BRIDGE,
     CUT,
@@ -184,6 +183,30 @@ async def test_every_call_succeeds_after_a_revocation_and_after_a_new_key_of_the
     assert "Unclosed" not in caplog.text
 
 
+async def test_a_key_that_was_replaced_takes_its_connections_with_it(platform: Platform, transport: Transport) -> None:
+    for _ in range(2):
+        assert (await send(transport, "/v1/hpke/none"))[0] == 404
+        platform.rotate_key()
+    await until(lambda: platform.connections() == 1)
+
+
+async def test_more_than_a_hundred_tasks_are_read_at_the_same_time(platform: Platform, transport: Transport) -> None:
+    # aiohttp itself allows 100 connections.
+    together, readers = asyncio.Event(), 0
+
+    async def answer(_: Received) -> Reply:
+        nonlocal readers
+        readers += 1
+        if readers == 101:
+            together.set()
+        await asyncio.wait_for(together.wait(), 10)
+        return Reply(200)
+
+    platform.on("http-bridge", "GET", f"{TASKS}/task-0001", answer)
+    answers = await asyncio.gather(*(send(transport, f"{TASKS}/task-0001") for _ in range(101)))
+    assert {status for status, _ in answers} == {200}
+
+
 async def test_requests_and_a_websocket_use_one_key_and_ask_again_once_its_hour_is_over(
     platform: Platform, transport: HttpTransport, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -230,33 +253,78 @@ async def test_a_websocket_renews_what_the_service_refuses_and_opens(
 
 
 REFUSED = problem(403, "AUTHORIZATION_FAILED", "The caller lacks permission for this request.")
-FULL = problem(503, "SERVICE_UNAVAILABLE", "No room is left", retry_after_seconds=7, trace_id="0af7651916cd43dd")
+FULL = problem(
+    503,
+    "SERVICE_UNAVAILABLE",
+    "No room is left",
+    retry_after_seconds=7,
+    trace_id="0af7651916cd43dd8448eb211c80319c",
+)
+
+
+@pytest.mark.parametrize(
+    ("trouble", "kind", "says", "retryable"),
+    [
+        (
+            lambda platform: platform.on("http-bridge", "GET", HOSTS, lambda _: Reply(403, REFUSED)),
+            DualeAIAuthError,
+            "Duale AI refused the token or a permission. The caller lacks permission for this request. "
+            "(AUTHORIZATION_FAILED)",
+            False,
+        ),
+        (
+            lambda platform: platform.on("http-bridge", "GET", HOSTS, lambda _: Reply(503, FULL)),
+            DualeAIConnectionError,
+            "Duale AI could not answer. No room is left. Try again in 7 s. "
+            "(SERVICE_UNAVAILABLE, trace ID 0af7651916cd43dd8448eb211c80319c)",
+            True,
+        ),
+        (
+            lambda platform: platform.on("http-bridge", "GET", HOSTS, lambda _: Reply(401)),
+            DualeAIAuthError,
+            "Duale AI refused the token or a permission. HTTP 401.",
+            False,
+        ),
+        (
+            lambda platform: setattr(platform, "faults", [Fault.ELSEWHERE]),
+            DualeAIConnectionError,
+            'The request was refused before Duale AI could read it (HTTP 421). Check "endpoint", and any proxy or '
+            "firewall on the way.",
+            False,
+        ),
+        (
+            lambda platform: setattr(platform, "faults", [Fault.NO_STORE]),
+            DualeAIConnectionError,
+            "Duale AI could not answer. HTTP 503.",
+            True,
+        ),
+    ],
+    ids=["another organization", "no room", "no new credential helps", "another host", "no memory of what arrived"],
+)
+async def test_a_websocket_that_is_refused_inside_the_encryption_says_why(
+    platform: Platform,
+    transport: HttpTransport,
+    *,
+    trouble: Callable[[Platform], None],
+    kind: type[DualeAIError],
+    says: str,
+    retryable: bool,
+) -> None:
+    trouble(platform)
+    with pytest.raises(DualeAIError) as caught:
+        await opens(transport)
+    assert (type(caught.value), str(caught.value), caught.value.retryable) == (kind, says, retryable)
 
 
 @pytest.mark.parametrize(
     "trouble",
     [
-        lambda platform: platform.on("http-bridge", "GET", HOSTS, lambda _: Reply(403, REFUSED)),
-        lambda platform: platform.on("http-bridge", "GET", HOSTS, lambda _: Reply(503, FULL)),
-        lambda platform: platform.on("http-bridge", "GET", HOSTS, lambda _: Reply(401)),
-        lambda platform: setattr(platform, "faults", [Fault.ELSEWHERE] * 2),
-        lambda platform: setattr(platform, "faults", [Fault.NO_STORE] * 2),
         lambda platform: setattr(platform, "faults", [Fault.NO_LOOKUP] * 2),
         lambda platform: platform.intercept(lambda one: platform.revoke() if one.path == BRIDGE else None),
         lambda platform: platform.intercept(lambda one: OuterReply(502) if one.path == EXCHANGE else None),
         lambda platform: platform.rotate_key(generate_root_key_pair()),
     ],
-    ids=[
-        "another organization",
-        "no room",
-        "no new credential helps",
-        "another host",
-        "no memory of what arrived",
-        "no look at the credentials",
-        "a credential that nobody knows",
-        "no exchange",
-        "a key of somebody else",
-    ],
+    ids=["no look at the credentials", "a credential that nobody knows", "no exchange", "a key of somebody else"],
 )
 async def test_a_websocket_that_does_not_open_says_what_an_ordinary_request_says(
     platform: Platform, trouble: Callable[[Platform], None]
@@ -266,12 +334,7 @@ async def test_a_websocket_that_does_not_open_says_what_an_ordinary_request_says
     for is_websocket in (False, True):
         one = open_transport(platform.endpoint, platform.token_of(f"desk-{is_websocket}"))
         with pytest.raises(DualeAIError) as caught:
-            if is_websocket:
-                await opens(one)
-            else:
-                async with one.send("http-bridge", lambda _: OutgoingRequest("GET", HOSTS, None, None)) as answer:
-                    # As every client does.
-                    raise refusal_error(answer.status, answer.headers, await answer.read())
+            await (opens(one) if is_websocket else send(one, HOSTS))
         await one.close()
         error = caught.value
         said.append((type(error), str(error), error.code, error.retryable, error.trace_id, error.problem_details))
@@ -290,6 +353,27 @@ async def test_a_websocket_goes_on_when_the_credential_and_the_key_are_replaced(
         platform.tool_calls.links[0].write({"type": "after"})
         assert (await anext(socket)).data == '{"type": "after"}'
     assert platform.tool_calls.kinds == ["opened", "ended"]
+
+
+async def test_closing_cuts_what_still_uses_a_key_that_was_replaced(platform: Platform) -> None:
+    one = open_transport(platform.endpoint, platform.token)
+    async with one.socket("http-bridge", lambda _: HOSTS, patience=NEVER, within=NEVER) as opened:
+        assert opened is not None
+        platform.rotate_key()
+        assert (await send(one, "/v1/hpke/none"))[0] == 404
+        await one.close()
+        await until(lambda: platform.connections() == 0)
+
+
+async def test_closing_leaves_no_connection_to_the_storage(platform: Platform) -> None:
+    async def piece() -> AsyncIterator[bytes]:
+        yield b"abc"
+
+    one = open_transport(platform.endpoint, platform.token)
+    await one.put(f"{platform.endpoint}/storage/part", 3, piece())
+    assert platform.connections() == 1
+    await one.close()
+    await until(lambda: platform.connections() == 0)
 
 
 async def test_an_open_stream_goes_on_when_the_credential_and_the_key_are_replaced(
@@ -418,7 +502,6 @@ async def test_a_request_that_arrives_too_late_is_sent_again_and_no_clock_is_bla
 @pytest.mark.parametrize(
     ("fault", "words", "retryable"),
     [
-        (Fault.SHORTENED, r"could not open an encrypted request", True),
         (Fault.TWICE, r"received a request twice", True),
         (Fault.ELSEWHERE, r'before Duale AI could read it \(HTTP 421\).*"endpoint"', False),
         (Fault.NO_STORE, r"could not answer.* HTTP 503", True),
@@ -437,6 +520,19 @@ async def test_a_request_that_the_encryption_refuses_once_opened_says_why(
         assert await sdk.libraries.list() == ()
     assert caught.value.retryable is retryable
     assert "clock" not in str(caught.value)
+
+
+async def test_a_large_request_that_loses_its_end_on_the_way_is_sent_again_and_says_why(platform: Platform) -> None:
+    platform.on("http-bridge", "POST", TASKS, lambda _: Reply(202))
+    platform.faults = [Fault.SHORTENED] * TWO_TRIES.attempts
+    # The encryption seals one of up to 256 KiB whole, and then opens nothing of what is left of it.
+    objective = "文" * 100_000
+    async with sdk_on(platform, TWO_TRIES) as sdk:
+        with pytest.raises(DualeAIConnectionError, match=r"could not open an encrypted request") as caught:
+            await sdk.ask(objective)
+        assert platform.outer_count("POST", BRIDGE) == TWO_TRIES.attempts
+        await sdk.ask(objective)
+    assert caught.value.retryable
 
 
 @pytest.mark.parametrize("step", [("POST", EXCHANGE), ("GET", BRIDGE), ("POST", BRIDGE)])
@@ -588,13 +684,17 @@ async def test_a_call_that_is_given_up_leaves_no_connection(platform: Platform, 
         yield "data: 1\n\n"
         await asyncio.Event().wait()
 
+    async def read() -> None:
+        request = OutgoingRequest("GET", "/v1/hpke/open", None, None)
+        async with transport.send("http-bridge", lambda _: request) as answer:
+            async for _ in answer.iter_sse():
+                pass
+
     platform.on("http-bridge", "GET", "/v1/hpke/open", lambda _: events())
-    with pytest.raises(TimeoutError):
-        async with asyncio.timeout(0.2):
-            request = OutgoingRequest("GET", "/v1/hpke/open", None, None)
-            async with transport.send("http-bridge", lambda _: request) as answer:
-                async for _ in answer.iter_sse():
-                    assert platform.open_streams == 1
+    reading = asyncio.create_task(read())
+    await until(lambda: platform.open_streams == 1)
+    reading.cancel()
+    assert isinstance(await settled(reading), asyncio.CancelledError)
     await until(lambda: platform.open_streams == 0)
 
 

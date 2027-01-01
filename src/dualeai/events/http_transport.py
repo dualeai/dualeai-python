@@ -116,10 +116,11 @@ class HttpTransport:
             endpoint,
             ", ".join(roots.fingerprints),
         )
-        # Without a limit: each reader of a Task holds one connection. The library keeps an idle one for a few seconds.
-        # Not longer: HTTP/1.1 has no sign of life to ask for, and a request on a dead one waits for its whole limit.
-        self._connector = aiohttp.TCPConnector(limit=0)
+        self._storage = _connector()
+        """The connections to the storage of files. Those to a service belong to its key."""
         self._keys: dict[Service, _ServiceKey] = {}
+        self._sources: set[HPKEEndpoint] = set()
+        """Of every key, with its connections: a request can still use one that was replaced."""
 
     def send(
         self, service: Service, request: Callable[[Target], OutgoingRequest]
@@ -225,8 +226,9 @@ class HttpTransport:
                     except TransportError as error:
                         if last or not _is_unopened(error):
                             raise
-                        # The credential is revoked, or the key of the service changed: it does not say which. Another
-                        # call may have replaced each of them already.
+                        # The credential is revoked, the key of the service changed, or something on the way altered the
+                        # request: it does not say which. Another call may have replaced the credential or the key
+                        # already.
                         self._forget(service, key)
                         self._credentials.refused(token.psk_id)
         except _FAILURES as error:
@@ -312,10 +314,11 @@ class HttpTransport:
                 url,
                 # One text holds them all.
                 trusted_roots=[self._roots.text],
-                connector=self._connector,
-                connector_owner=False,
                 proxy=_proxy_of(url),
+                # Shared with nobody: the library closes it with the key.
+                connector=_connector(),
             )
+            self._sources.add(source)
             key = self._keys[service] = _ServiceKey(source)
         key.users += 1
         try:
@@ -324,6 +327,7 @@ class HttpTransport:
             key.users -= 1
             # A key that was replaced leaves with its last user.
             if key.users == 0 and self._keys.get(service) is not key:
+                self._sources.discard(key.source)
                 await key.source.close()
 
     async def put(self, url: str, size: int, pieces: AsyncIterator[bytes]) -> StorageAnswer:
@@ -331,7 +335,7 @@ class HttpTransport:
         try:
             async with (
                 # The caller counts the time in which nothing moves. A large part can take long.
-                http_session(url, self._connector, aiohttp.ClientTimeout(total=None)) as session,
+                http_session(url, self._storage, aiohttp.ClientTimeout(total=None)) as session,
                 session.put(
                     # The signature covers the address as it is written.
                     URL(url, encoded=True),
@@ -352,9 +356,10 @@ class HttpTransport:
 
     async def close(self) -> None:
         """Close every connection."""
-        for key in self._keys.values():
-            await key.source.close()
-        await self._connector.close()
+        # Not a `for`: during each wait, a call that ends can take its own replaced key out of the set.
+        while self._sources:
+            await self._sources.pop().close()
+        await self._storage.close()
 
 
 def refuses_roots(text: str) -> bool:
@@ -366,6 +371,15 @@ def refuses_roots(text: str) -> bool:
     except ProtocolError as error:
         return error.code == "invalid_configuration"
     return False
+
+
+def _connector() -> aiohttp.TCPConnector:
+    """Hold connections without a limit: each reader of a Task has one.
+
+    aiohttp keeps an idle one for a few seconds. Not longer: HTTP/1.1 has no sign of life to ask for, and a request on a
+    dead one waits for its whole limit.
+    """
+    return aiohttp.TCPConnector(limit=0)
 
 
 def http_session(
