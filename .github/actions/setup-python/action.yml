@@ -1,0 +1,31 @@
+# It keeps a cache, so release.yml does not use it: a poisoned entry would be baked into a
+# published, attested package, and the attestation would faithfully certify it.
+name: Set up Python
+description: Installs uv and Python, and keeps the cache of the packages of uv
+
+inputs:
+  version:
+    description: Release line of Python, such as 3.14, or 3.14t for its free-threaded build
+    required: true
+  cache-scope:
+    description: >-
+      End of the cache key: main on the branch main, and develop everywhere else, so that the workflows share their caches
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # Every later `uv` command takes this Python. The action adds the system, the processor and
+    # the version to the key.
+    - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+      with:
+        python-version: ${{ inputs.version }}
+        enable-cache: true
+        cache-dependency-glob: uv.lock
+        cache-suffix: ${{ inputs.cache-scope }}
+
+    # Otherwise uv takes the Python of the runner when it has this line, whatever its patch release.
+    - shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: uv python install --no-bin "$VERSION"

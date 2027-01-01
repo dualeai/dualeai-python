@@ -14,7 +14,7 @@ updates:
       # Match the rolling seven-day exclude-newer window used by uv.
       default-days: 7
   - package-ecosystem: "github-actions"
-    directory: "/"
+    directories: ["/", "/.github/actions/*"]
     target-branch: "develop"
     schedule:
       interval: "weekly"
