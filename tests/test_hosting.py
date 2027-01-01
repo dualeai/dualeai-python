@@ -552,6 +552,34 @@ async def test_what_the_request_needs_comes_while_duale_ai_takes_the_functions(d
     assert keys() == 2
 
 
+@pytest.mark.parametrize("state", ["opens a connection", "waits before the next try"])
+async def test_close_ends_a_host_that_is_not_connected(
+    platform: Platform, caplog: pytest.LogCaptureFixture, state: str
+) -> None:
+    opens = asyncio.Event()
+
+    async def way(one: OuterRequest) -> OuterReply | None:
+        if state == "waits before the next try":
+            return OuterReply(503) if one.path == BRIDGE else None
+        if one.is_websocket:
+            opens.set()
+            await asyncio.Event().wait()
+        return None
+
+    timing = replace(CLOSING, host=replace(QUICK_HOST, tries=(LONG,)))
+    async with a_desk(platform, caplog, timing) as desk:
+        before = threads()
+        platform.intercept(way)
+        declare(desk.sdk, units)
+        served = asyncio.create_task(desk.sdk.serve_tools())
+        # It says that it tries again just before it waits.
+        await until(lambda: opens.is_set() or desk.lines())
+        await desk.sdk.close()
+        await served
+        # A server can have one SDK for each of its own customers, who come and go.
+        await until(lambda: threads() <= before)
+
+
 async def test_sdks_that_come_while_others_leave_all_have_a_host(platform: Platform, desk: Desk) -> None:
     visitors, turns = 8, 5
 
@@ -3112,7 +3140,8 @@ async def test_a_host_comes_back_after_a_try_for_which_the_system_had_no_thread(
 async def test_a_thread_that_the_system_refuses_leaves_none_of_the_log_and_the_next_functions_start_one(
     desk: Desk, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The system has one left: enough for the log, and none for the host.
+    # The system has one left: enough for the log, and none for the host. `close()` waited for the threads of the hosts
+    # before this test, so none of them still holds the log, whose thread would then be there already.
     before, start, left = threads(), threading.Thread.start, 1
 
     def refuse(thread: threading.Thread) -> None:

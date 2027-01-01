@@ -30,7 +30,8 @@ class Writer:
     """
 
     def __init__(self) -> None:
-        self._work: SimpleQueue[Callable[[], object] | None] = SimpleQueue()
+        self._work: SimpleQueue[Callable[[], object] | Future[None]] = SimpleQueue()
+        """What to do, or what `leave()` gave to a user that goes."""
         self._users = 0
         self._next, self._turn = threading.Lock(), threading.Lock()
         """The thread takes both for each line, and gives the first one back before it writes: whoever takes that one is
@@ -44,9 +45,12 @@ class Writer:
                 threading.Thread(target=self._live, name="dualeai: log", daemon=True).start()
             self._users += 1
 
-    def leave(self) -> None:
-        """Be a user no more, after the lines so far."""
-        self._work.put(None)
+    def leave(self) -> Future[None]:
+        """Be a user no more, after the lines so far. The result says when: if it was the last user, the next one then
+        starts a new thread."""
+        left: Future[None] = Future()
+        self._work.put(left)
+        return left
 
     def do(self, work: Callable[[], object]) -> None:
         """Do something after what was asked for before."""
@@ -75,8 +79,9 @@ class Writer:
             if _PROCESS_ENDS.is_set():
                 return
             with self._next:
-                if work is None:
+                if isinstance(work, Future):
                     self._users -= 1
+                    work.set_result(None)
                     if not self._users:
                         return
                     continue

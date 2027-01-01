@@ -21,8 +21,8 @@ from dualeai.tools.calls import Registration, end_of
 from dualeai.tools.exchange import Exchange, leave, register
 from dualeai.tools.serve import LINES_SHOWN, signals_heard, tell_serving
 
-_GOODBYE: Final = timedelta(seconds=2)
-"""For the goodbye of a host. One that ended by itself says none."""
+_END_OF_HOST: Final = timedelta(seconds=2)
+"""For the goodbye of a host, its last log lines and its thread. `close()` waits no longer, and they go on."""
 
 _AT_ONCE: Final = timedelta(0)
 """No time for the functions that still run: nobody waits for what they return."""
@@ -269,6 +269,6 @@ class ConnectedHost:
             await asyncio.gather(*ends)
         finally:
             with suppress(TimeoutError):
-                async with asyncio.timeout(_GOODBYE.total_seconds()):
+                async with asyncio.timeout(_END_OF_HOST.total_seconds()):
                     for gone in leave(self):
                         await end_of(gone)

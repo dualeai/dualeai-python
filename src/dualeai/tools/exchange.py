@@ -18,9 +18,9 @@ import socket
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Coroutine, Iterable
+from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from datetime import timedelta
 from functools import partial
@@ -106,7 +106,7 @@ def register(client: object, registration: Registration, config: Config, timing:
 
 
 def leave(client: object) -> list[Future[None]]:
-    """End each exchange whose last client this was. Each result comes after its goodbye."""
+    """End each exchange whose last client this was. Each result comes as `Exchange.end()` says."""
     with _TURN:
         for exchange in list(_EXCHANGES.values()):
             exchange.clients.discard(client)
@@ -190,6 +190,8 @@ class Exchange:
 
         self._connector: HostConnector
         self._link: Link | None = None
+        self._try: asyncio.Timeout | None = None
+        """The limit of `_while_needed()`, while something waits in it."""
         self._unused_timer: asyncio.TimerHandle | None = None
         self._failures = 0
         """The failed tries in a row, since Duale AI last accepted a registration."""
@@ -211,6 +213,8 @@ class Exchange:
         self._writer = log.writer
         """For the log lines of the thread: Duale AI would take a host that waits for a log handler for a dead one."""
         self._is_up: Future[None] = Future()
+        self._is_over: Future[None] = Future()
+        """The thread sets it last: it has left its connection and the writer of the log. `close()` waits for it."""
         self._begin()
 
     def _begin(self) -> None:
@@ -256,15 +260,29 @@ class Exchange:
         self._post(self._start, self._stop)
 
     def end(self) -> Future[None]:
-        """End the thread, once nothing is registered. The result comes after its goodbye."""
+        """End the thread, once nothing is registered. The result comes when the thread ends.
 
-        async def left() -> None:
+        It comes at once when functions are still registered, which then keep the thread: those of a client that went
+        without `close()`, while its Task runs.
+        """
+        ended: Future[None] = Future()
+        # The one that waits can give up, and this goes on.
+        ended.set_running_or_notify_cancel()
+
+        def tell(_: object) -> None:
+            if not ended.done():
+                ended.set_result(None)
+
+        def left() -> None:
             self._is_left = True
             self._arrived.set()
             self._end_unused_link()
-            await self._until(lambda: not self._is_leaving(), _SOON)
+            if self._registrations:
+                tell(None)
 
-        return self._done(left)
+        self._post(left)
+        self._is_over.add_done_callback(tell)
+        return ended
 
     def say_the_rest(self) -> Future[None]:
         """Send what still waits, such as a result, before the process ends. When nothing does, it says no goodbye:
@@ -276,31 +294,22 @@ class Exchange:
             is_queued = self._link is not None and self._link.has_more
             return is_queued or any(call.message for call in self._calls.values())
 
-        async def said() -> None:
-            if waits():
-                self._end_unused_link()
-                await self._until(lambda: not waits() and not self._is_leaving(), _SOON)
+        said: Future[None] = Future()
 
-        return self._done(said)
-
-    def _done(self, work: Callable[[], Coroutine[object, object, None]]) -> Future[None]:
-        """Have the thread do something, and say when it is done."""
-        done: Future[None] = Future()
-        # The one that waits can give up, and this goes on.
-        done.set_running_or_notify_cancel()
-
-        async def whole() -> None:
+        async def say() -> None:
             try:
-                await work()
+                if waits():
+                    self._end_unused_link()
+                    await self._until(lambda: not waits() and not self._is_leaving(), _SOON)
             finally:
-                done.set_result(None)
+                said.set_result(None)
 
         try:
-            self._loop.call_soon_threadsafe(self._start, whole)
+            self._loop.call_soon_threadsafe(self._start, say)
         except RuntimeError:
-            # It ended by itself.
-            done.set_result(None)
-        return done
+            # The thread ended by itself.
+            said.set_result(None)
+        return said
 
     def pause(self) -> threading.Event:
         """Hold the thread at a known place until the event is set."""
@@ -342,11 +351,12 @@ class Exchange:
         # What ended the thread, such as a `SystemExit`, can come out of it again.
         with suppress(BaseException):
             self._runner.close()
-        # Whoever hears of the end can end the process.
+        # Whoever hears of the end, below, can end the process, or start a host at once: the last lines are out by then,
+        # and the writer no longer counts this thread.
         with suppress(TimeoutError):
-            self._writer.written().result(_SOON.total_seconds())
-        self._writer.leave()
+            self._writer.leave().result(_SOON.total_seconds())
         self._settle(list(self._known), _thread_error())
+        self._is_over.set_result(None)
 
     async def _main(self) -> None:
         # NOTE: asyncio logs a lookup that fails after its connection was given up, as an error that nobody heard.
@@ -386,10 +396,14 @@ class Exchange:
         began = time.monotonic()
         is_late = self._failures + 1 >= _SAID_AFTER
         try:
-            connection = await self._connector.open(
-                self._timing.open,
-                for_the_socket=self._timing.open_late if is_late else self._timing.open,
-            )
+            async with self._while_needed():
+                connection = await self._connector.open(
+                    self._timing.open,
+                    for_the_socket=self._timing.open_late if is_late else self._timing.open,
+                )
+        except TimeoutError:
+            # Nobody needs it any more. An opening that takes too long raises a `DualeAIError`.
+            return
         except DualeAIError as error:
             await self._fail(self._named(error), began)
             return
@@ -417,6 +431,15 @@ class Exchange:
         else:
             self._down_since = self._down_since or time.monotonic()
             await self._rest()
+
+    @asynccontextmanager
+    async def _while_needed(self) -> AsyncGenerator[None, None]:
+        """Let something wait, until nobody needs this host: `_end_unused_link()` then has it raise a `TimeoutError`."""
+        try:
+            async with asyncio.timeout(None) as self._try:
+                yield
+        finally:
+            self._try = None
 
     async def _rest_unused(self) -> None:
         """Close what nothing needs, and wait for a registration."""
@@ -458,7 +481,9 @@ class Exchange:
             wait = max(wait, timedelta(seconds=details.retry_after_seconds))
         # Never longer: Duale AI gives the calls of a host that is quiet for 10 seconds to another.
         wait = min(wait, tries[-1] + spread)
-        await asyncio.sleep(began + wait.total_seconds() - time.monotonic())
+        with suppress(TimeoutError):
+            async with self._while_needed():
+                await asyncio.sleep(began + wait.total_seconds() - time.monotonic())
 
     def _tell_outage(self, error: DualeAIError) -> None:
         """Write one line for one outage: at once when this host never worked, else when it lasts."""
@@ -729,9 +754,15 @@ class Exchange:
         self._tell_slots()
 
     def _end_unused_link(self) -> None:
-        if self._link is not None and not self._registrations:
+        """End the connection, unless something is registered. Once every client left, also end what waits for one."""
+        if self._registrations:
+            return
+        if self._link is not None:
             self._link.say_what_waits()
             self._link.end(Ending.UNUSED)
+        # Before, the next registration can use the connection that opens.
+        if self._is_left and self._try is not None and not self._try.expired():
+            self._try.reschedule(self._loop.time())
 
     # The end
 
