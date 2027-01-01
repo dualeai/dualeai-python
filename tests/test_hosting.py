@@ -1191,7 +1191,8 @@ async def test_a_function_that_holds_the_event_loop_never_makes_the_host_look_de
 async def test_a_plain_function_whose_call_ends_before_the_event_loop_is_free_never_runs(
     platform: Platform, caplog: pytest.LogCaptureFixture, ends: str
 ) -> None:
-    async with a_desk(platform, caplog, hosting(mute=_SOON)) as desk:
+    # A heartbeat then comes only when Duale AI asks for one.
+    async with a_desk(platform, caplog, hosting(mute=_SOON, busy=LONG, idle=LONG)) as desk:
         holds, releases, paid = threading.Event(), threading.Event(), []
 
         async def compute() -> str:
@@ -2042,6 +2043,7 @@ async def test_the_receipt_of_a_result_can_come_after_the_end_of_its_task(desk: 
     await until(lambda: len(beats(desk)) > before)
     run.say("receipt", refused_because=None)
     await until(lambda: not desk.tool_calls.links)
+    await until(desk.lines)
     [told] = desk.lines()
     assert re.fullmatch(rf'"lookup" answered in \d+\.\d s\. {re.escape(whose(run))}', told)
 

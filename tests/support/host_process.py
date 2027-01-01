@@ -28,8 +28,9 @@ Work: TypeAlias = Literal[
     "fork behind the log of five customers",
 ]
 _SCRIPT = Path(__file__).parents[1] / "processes" / "host.py"
-_FORKED = "ignore:This process .* is multi-threaded:DeprecationWarning"
-"""Python says it at each fork of a process with a thread, whatever the thread does."""
+_FORKED = "ignore:This process :DeprecationWarning"
+"""Python says it at each fork of a process with a thread, whatever the thread does. `-W` takes the start of the message
+as it is: no version before 3.15 reads a pattern there."""
 
 
 class HostProcess:
