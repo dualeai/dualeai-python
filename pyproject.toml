@@ -42,7 +42,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    "fastapi~=0.115",  # For an example, like uvicorn
+    "fastapi~=0.115",  # For the type check of an example, like uvicorn
     "hpke-http[fastapi]~=6.0",  # The other end of the encryption, on the platform of the tests
     "ty~=0.0.115",  # Knows every rule that [tool.ty] names
     "pytest-socket~=0.7",  # Enforce self-contained tests (no real network egress)

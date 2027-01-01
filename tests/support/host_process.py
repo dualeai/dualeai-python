@@ -6,7 +6,7 @@ import math
 import os
 import signal
 import sys
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal, TypeAlias
@@ -56,11 +56,6 @@ class HostProcess:
         self._process.send_signal(number)
 
     @property
-    def is_serving(self) -> bool:
-        """It said that it serves: it listens to the signals by then."""
-        return any("Serving " in line for line in self.lines)
-
-    @property
     def is_over(self) -> bool:
         """The process ended."""
         return self._process.returncode is not None
@@ -92,18 +87,11 @@ async def running_host(
         "HOST_SETTINGS": json.dumps(settings),
         **(env or {}),
     }
-    async with running(_SCRIPT, here, "-W", _FORKED) as host:
-        yield host
-
-
-@asynccontextmanager
-async def running(script: Path, env: Mapping[str, str], *options: str) -> AsyncGenerator[HostProcess]:
-    """Start a script, and end it with the test. `options` are those of Python."""
     process = await asyncio.create_subprocess_exec(
-        *(sys.executable, "-W", "error", *options, script),
+        *(sys.executable, "-W", "error", "-W", _FORKED, _SCRIPT),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
-        env={**os.environ, **env},
+        env={**os.environ, **here},
     )
     host = HostProcess(process)
     try:

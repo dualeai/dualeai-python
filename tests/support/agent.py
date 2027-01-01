@@ -14,11 +14,10 @@ class PlayedAgent:
     """Plays every Task as `play` says."""
 
     def __init__(self, platform: Platform) -> None:
-        self.asked: dict[str, dict[str, JsonValue]] = {}
-        """The request of each Task, by its ID."""
-        self.tasks: dict[str, LiveTask] = {}
         self.stopped: list[str] = []
         self._platform = platform
+        self._taken: set[str] = set()
+        """The IDs of its Tasks."""
         self._plays: list[asyncio.Task[None]] = []
         platform.on("http-bridge", "POST", TASKS, self._take)
         platform.on("http-bridge", "POST", re.compile(r"/stop$"), self._stop)
@@ -27,16 +26,9 @@ class PlayedAgent:
         """Do one Task, from its request to its end."""
         raise NotImplementedError
 
-    async def call(
-        self,
-        task: LiveTask,
-        name: str,
-        inputs: Mapping[str, JsonValue],
-        *,
-        started_by: str = "service_account:web-shop",
-    ) -> JsonValue:
+    async def call(self, task: LiveTask, name: str, inputs: Mapping[str, JsonValue]) -> JsonValue:
         """Call a declared function, and give what the model reads."""
-        run = await self._platform.tool_calls.offer(name, inputs, task_id=task.id, started_by=started_by)
+        run = await self._platform.tool_calls.offer(name, inputs, task_id=task.id)
         await until(lambda: run.results)
         [result] = run.results
         return result["output" if result["type"] == "success" else "message"]
@@ -50,9 +42,9 @@ class PlayedAgent:
     def _take(self, request: Received) -> Reply:
         body = request.body
         assert isinstance(body, dict)
-        if body["task_id"] not in self.asked:
-            self.asked[body["task_id"]] = body
-            task = self.tasks[body["task_id"]] = LiveTask(self._platform, body["task_id"])
+        if body["task_id"] not in self._taken:
+            self._taken.add(body["task_id"])
+            task = LiveTask(self._platform, body["task_id"])
             self._plays.append(asyncio.create_task(self._play(task, body)))
         return Reply(202)
 
