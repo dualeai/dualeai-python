@@ -571,7 +571,13 @@ async def test_a_gateway_that_refuses_the_request_of_the_key_refuses_no_credenti
     error = await failure_of(transport)
     assert "before Duale AI could read it (HTTP 422)" in str(error)
     assert not error.retryable
-    assert sent(platform) == {"exchanges": 1, "keys": 1, "requests": 0, "sockets": 0}
+    assert platform.outer_count("GET", BRIDGE) == 1
+    platform.intercept(lambda _: None)
+    platform.on("http-bridge", "GET", TASKS, lambda _: Reply(200))
+    assert (await send(transport, TASKS))[0] == 200
+    # The first call asked for the credential and the key at the same time, and ended with the key: the credential can
+    # come later, and serves this call.
+    assert sent(platform) == {"exchanges": 1, "keys": 2, "requests": 1, "sockets": 0}
 
 
 def answer_the_key_with(platform: Platform, record: bytes) -> None:
