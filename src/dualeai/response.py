@@ -89,6 +89,7 @@ async def hand_over(
     `None` is an option that was left out.
     """
     name = "ask()" if parent_task_id is None else "next()"
+    is_new = task_id is None
     task_id = str(uuid4()) if task_id is None else checked_task_id(name, task_id)
     if task_id == parent_task_id:
         raise ValueError('next() takes a "task_id" of its own, not the one of the Task that it continues.')
@@ -108,7 +109,7 @@ async def hand_over(
 
     context = await shared.contexts.current(task_id=task_id)
     if files is not None:
-        fields["attachments"] = await attach_files(context, task_id, files)
+        fields["attachments"] = await attach_files(context, task_id, files, is_new=is_new)
     offered = await shared.tools.join(context, task_id)
     # Written again, since the default deadline is counted from here: sending the files can take minutes.
     body = _written(fields)

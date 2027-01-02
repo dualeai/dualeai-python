@@ -12,6 +12,7 @@ import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
+from datetime import timedelta
 from errno import errorcode
 from functools import partial
 from http import HTTPStatus
@@ -35,6 +36,7 @@ from dualeai.models.library import (
     LibraryDocumentCreatePartRef,
     LibraryDocumentCreateRequest,
     LibraryDocumentCreateResponse,
+    LibraryDocumentListRequest,
     LibraryDocumentPage,
     LibraryDocumentUploadRequest,
     LibraryDocumentUploadResponse,
@@ -47,8 +49,12 @@ from dualeai.types import ErrorCode, FileData, FileInput, LibraryDocumentReceipt
 
 T = TypeVar("T")
 
-_AT_ONCE: Final = 6
-"""How many files of one call are sent at once."""
+_AT_ONCE: Final = 12
+"""How many files of one call are sent at once. More than the parts that travel at once: a small file waits for the
+answers of Duale AI most of its time."""
+_LISTED_AT_ONCE: Final[int] = LibraryDocumentListRequest.model_json_schema()["properties"]["limit"]["maximum"]
+"""The most documents that Duale AI puts on one page of a list. Each page waits for the one before, so a few large ones
+come sooner."""
 _HASH_TAG: Final = "sha256"
 """The tag that `ask()` puts on a document: the SHA-256 of its bytes. The same request, sent again, finds it."""
 _HASHED_AT_ONCE: Final = 1024 * 1024
@@ -126,10 +132,11 @@ class _Destination:
     """`None` for files that belong to no Task."""
 
 
-async def attach_files(context: Context, task_id: str, files: Sequence[FileInput]) -> list[Attachment]:
+async def attach_files(context: Context, task_id: str, files: Sequence[FileInput], *, is_new: bool) -> list[Attachment]:
     """Send the files of a Task to the Library of that Task, wait until Duale AI has read them all, and name them.
 
-    A file that this Library already holds is not sent again.
+    A file that this Library already holds is not sent again. `is_new` says that the SDK has just made this Task ID: its
+    Library holds nothing.
     """
     opened = await _open_files(files, task_id)
     if not opened:
@@ -147,7 +154,7 @@ async def attach_files(context: Context, task_id: str, files: Sequence[FileInput
         task_id=task_id,
     )
     to = _Destination(context, str(library.id), task_id)
-    receipts = await _send_each(opened, await _documents_of(to), to)
+    receipts = await _send_each(opened, [] if is_new else await _documents_of(to), to)
 
     async def all_read() -> bool | None:
         documents = {str(document.document_id): document for document in await _documents_of(to)}
@@ -198,21 +205,24 @@ def _path_of(target: Target, path: Sequence[str]) -> str:
 
 
 async def poll(context: Context, read: Callable[[], Awaitable[T | None]]) -> T:
-    """Read until `read` gives an answer: often at first, because Duale AI reads a small file in seconds."""
-    longest = context.timing.document_poll
-    delay = longest / 8
+    """Read until `read` gives an answer.
+
+    Each wait is a quarter of the time so far, so the end is known soon, whether Duale AI reads a file in seconds or in
+    minutes. It is never less than an eighth of `document_poll`, nor more than all of it.
+    """
+    longest, began = context.timing.document_poll, context.loop.time()
     while True:
         answer = await read()
         if answer is not None:
             return answer
-        await context.pause(delay)
-        delay = min(delay * 2, longest)
+        so_far = timedelta(seconds=context.loop.time() - began)
+        await context.pause(min(max(so_far / 4, longest / 8), longest))
 
 
 async def _documents_of(to: _Destination) -> list[PublicIndexedDocument]:
     """Give every document of the Library."""
     documents: list[PublicIndexedDocument] = []
-    query = ""
+    query = f"?limit={_LISTED_AT_ONCE}"
     while True:
         page = await library_call(
             to.context,
@@ -225,7 +235,7 @@ async def _documents_of(to: _Destination) -> list[PublicIndexedDocument]:
         documents += page.documents
         if page.next_cursor is None:
             return documents
-        query = f"?cursor={quote(page.next_cursor, safe='')}"
+        query = f"?limit={_LISTED_AT_ONCE}&cursor={quote(page.next_cursor, safe='')}"
 
 
 def _failure_of(document: PublicIndexedDocument | None) -> DualeAIError | None:

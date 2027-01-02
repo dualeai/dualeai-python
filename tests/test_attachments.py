@@ -15,6 +15,7 @@ from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from typing import IO
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from aiohttp import StreamReader
@@ -349,8 +350,13 @@ async def test_a_file_travels_before_its_task_also_with_next(
     platform: Platform, libraries: Libraries, sdk: DualeAISDK
 ) -> None:
     first = await sdk.ask("Read it.", task_id=TASK, files=[text_file("one")])
-    await first.next("And this one?", task_id="contract-review-2", files=[text_file("two", "b.txt")])
-    assert libraries.paths == ["agent/stock-desk/task/contract-review-1", "agent/stock-desk/task/contract-review-2"]
+    for _ in range(2):
+        # Sent again under the same ID, its file is there already.
+        await first.next("And this one?", task_id="contract-review-2", files=[text_file("two", "b.txt")])
+    assert libraries.uploads == 2
+    first_path, *paths = libraries.paths
+    assert first_path == "agent/stock-desk/task/contract-review-1"
+    assert set(paths) == {"agent/stock-desk/task/contract-review-2"}
     steps = [(one.method, one.path.partition("?")[0]) for one in platform.received]
     end = steps.index(("POST", TASKS)) + 1
     assert steps[:end] == [
@@ -362,6 +368,15 @@ async def test_a_file_travels_before_its_task_also_with_next(
         ("POST", TASKS),
     ]
     assert steps[-1] == ("POST", TASKS)
+
+
+async def test_the_new_library_of_a_task_whose_id_the_sdk_made_is_not_listed(
+    platform: Platform, libraries: Libraries, sdk: DualeAISDK
+) -> None:
+    libraries.look = lambda document: setattr(document, "status", "ready")
+    await sdk.ask("Read it.", files=[text_file("one")])
+    steps = [(one.method, one.path.partition("?")[0]) for one in platform.received]
+    assert steps == [("POST", ROOT), ("POST", UPLOADS), ("POST", DOCUMENTS), ("GET", DOCUMENTS), ("POST", TASKS)]
 
 
 # The parts
@@ -755,6 +770,22 @@ async def test_a_file_that_failed_is_sent_again_only_when_the_same_bytes_can_suc
     error = await refused(attach(sdk, platform, files))
     assert (error.code, error.retryable) == ("ENCRYPTED_DOCUMENT", False)
     assert libraries.uploads == 2
+
+
+async def test_each_page_of_a_library_is_asked_for_as_large_as_duale_ai_gives_it(
+    platform: Platform, libraries: Libraries, sdk: DualeAISDK
+) -> None:
+    files = [text_file("one"), text_file("two")]
+    first = await attach(sdk, platform, files)
+    assert await attach(sdk, platform, files) == first
+    asked = [
+        parse_qs(urlsplit(one.path).query)
+        for one in platform.received
+        if (one.method, one.path.partition("?")[0]) == ("GET", DOCUMENTS)
+    ]
+    # The documentation of `list_documents()` gives this limit. This platform puts one document on each page.
+    assert {tuple(one["limit"]) for one in asked} == {("500",)}
+    assert {"cursor" in one for one in asked} == {True, False}
 
 
 CONFLICT = Reply(409, problem(409, "CONFLICT", "Document initial upload is terminal; start a new upload session"))
