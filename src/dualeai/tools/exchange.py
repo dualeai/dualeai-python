@@ -182,6 +182,11 @@ class Exchange:
         self._calls: dict[tuple[str, int], Call] = {}
         """From the offer of each call to the end of its function and its receipt."""
         self._waiting: deque[Call] = deque()
+        # The calls that take a slot, and those of them whose function runs. Not counted from `_calls` at each message:
+        # the work of many calls at once would grow with the square of their number. Only `_end_call()` takes one out,
+        # and nothing enforces that: a call that ended elsewhere would keep its slot for ever.
+        self._taken: set[Call] = set()
+        self._running: set[Call] = set()
         self._is_stopping = False
         self._is_left = False
         """No client can register any more."""
@@ -626,7 +631,7 @@ class Exchange:
         is_mute = any(one.mute for one in self._registrations.values())
         if self._is_stopping or is_mute:
             return 0
-        return max(0, self._most_at_once() - sum(call.state is not State.ENDED for call in self._calls.values()))
+        return max(0, self._most_at_once() - len(self._taken))
 
     def _most_at_once(self) -> int:
         return min((one.most_at_once for one in self._registrations.values()), default=0)
@@ -976,6 +981,7 @@ class Exchange:
             return
         call = Call(offer, registration)
         self._calls[call.key] = call
+        self._taken.add(call)
         self._ask(registration, partial(self._confirm, link, call))
 
     def _confirm(self, link: Link, call: Call) -> None:
@@ -1005,19 +1011,17 @@ class Exchange:
 
     def _fill(self) -> None:
         """Start the calls that wait, in their order, while a slot is free."""
-        while self._waiting and self._running() < self._most_at_once():
+        while self._waiting and len(self._running) < self._most_at_once():
             call = self._waiting.popleft()
             # The timer ends the one whose time limit has passed, also when `start` came that late.
             is_registered = call.registration.number in self._registrations
             if call.state is State.WAITING and is_registered and time.monotonic() < call.ends_at:
                 self._run(call)
 
-    def _running(self) -> int:
-        return sum(call.state is State.RUNNING for call in self._calls.values())
-
     def _run(self, call: Call) -> None:
         offer, registration = call.offer, call.registration
         call.state = State.RUNNING
+        self._running.add(call)
         if offer.run > 1:
             call.lines.again(offer.run)
         call.context = context = ToolContext(
@@ -1042,7 +1046,7 @@ class Exchange:
             call.timer.cancel()
             call.timer = None
         if call.state is State.WAITING:
-            running = self._running()
+            running = len(self._running)
             call.lines.never_started(call.limit, None if running < self._most_at_once() else running)
             self._end_call(call)
         elif call.state is State.RUNNING and not call.given_up:
@@ -1105,6 +1109,8 @@ class Exchange:
             call.timer.cancel()
             call.timer = None
         call.state = State.ENDED
+        self._taken.discard(call)
+        self._running.discard(call)
         self._forget(call)
         self._fill()
         self._tell_slots()

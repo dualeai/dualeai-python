@@ -6,7 +6,7 @@ import gc
 import traceback
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from itertools import pairwise
 from typing import Literal
@@ -331,6 +331,17 @@ async def test_an_installation_that_gives_no_cost_is_an_error_and_never_an_unkno
 
 
 # The live text
+
+
+async def test_a_reader_of_the_text_gets_each_step_without_the_wait_of_a_page(platform: Platform) -> None:
+    live = LiveTask(platform, TASK)
+    # Longer than this test may take.
+    async with sdk_on(platform, replace(QUICK, step=timedelta(minutes=1))) as sdk, asyncio.timeout(10):
+        steps = sdk.open_task(TASK).stream_text()
+        for piece, text in (("One", "One"), (", two", "One, two"), (", three", "One, two, three")):
+            live.write(piece)
+            assert await anext(steps) == text
+        await steps.aclose()
 
 
 async def test_each_step_is_the_whole_text_so_far_whatever_the_order_of_its_pieces(

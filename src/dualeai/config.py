@@ -43,7 +43,7 @@ _ROOTS_WITHOUT_ENDPOINT: Final = (
 _TOKEN: Final = re.compile(rf"{_TOKEN_PREFIX}[A-Za-z0-9_-]+")
 """The form of a service token, which no name of a file of roots has: it holds neither a dot nor a folder."""
 _LABEL: Final = re.compile(r"-----BEGIN ([^\r\n]*?)-----")
-_ROOT: Final = re.compile(r"-----BEGIN PUBLIC KEY-----(.*?)-----END PUBLIC KEY-----", re.DOTALL)
+_ROOT: Final = re.compile(r"-----BEGIN PUBLIC KEY-----([^-]*)-----END PUBLIC KEY-----")
 
 
 @dataclass(frozen=True)

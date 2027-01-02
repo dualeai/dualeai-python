@@ -9,7 +9,6 @@ module.
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext, suppress
-from dataclasses import dataclass
 from datetime import timedelta
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Final, TypeAlias
@@ -19,6 +18,7 @@ import aiohttp
 
 # NOTE: another major version of hpke-http can change the bytes on the wire, so `pyproject.toml` pins the one that
 # Duale AI speaks. Only this module imports the package.
+from hpke_http.middleware import KeyLease  # noqa: TID251 -- this is the module
 from hpke_http.middleware.aiohttp import (  # noqa: TID251 -- this is the module
     HPKEClientSession,
     HPKEEndpoint,
@@ -80,14 +80,28 @@ _KEY_ON_THE_WAY: Final = (
 )
 
 
-@dataclass
-class _ServiceKey:
+_LEASES: Final[dict[tuple[str, str], KeyLease]] = {}
+"""The key of each service, for all the clients of the process: a server can make one for each request. Found by address
+and by the text of the trusted roots, so that no client uses a key that only the roots of another one have signed.
+
+Each value is written at once, in one step, so threads share it without a lock, and nothing is held at `os.fork()`."""
+
+
+class _ServiceKey(HPKEEndpoint):
     """The public key of one service, kept as long as its record says, with the requests and WebSockets that use it."""
 
-    # TODO: a client made for each request asks for the key each time, although the process keeps its credential.
-    # hpke-http takes no key that another endpoint read: share it like the credential once it does.
-    source: HPKEEndpoint
-    users: int = 0
+    def __init__(self, url: str, roots: str, connections: "_Connections") -> None:
+        # One text holds all the roots.
+        super().__init__(url, trusted_roots=[roots], proxy=_proxy_of(url), connector=connections)
+        self.users = 0
+        self.shared_as = (url, roots)
+        self._lease = _LEASES.get(self.shared_as)
+
+    async def get_key(self) -> KeyLease:
+        """Give the key that the process has, or read it. The library asks for it here, for each request."""
+        if self._lease is None or not self._lease.valid():
+            self._lease = _LEASES[self.shared_as] = await super().get_key()
+        return self._lease
 
 
 class HttpTransport:
@@ -116,11 +130,11 @@ class HttpTransport:
             endpoint,
             ", ".join(roots.fingerprints),
         )
-        self._storage = _connector()
-        """The connections to the storage of files. Those to a service belong to its key."""
+        # Without a limit: each reader of a Task has one.
+        self._connections = _Connections(limit=0)
         self._keys: dict[Service, _ServiceKey] = {}
-        self._sources: set[HPKEEndpoint] = set()
-        """Of every key, with its connections: a request can still use one that was replaced."""
+        self._open_keys: set[_ServiceKey] = set()
+        """With those that were replaced, and that a request still uses."""
 
     def send(
         self, service: Service, request: Callable[[Target], OutgoingRequest]
@@ -151,7 +165,9 @@ class HttpTransport:
         """
         with suppress(*_FAILURES, DualeAIError):
             async with self._key_of(service) as key:
-                await key.source.get_key()
+                await key.get_key()
+                # The one of the library: it asks the service even when the process has the key, so a connection opens.
+                await HPKEEndpoint.get_key(key)
 
     @asynccontextmanager
     async def socket(
@@ -216,7 +232,7 @@ class HttpTransport:
                     try:
                         async with (
                             # One for each: the credential is a value of it, so a renewal never disturbs what is open.
-                            HPKEClientSession(key.source, token.psk.get_secret_value(), token.psk_id) as client,
+                            HPKEClientSession(key, token.psk.get_secret_value(), token.psk_id) as client,
                             ask(client, target) as answer,
                         ):
                             if last or not _refuses_credential(answer) or not self._credentials.refused(token.psk_id):
@@ -289,7 +305,7 @@ class HttpTransport:
         try:
             async with limit:
                 # At the same time: the first request needs both, and the next ones have them.
-                token, _ = await asyncio.gather(self._credentials.get(), key.source.get_key())
+                token, _ = await asyncio.gather(self._credentials.get(), key.get_key())
                 return token
         except TimeoutError:
             # The key has a limit of its own.
@@ -304,22 +320,14 @@ class HttpTransport:
         """Have the next call read the key again. Another one may have done it already."""
         if self._keys.get(service) is key:
             del self._keys[service]
+            _LEASES.pop(key.shared_as, None)
 
     @asynccontextmanager
     async def _key_of(self, service: Service) -> AsyncGenerator[_ServiceKey, None]:
         key = self._keys.get(service)
         if key is None:
-            url = self._address_of(service)
-            source = HPKEEndpoint(
-                url,
-                # One text holds them all.
-                trusted_roots=[self._roots.text],
-                proxy=_proxy_of(url),
-                # Shared with nobody: the library closes it with the key.
-                connector=_connector(),
-            )
-            self._sources.add(source)
-            key = self._keys[service] = _ServiceKey(source)
+            key = self._keys[service] = _ServiceKey(self._address_of(service), self._roots.text, self._connections)
+            self._open_keys.add(key)
         key.users += 1
         try:
             yield key
@@ -327,15 +335,15 @@ class HttpTransport:
             key.users -= 1
             # A key that was replaced leaves with its last user.
             if key.users == 0 and self._keys.get(service) is not key:
-                self._sources.discard(key.source)
-                await key.source.close()
+                self._open_keys.discard(key)
+                await key.close()
 
     async def put(self, url: str, size: int, pieces: AsyncIterator[bytes]) -> StorageAnswer:
         """Send one part of a file to the address that Duale AI signed. No error quotes that address."""
         try:
             async with (
                 # The caller counts the time in which nothing moves. A large part can take long.
-                http_session(url, self._storage, aiohttp.ClientTimeout(total=None)) as session,
+                http_session(url, self._connections, aiohttp.ClientTimeout(total=None)) as session,
                 session.put(
                     # The signature covers the address as it is written.
                     URL(url, encoded=True),
@@ -356,10 +364,14 @@ class HttpTransport:
 
     async def close(self) -> None:
         """Close every connection."""
-        # Not a `for`: during each wait, a call that ends can take its own replaced key out of the set.
-        while self._sources:
-            await self._sources.pop().close()
-        await self._storage.close()
+        try:
+            # First, and all at once: a close that is cancelled later leaves none.
+            await self._connections.end()
+        finally:
+            # This wakes whoever still reads. Not a `for`: during each wait, a call that ends can take its own replaced
+            # key out of the set.
+            while self._open_keys:
+                await self._open_keys.pop().close()
 
 
 def refuses_roots(text: str) -> bool:
@@ -373,13 +385,19 @@ def refuses_roots(text: str) -> bool:
     return False
 
 
-def _connector() -> aiohttp.TCPConnector:
-    """Hold connections without a limit: each reader of a Task has one.
+class _Connections(aiohttp.TCPConnector):
+    """The connections of one client, to every service and to the storage of files.
 
     aiohttp keeps an idle one for a few seconds. Not longer: HTTP/1.1 has no sign of life to ask for, and a request on a
     dead one waits for its whole limit.
     """
-    return aiohttp.TCPConnector(limit=0)
+
+    async def close(self, **_: bool) -> None:
+        """Close nothing: the library calls it at the end of each key, and the next key uses the same connections."""
+
+    async def end(self) -> None:
+        """Close every connection."""
+        await super().close()
 
 
 def http_session(

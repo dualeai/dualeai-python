@@ -1,11 +1,9 @@
 """`sdk.libraries`: one request for each call, and what is refused before it leaves."""
 
 import asyncio
-import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import FrozenInstanceError, replace
 from datetime import UTC, datetime, timedelta, timezone
-from itertools import pairwise
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -21,6 +19,8 @@ from dualeai import (
     LibraryDocumentPage,
     LibraryDocumentReceipt,
 )
+from dualeai.attachments import poll
+from dualeai.context import TIMING
 from tests.support.libraries import DOCUMENTS, LIBRARY, ROOT, Libraries
 from tests.support.platform import CUT, Answer, Platform, Received, Reply, problem
 from tests.support.shared import QUICK, sdk_on
@@ -209,19 +209,32 @@ async def test_wait_for_document_reads_until_the_document_is_ready_or_failed(
     assert statuses == ["read too often"]
 
 
-async def test_wait_for_document_reads_often_at_first_then_at_the_longest_wait(platform: Platform) -> None:
-    longest = timedelta(seconds=0.4)
-    arrived: list[float] = []
+class Clock:
+    """A time that passes only in the waits, so that a busy computer makes none late."""
 
-    def answer(_: Received) -> Reply:
-        arrived.append(time.monotonic())
-        return Reply(200, {**DOCUMENT_SENT, "status": "queued" if len(arrived) < 6 else "ready"})
+    timing = TIMING
 
-    platform.on("libraries", "GET", ONE_DOCUMENT, answer)
-    async with sdk_on(platform, replace(QUICK, document_poll=longest)) as sdk:
-        await sdk.libraries.wait_for_document(LIBRARY, DOCUMENT)
-    first, *_, last = (timedelta(seconds=later - earlier) for earlier, later in pairwise(arrived))
-    assert first < longest <= last < 2 * longest
+    def __init__(self) -> None:
+        self.loop, self.waits = self, list[float]()
+
+    def time(self) -> float:
+        return sum(self.waits)
+
+    async def pause(self, delay: timedelta) -> None:
+        self.waits.append(delay.total_seconds())
+
+
+@pytest.mark.parametrize("reading", [3, 30, 600])
+async def test_a_wait_ends_soon_after_the_document_is_ready_without_many_reads(reading: int) -> None:
+    clock = Clock()
+
+    async def ready() -> bool | None:
+        return clock.time() >= reading or None
+
+    await poll(clock, ready)  # ty: ignore[invalid-argument-type] -- the clock has all that the wait uses
+    assert clock.time() - reading < max(1, reading / 4)
+    assert max(clock.waits) <= TIMING.document_poll.total_seconds()
+    assert len(clock.waits) < 20 + reading / 5
 
 
 async def test_only_the_caller_limits_the_wait_for_a_document(platform: Platform, sdk: DualeAISDK) -> None:

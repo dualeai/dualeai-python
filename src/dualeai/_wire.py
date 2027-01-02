@@ -86,8 +86,9 @@ def largest(size: TypeForm[int]) -> int:
 
 def wire_bytes(message: BaseModel) -> bytes:
     """Write one message as it travels."""
-    # `serialize_as_any` writes each value by the type that it has. Otherwise, the model tries each type of JSON.
-    return message.model_dump_json(by_alias=True, exclude_unset=True, serialize_as_any=True).encode()
+    # `serialize_as_any` writes each value by the type that it has. Otherwise, the model tries each type of JSON. The
+    # serializer itself gives bytes: `model_dump_json` would make a text of them, to encode again.
+    return message.__pydantic_serializer__.to_json(message, by_alias=True, exclude_unset=True, serialize_as_any=True)
 
 
 def checked_request(model: type[ModelT], fields: Mapping[str, object], names: Mapping[str, str]) -> ModelT:
@@ -137,8 +138,9 @@ def _open(annotation: object) -> object:
     opened = annotation
     origin, parts = get_origin(annotation), get_args(annotation)
     if isinstance(annotation, TypeAliasType):
-        # The one of the models refuses a whole number that JavaScript rounds. A result can hold one.
-        opened = JsonValue if annotation.__name__ == "JsonValue" else _open(annotation.__value__)
+        # The one of the models refuses a whole number that JavaScript rounds, and a result can hold one. Nothing else
+        # is left to check: `from_json` gives only JSON, and a second look at each value costs more than to read it.
+        opened = object if annotation.__name__ == "JsonValue" else _open(annotation.__value__)
     elif isinstance(annotation, type) and issubclass(annotation, Enum):
         words = operator.or_(annotation, str)
         opened = Annotated[words, Field(union_mode="left_to_right")]

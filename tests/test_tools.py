@@ -524,6 +524,8 @@ async def test_a_result_holds_198_objects_and_lists_inside_one_another_and_no_mo
         (["x" * 1_048_561], "1,048,577"),
         # Duale AI counts a character outside ASCII as it writes it in JSON: `\\u00e9`.
         ({"a": "\u00e9" * 174_762}, "1,048,581"),
+        # And this one, of one byte: `\\u007f`.
+        ({"a": "\x7f" * 174_762}, "1,048,581"),
     ],
 )
 async def test_a_result_above_the_limit_of_characters_is_refused_and_told_to_the_model(

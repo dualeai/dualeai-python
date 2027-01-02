@@ -9,8 +9,9 @@ import traceback
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from datetime import timedelta
-from functools import partial
+from functools import partialmethod
 from importlib.metadata import version
+from pathlib import Path
 
 import pytest
 import trustme
@@ -49,6 +50,7 @@ from tests.support.platform import (
     running_platform,
 )
 from tests.support.proxy import running_proxy
+from tests.support.roots import roots_file
 from tests.support.shared import QUICK, sdk_on
 
 MEBIBYTE = 1024 * 1024
@@ -183,10 +185,62 @@ async def test_every_call_succeeds_after_a_revocation_and_after_a_new_key_of_the
     assert "Unclosed" not in caplog.text
 
 
-async def test_a_key_that_was_replaced_takes_its_connections_with_it(platform: Platform, transport: Transport) -> None:
+async def test_a_client_reads_no_key_that_another_one_has_unless_it_trusts_other_roots(
+    platform: Platform, transport: Transport, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    assert (await send(transport, "/v1/hpke/none"))[0] == 404
+
+    async def another() -> int:
+        one = open_transport(platform.endpoint, platform.token)
+        try:
+            return (await send(one, "/v1/hpke/none"))[0]
+        finally:
+            await one.close()
+
+    assert await another() == 404
+    # A program can run each call in an event loop of its own.
+    assert await asyncio.to_thread(asyncio.run, another()) == 404
+    assert sent(platform) == {"exchanges": 1, "keys": 1, "requests": 3, "sockets": 0}
+
+    monkeypatch.setenv("DUALEAI_TRUSTED_ROOTS_FILE", str(roots_file(tmp_path, generate_root_key_pair().public_key)))
+    with pytest.raises(ConfigurationError, match="is signed by none of the roots in "):
+        await another()
+    assert sent(platform) == {"exchanges": 1, "keys": 2, "requests": 3, "sockets": 0}
+
+
+async def test_a_new_key_of_the_service_reaches_every_client_and_no_late_one_brings_the_earlier_back(
+    platform: Platform, transport: HttpTransport
+) -> None:
+    assert (await send(transport, "/v1/hpke/none"))[0] == 404
+    second, third = (open_transport(platform.endpoint, platform.token) for _ in range(2))
+    await second.prepare("http-bridge")
+    platform.rotate_key()
+    # Refused once, then sent again with the new key.
+    assert (await send(second, "/v1/hpke/none"))[0] == 404
+    assert sent(platform)["requests"] == 3
+    # The first client still has the earlier key.
+    await transport.prepare("http-bridge")
+    assert (await send(third, "/v1/hpke/none"))[0] == 404
+    assert sent(platform)["requests"] == 4
+    assert (await send(transport, "/v1/hpke/none"))[0] == 404
+    await second.close()
+    await third.close()
+
+
+async def test_the_services_the_storage_and_the_next_key_all_use_one_connection(
+    platform: Platform, transport: HttpTransport
+) -> None:
+    async def piece() -> AsyncIterator[bytes]:
+        yield b"abc"
+
     for _ in range(2):
         assert (await send(transport, "/v1/hpke/none"))[0] == 404
+        async with transport.send("libraries", lambda _: OutgoingRequest("GET", "/v1/none", None, None)) as answer:
+            assert answer.status == 404
+        await transport.put(f"{platform.endpoint}/storage/part", 3, piece())
         platform.rotate_key()
+    # The exchange leaves first, at the same time as a request.
+    assert len({one.port for one in platform.outer if one.path != EXCHANGE}) == 1
     await until(lambda: platform.connections() == 1)
 
 
@@ -374,6 +428,43 @@ async def test_closing_leaves_no_connection_to_the_storage(platform: Platform) -
     assert platform.connections() == 1
     await one.close()
     await until(lambda: platform.connections() == 0)
+
+
+async def test_a_close_that_is_cancelled_leaves_no_connection_and_nobody_who_waits(platform: Platform) -> None:
+    async def never(_: OuterRequest) -> None:
+        await asyncio.Event().wait()
+
+    async def events() -> AsyncIterator[str]:
+        yield "id: 1:1\ndata: first\n\n"
+        await asyncio.Event().wait()
+
+    platform.on("http-bridge", "GET", f"{TASKS}/task-0001", lambda _: events())
+    one = open_transport(platform.endpoint, platform.token)
+
+    async def read() -> None:
+        async with one.send(
+            "http-bridge", lambda _: OutgoingRequest("GET", f"{TASKS}/task-0001", None, None)
+        ) as answer:
+            async for _ in answer.iter_sse():
+                pass
+
+    stream = asyncio.create_task(read())
+    await until(lambda: platform.open_streams == 1)
+    async with one.socket("http-bridge", lambda _: HOSTS, patience=NEVER, within=NEVER) as opened:
+        assert opened is not None
+        platform.intercept(never)
+        reading = asyncio.create_task(one.prepare("libraries"))
+        await until(lambda: platform.outer_count("GET", LIBRARIES_KEY) == 1)
+        assert platform.connections() == 3
+        closing = asyncio.create_task(one.close())
+        # It starts, then waits for what it ends.
+        await asyncio.sleep(0)
+        closing.cancel()
+        assert isinstance(await settled(closing), asyncio.CancelledError)
+        await until(lambda: platform.connections() == 0)
+        await settled(reading)
+        async with asyncio.timeout(10):
+            assert isinstance(await settled(stream), DualeAIConnectionError)
 
 
 async def test_an_open_stream_goes_on_when_the_credential_and_the_key_are_replaced(
@@ -842,8 +933,7 @@ async def test_a_key_that_never_comes_is_named_as_a_time_limit(
     platform: Platform, transport: Transport, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The SDK leaves the limit to the encryption, which waits longer than a test should.
-    impatient = partial(HPKEEndpoint, get_timeout_s=0.1)
-    monkeypatch.setattr("dualeai.events.http_transport.HPKEEndpoint", impatient)
+    monkeypatch.setattr(HPKEEndpoint, "__init__", partialmethod(HPKEEndpoint.__init__, get_timeout_s=0.1))
 
     async def never(one: OuterRequest) -> None:
         if one.method == "GET":

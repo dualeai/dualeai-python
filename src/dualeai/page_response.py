@@ -64,8 +64,9 @@ async def _blocks(
     sent = b""
     try:
         context = await contexts.current(task_id=task_id)
+        timing = context.timing
         # Twelve signs of life in one `silence`: most proxies cut an answer that is silent for 60 seconds.
-        async with aclosing(text_steps(context, task_id, quiet=context.timing.silence / 12)) as steps:
+        async with aclosing(text_steps(context, task_id, quiet=timing.silence / 12, apart=timing.step)) as steps:
             async for step in steps:
                 if step is None:
                     yield _SIGN_OF_LIFE
@@ -77,7 +78,6 @@ async def _blocks(
                 elif reader.is_text:
                     sent = reader.to_json(step)
                     yield b"data: " + sent + b"\n\n"
-                    await context.pause(context.timing.step)
     except TaskStoppedError:
         status = "stopped"
     except (TaskFailedError, ResultValidationError) as error:

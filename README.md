@@ -1,5 +1,7 @@
 # Duale AI Python SDK
 
+[![CodSpeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://codspeed.io/dualeai/dualeai-python?utm_source=badge)
+
 [Duale AI](https://duale.ai) lets companies delegate work to AI. With `dualeai`, you delegate a Task from Python in one call, and get back a result that is checked against the type you asked for.
 
 A Task is one request, with its own ID, objective, deadline, and result. An Agent of Duale AI does the work:
@@ -636,6 +638,8 @@ decision = asyncio.run(decide("A: 6 weeks\nB: 2 weeks"))
 ```
 
 Never give one to `ask()` and another one to `result()`: when the first ends, nothing answers the calls of your functions any more.
+
+**When uv builds your image,** add `--compile-bytecode` to `uv sync`, as [uv advises](https://docs.astral.sh/uv/guides/integration/docker/#compiling-bytecode). Otherwise, each new container compiles the packages again, and its first `import dualeai` takes about twice as long. `pip` compiles them by itself.
 
 **When your process ends after each request,** as on AWS Lambda, wait for `ask()` before you answer. With files, call it in a background job, such as a queue. To get the result later, call `status()` from a scheduled job, then `result()` after the Task is over. Your functions go in an [MCP server](#serve-every-task).
 
