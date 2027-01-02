@@ -45,13 +45,15 @@ class TooLongError(Exception):
 
 def result_message(tool: str, message: ToolHostResult) -> bytes:
     """Write how a run ended, as it travels. Raises a `TooLongError` when Duale AI would refuse it."""
-    if isinstance(message.result, ToolRunSuccess):
+    written = wire_bytes(message)
+    # To count, the whole result is written again. One byte counts for 6 characters at most, as the one that Python
+    # writes `\u007f`, so the bytes prove most results short enough.
+    if isinstance(message.result, ToolRunSuccess) and len(written) * 6 > _MOST_CHARACTERS:
         output = message.result.output
         # Duale AI counts the JSON as Python writes it by default, each character outside ASCII as `\uXXXX`.
         length = len(output if isinstance(output, str) else json.dumps(output))
         if length > _MOST_CHARACTERS:
             raise _too_long(tool, f"has {length:,} characters", _MOST_CHARACTERS)
-    written = wire_bytes(message)
     if len(written) > MOST_BYTES:
         raise _too_long(tool, f"takes {len(written):,} bytes", MOST_BYTES)
     return written
