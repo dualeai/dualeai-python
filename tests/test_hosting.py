@@ -801,6 +801,8 @@ async def test_a_call_that_waits_for_a_slot_never_starts_once_the_right_is_lost(
     await sdk.close()
     assert await answered(await desk.offer(agent_id="invoice-desk")) == UNITS
     assert one.starts == 1
+    # The four offers that came, and every slot of the SDK that stays.
+    await until(lambda: allowed(desk) == 104)
 
 
 async def test_a_value_after_moved_leaves_no_more_once_the_right_is_lost(desk: Desk) -> None:
@@ -1006,6 +1008,8 @@ async def test_a_task_that_ask_hands_over_gives_this_host_all_its_calls_and_thos
     assert one.starts == 2
     # The second one came before the late one. Its wait is a part of the time that the call has.
     assert one.contexts[1].remaining_seconds() <= LONG.total_seconds() - 0.2
+    # The three offers that came, and the slot: no call keeps it, not even the one that never started.
+    await until(lambda: allowed(desk) == 4)
 
 
 async def test_a_call_that_is_over_once_it_is_confirmed_never_starts_and_leaves_its_slot(desk: Desk) -> None:
@@ -1097,6 +1101,22 @@ async def test_what_did_not_start_when_the_sdk_closes_goes_back_as_never_started
         assert one.starts == 1
         [told] = desk.problems()
         assert told.getMessage() == f'"lookup" released the call: this host stops. {whose(first)}'
+
+
+async def test_what_goes_back_when_an_sdk_closes_keeps_no_slot_of_the_others(
+    platform: Platform, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with a_desk(platform, caplog, replace(CLOSING, close=_SOON)) as desk:
+        await serve(desk, sdk=desk.another(agent_id="invoice-desk"))
+        sdk, one = desk.another(max_concurrent_tools=1), Held()
+        declare(sdk, one.run)
+        await sdk.ask("Work.", task_id=TASK)
+        _, waits = await desk.offer(), await desk.offer()
+        await until(lambda: waits.is_confirmed and one.starts == 1)
+        await sdk.close()
+        assert waits.results == [release(may_have_acted=False)]
+        # The two offers that came, and every slot.
+        await until(lambda: allowed(desk) == 102)
 
 
 async def test_a_call_that_starts_while_the_sdk_closes_reads_the_second_that_is_left(
@@ -1300,6 +1320,96 @@ async def test_an_offer_that_a_busy_event_loop_did_not_take_before_a_cut_is_forg
         assert allowed(desk) == 100
         await sdk.close()
         await until(lambda: not elsewhere.is_alive())
+
+
+async def test_an_offer_that_a_busy_event_loop_did_not_take_before_the_next_connection_keeps_no_slot(
+    platform: Platform, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Without the heartbeats, which also ask the event loop to answer: the second offer itself finds it busy.
+    async with a_desk(platform, caplog, hosting(mute=_SOON, busy=LONG, idle=LONG)) as desk:
+        holds, releases = threading.Event(), threading.Event()
+
+        async def lookup() -> str:
+            holds.set()
+            releases.wait(10)
+            return "3 units"
+
+        sdk = desk.another()
+        declare(sdk, lookup)
+        elsewhere = threading.Thread(target=lambda: asyncio.run(sdk.serve_tools()), daemon=True)
+        elsewhere.start()
+        runs = await desk.offer()
+        await until(holds.is_set)
+        offered = await desk.offer()
+        # The host heard it, and the event loop did not answer.
+        await until(lambda: allowed(desk) == 2)
+        desk.tool_calls.cut()
+        await until(lambda: len(names(desk)) == 2)
+        releases.set()
+        assert await answered(runs) == UNITS
+        await until(lambda: allowed(desk) == 100)
+        assert (offered.is_confirmed, offered.results) == (False, [])
+        await sdk.close()
+        await until(lambda: not elsewhere.is_alive())
+
+
+async def test_an_sdk_that_closes_while_its_event_loop_is_busy_leaves_the_slots_of_the_host_to_the_others(
+    platform: Platform, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Without the heartbeats, which also ask the event loop to answer: the second offer itself finds it busy.
+    async with a_desk(platform, caplog, replace(hosting(mute=_SOON, busy=LONG, idle=LONG), close=_SOON)) as desk:
+        await serve(desk, sdk=desk.another(agent_id="invoice-desk"))
+        holds, releases = threading.Event(), threading.Event()
+
+        async def lookup() -> str:
+            holds.set()
+            releases.wait(10)
+            return "3 units"
+
+        sdk = desk.another()
+        declare(sdk, lookup)
+        elsewhere = threading.Thread(target=lambda: asyncio.run(sdk.serve_tools()), daemon=True)
+        elsewhere.start()
+        runs = await desk.offer()
+        await until(holds.is_set)
+        waits = await desk.offer()
+        # The two offers that came, and no other one while the event loop does not answer.
+        await until(lambda: allowed(desk) == 2)
+        await sdk.close()
+        assert await answered(runs) == release(may_have_acted=True)
+        assert await answered(waits) == release(may_have_acted=False)
+        # The function still runs: it alone keeps its slot, until its end.
+        await until(lambda: allowed(desk) == 101)
+        releases.set()
+        await until(lambda: allowed(desk) == 102)
+        await until(lambda: not elsewhere.is_alive())
+
+
+def leave_a_function_in_a_closed_loop(desk: Desk, here: asyncio.AbstractEventLoop) -> None:
+    """What old code does: `asyncio.run()` would cancel the function before it closes its loop."""
+    sdk, one = sdk_on(desk.platform, CLOSING, agent_id="stock-desk"), Held()
+    declare(sdk, one.run)
+
+    async def work() -> None:
+        await sdk.ask("Work.", task_id=TASK)
+        # The platform lives in the event loop of the test.
+        asyncio.run_coroutine_threadsafe(desk.offer(), here)
+        await until(lambda: one.starts == 1)
+
+    loop = asyncio.new_event_loop()
+    loop.run_until_complete(work())
+    loop.close()
+
+
+# What stayed in that loop.
+@pytest.mark.filterwarnings("ignore:Exception ignored in:pytest.PytestUnraisableExceptionWarning")
+async def test_a_function_whose_event_loop_was_closed_by_hand_keeps_no_slot(desk: Desk) -> None:
+    await serve(desk, sdk=desk.another(agent_id="invoice-desk"))
+    await asyncio.to_thread(leave_a_function_in_a_closed_loop, desk, asyncio.get_running_loop())
+    # The one offer that came, and every slot.
+    await until(lambda: allowed(desk) == 101)
+    # Python names the function when it finds it: here, and not in the log of a later test.
+    gc.collect()
 
 
 async def test_a_function_whose_start_comes_after_its_time_limit_never_runs(desk: Desk) -> None:
