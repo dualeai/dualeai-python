@@ -23,6 +23,7 @@ from hpke_http.middleware.fastapi import HPKEMiddleware  # noqa: TID251 -- the o
 from hpke_http.protocol import KeyPair  # noqa: TID251 -- the other end of the encryption
 from starlette.types import Message, Receive, Scope, Send
 
+from dualeai.events.http_transport import _LEASES
 from tests.support.certificate import CA, server_context
 from tests.support.roots import ENDLESS, ROOT, signed_key
 from tests.support.tool_calls import ToolCalls
@@ -544,6 +545,8 @@ def refused(status: int, code: str, detail: str, **more: object) -> OuterReply:
 @asynccontextmanager
 async def running_platform() -> AsyncGenerator[Platform]:
     """Start a platform in the event loop that runs, and stop it."""
+    # The system can give it the port of an earlier one, and the SDK keeps a key for its whole hour.
+    _LEASES.clear()
     platform = Platform()
     app = web.Application(client_max_size=64 * 2**20)
     app.router.add_route("*", "/{path:.*}", platform.serve)

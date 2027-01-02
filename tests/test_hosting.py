@@ -3101,15 +3101,15 @@ async def test_a_thread_that_ends_by_itself_is_told_and_the_next_functions_start
 async def test_a_thread_that_ends_at_its_start_is_told_and_the_next_functions_start_another(
     desk: Desk, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    real, faults = aiohttp.TCPConnector, [OSError(errno.EMFILE, "Too many open files")]
+    start, faults = aiohttp.TCPConnector.__init__, [OSError(errno.EMFILE, "Too many open files")]
 
-    def connector(*, limit: int) -> aiohttp.TCPConnector:
+    def start_or_fail(connector: aiohttp.TCPConnector, **options: object) -> None:
         # The client has its own connections, in the thread of the test.
         if threading.current_thread() is not threading.main_thread() and faults:
             raise faults.pop()
-        return real(limit=limit)
+        start(connector, **options)  # ty: ignore[invalid-argument-type] -- passes on whatever it is given
 
-    monkeypatch.setattr(aiohttp, "TCPConnector", connector)
+    monkeypatch.setattr(aiohttp.TCPConnector, "__init__", start_or_fail)
     served = await serve(desk)
     assert "The thread that hosts your functions ended by itself." in str(await settled(served))
     await serve(desk, sdk=desk.another())
