@@ -254,6 +254,64 @@ async def test_a_page_that_reads_slowly_gets_the_newest_text(sdk: DualeAISDK, li
         assert await anext(body) == b'data: "One, two, three"\n\n'
 
 
+async def test_pieces_that_cross_while_a_page_reads_slowly_still_make_the_whole_text(
+    sdk: DualeAISDK, live: LiveTask
+) -> None:
+    task = sdk.open_task(TASK)
+    async with aclosing(task.to_sse().body) as body:
+        await anext(body)
+        for pieces, text in (
+            ({2: "C"}, "C"),
+            # After the one that the page has, and not in order.
+            ({6: "G", 4: "E"}, "CEG"),
+            # Before one that the page has, beside one after them all.
+            ({1: "B", 8: "I"}, "BCEGI"),
+            ({3: "D"}, "BCDEGI"),
+            ({5: "F"}, "BCDEFGI"),
+        ):
+            for sequence, piece in pieces.items():
+                live.send({"type": "content.delta", "delta": piece, "generation": 1, "sequence": sequence})
+            await shows(task, text)
+            assert (await anext(body)).decode() == f'data: "{text}"\n\n'
+
+
+async def test_a_page_that_reads_slowly_gets_nothing_of_an_attempt_that_was_given_up(
+    sdk: DualeAISDK, live: LiveTask
+) -> None:
+    def piece(sequence: int, text: str, generation: int) -> None:
+        live.send({"type": "content.delta", "delta": text, "generation": generation, "sequence": sequence})
+
+    task = sdk.open_task(TASK)
+    async with aclosing(task.to_sse().body) as body:
+        await anext(body)
+        piece(0, "First", 1)
+        assert await anext(body) == b'data: "First"\n\n'
+        # The page reads none of this before the new attempt is there.
+        piece(1, " try", 1)
+        await shows(task, "First try")
+        live.send({"type": "content.reset", "generation": 2})
+        piece(2, "Second", 2)
+        await shows(task, "Second")
+        assert await anext(body) == b'data: "Second"\n\n'
+
+
+async def test_the_end_of_a_task_does_not_wait_for_the_time_between_two_messages(platform: Platform) -> None:
+    live = LiveTask(platform, TASK)
+    # Longer than this test may take.
+    step = timedelta(minutes=1)
+    async with (
+        sdk_on(platform, replace(QUICK, step=step)) as sdk,
+        aclosing(sdk.open_task(TASK).to_sse().body) as body,
+        asyncio.timeout(10),
+    ):
+        await anext(body)
+        live.write("So far")
+        assert await anext(body) == b'data: "So far"\n\n'
+        live.write(", so good").complete("So far, so good.")
+        ending = [block.decode() async for block in body if block != b":\n\n"]
+        assert ending == ['data: "So far, so good."\n\n', done("completed")]
+
+
 async def test_a_text_in_many_small_pieces_is_not_sent_whole_for_each_of_them(platform: Platform) -> None:
     live = LiveTask(platform, TASK)
     async with sdk_on(platform, replace(QUICK, step=timedelta(seconds=0.5))) as sdk:

@@ -320,7 +320,7 @@ class AgentResponse(Generic[T_co]):
     async def _texts(self) -> AsyncGenerator[str, None]:
         context = await self._shared.contexts.current(task_id=self.task_id)
         shown: str | None = None
-        async with aclosing(text_steps(context, self.task_id, quiet=None)) as steps:
+        async with aclosing(text_steps(context, self.task_id, quiet=None, apart=timedelta(0))) as steps:
             async for step in steps:
                 if isinstance(step, str):
                     shown = step

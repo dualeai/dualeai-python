@@ -79,7 +79,8 @@ class Timing:
     document_poll: timedelta
     """The longest wait between two reads of a document that is not ready. The first waits are shorter."""
     step: timedelta
-    """Between two messages to a page. Each holds the whole text: one for each piece of it would weigh far more."""
+    """Between two texts to a page. Each holds the whole text: one for each piece of it would weigh far more. The end of
+    the Task does not wait for it."""
     close: timedelta
     """For the functions that still run when `close()` is called. Kubernetes ends a process after 30 seconds."""
     held: timedelta
